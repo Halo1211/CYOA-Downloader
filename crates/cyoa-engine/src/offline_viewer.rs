@@ -147,10 +147,18 @@ impl AssetFetcher for crate::discover_net::ClientCafeFetch {
         if let Some(mirror) = crate::mirrors::mirror_url(url) {
             return self.fetch_once(&mirror).or(got);
         }
-        match mirrored_external_origin(url) {
-            Some(origin) => self.fetch_once(&origin).or(got),
-            None => got,
+        if let Some(origin) = mirrored_external_origin(url) {
+            return self.fetch_once(&origin).or(got);
         }
+        if got.as_ref().is_some_and(|a| matches!(a.status, 404 | 410))
+            && let Some(archived) = crate::mirrors::wayback_url(url)
+            && let Some(copy) = self.fetch_once(&archived)
+            && (200..300).contains(&copy.status)
+        {
+            tracing::info!("  [Wayback] Recovered missing file: {url}");
+            return Some(copy);
+        }
+        got
     }
 }
 

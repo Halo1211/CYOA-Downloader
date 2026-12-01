@@ -24,6 +24,21 @@ pub fn referer(url: &url::Url) -> Option<&'static str> {
         .then_some("https://gelbooru.com/")
 }
 
+/// Internet Archive copy of a file the origin no longer serves (404/410).
+/// `id_` asks Wayback for the original bytes without its toolbar; the
+/// archive redirects to the nearest capture or answers 404 itself.
+pub fn wayback_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "archive.org" || host.ends_with(".archive.org") {
+        return None;
+    }
+    Some(format!("https://web.archive.org/web/2id_/{url}"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -35,5 +50,15 @@ mod tests {
         assert!(super::mirror_url("https://img4.gelbooru.com/x.jpg").is_none());
         assert!(super::mirror_url("https://gelbooru.com/x.jpg").is_none());
         assert!(super::mirror_url("https://example.com/x.jpg").is_none());
+    }
+
+    #[test]
+    fn wayback_wraps_web_urls_only() {
+        assert_eq!(
+            super::wayback_url("https://a.example/x/song.mp3").as_deref(),
+            Some("https://web.archive.org/web/2id_/https://a.example/x/song.mp3")
+        );
+        assert!(super::wayback_url("https://web.archive.org/web/2/x").is_none());
+        assert!(super::wayback_url("data:image/png;base64,AA").is_none());
     }
 }

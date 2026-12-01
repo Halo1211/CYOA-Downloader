@@ -576,6 +576,8 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
     let mut cookie_header: Option<String> = None;
     let mut transport_exhausted = false;
     let mut mirror_tried = false;
+    let mut wayback_tried = false;
+    let mut wayback_origin: Option<String> = None;
     if ctx
         .headless_gate
         .host_unreachable(&crate::browser::url_host(&asset_url))
@@ -791,11 +793,24 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             continue;
         }
         if status == 404 || status == 410 {
+            drop(response);
+            if !wayback_tried && let Some(archived) = crate::mirrors::wayback_url(&asset_url) {
+                wayback_tried = true;
+                tracing::info!("  [Wayback] Origin answered {status}; trying archived copy");
+                let original = std::mem::replace(&mut asset_url, archived);
+                last_error = format!("HTTP {status}: asset not found");
+                attempt_limit += 1;
+                // Keep the report pointing at the real source if the archive
+                // has no copy either.
+                wayback_origin = Some(original);
+                continue;
+            }
+            let url = wayback_origin.as_deref().unwrap_or(&asset_url);
             return outcome(
                 asset_path,
                 None,
                 "",
-                &asset_url,
+                url,
                 format!("HTTP {status}: asset not found"),
             );
         }
