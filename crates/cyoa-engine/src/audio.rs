@@ -158,6 +158,12 @@ pub fn patch_youtube_refs_in_json(project: &str, yt_map: &[(String, String)]) ->
     }
     fn patch_text(s: &str, map: &[(String, String)], ids: &BTreeMap<String, String>) -> String {
         let mut out = s.to_owned();
+        // Custom engines store BGM as a bare `yt:VIDEOID` string.
+        if let Some(id) = s.trim().strip_prefix("yt:")
+            && let Some(p) = ids.get(id)
+        {
+            return p.clone();
+        }
         for (u, p) in map {
             let raw = u.trim();
             let unescaped = raw.replace("&amp;", "&");
@@ -181,7 +187,6 @@ pub fn patch_youtube_refs_in_json(project: &str, yt_map: &[(String, String)]) ->
                     .into_owned();
             }
         }
-        let _ = ids;
         out
     }
     fn walk(
@@ -336,7 +341,20 @@ pub struct YtAttempt {
 pub trait YtDlp {
     fn available(&self) -> bool;
     fn run(&self, a: &YtAttempt, cancel: &CancellationToken) -> Result<(), String>;
+    /// Update an outdated yt-dlp once per process. YouTube changes its
+    /// player often; a months-old yt-dlp gets HTTP 403 on every stream.
+    fn refresh(&self, _cancel: &CancellationToken) {}
 }
+/// Days since a `YYYY.MM.DD[.N]` yt-dlp version was released.
+fn version_age_days(version: &str, today: time::Date) -> Option<i64> {
+    let mut it = version.trim().split('.');
+    let y: i32 = it.next()?.parse().ok()?;
+    let m: u8 = it.next()?.parse().ok()?;
+    let d: u8 = it.next()?.parse().ok()?;
+    let date = time::Date::from_calendar_date(y, time::Month::try_from(m).ok()?, d).ok()?;
+    Some((today - date).whole_days())
+}
+const YTDLP_STALE_DAYS: i64 = 30;
 #[derive(Clone, Debug)]
 pub struct YtDlpExe {
     pub path: String,
@@ -390,6 +408,64 @@ impl YtDlp for YtDlpExe {
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+    fn refresh(&self, cancel: &CancellationToken) {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| {
+            let mut c = Command::new(&self.path);
+            c.arg("--version").stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x08000000);
+            }
+            let Ok(out) = c.output() else { return };
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let today = time::OffsetDateTime::now_utc().date();
+            match version_age_days(&version, today) {
+                Some(age) if age > YTDLP_STALE_DAYS => {}
+                _ => return,
+            }
+            tracing::info!("  yt-dlp {version} is outdated; updating (YouTube rejects old versions with HTTP 403)…");
+            let quiet = |mut c: Command| {
+                c.stdout(Stdio::null()).stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(0x08000000);
+                }
+                c
+            };
+            let mut up = Command::new(&self.path);
+            up.arg("-U");
+            // A pip-installed yt-dlp refuses `-U` (and still exits 0), so
+            // check the version afterwards and fall back to pip.
+            let _ = run_bounded(quiet(up), Duration::from_secs(120), cancel);
+            let now = Command::new(&self.path)
+                .arg("--version")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            if now == version {
+                for py in ["python", "py"] {
+                    let mut pip = Command::new(py);
+                    pip.args(["-m", "pip", "install", "-U", "--quiet", "yt-dlp[default]"]);
+                    if run_bounded(quiet(pip), Duration::from_secs(300), cancel) {
+                        break;
+                    }
+                }
+            }
+            let now = Command::new(&self.path)
+                .arg("--version")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            if now != version && !now.is_empty() {
+                tracing::info!("  yt-dlp updated: {version} → {now}");
+            } else {
+                tracing::warn!("  yt-dlp update failed; run `pip install -U yt-dlp` manually if YouTube returns 403");
+            }
+        });
     }
     fn run(&self, a: &YtAttempt, cancel: &CancellationToken) -> Result<(), String> {
         let mut c = Command::new(&self.path);
@@ -652,6 +728,7 @@ pub fn download_youtube_audio(
         tracing::warn!("Refusing linked audio directory: {}", audio.display());
         return vec![];
     }
+    ytdlp.refresh(cancel);
     let mut result = Vec::new();
     let mut failed = Vec::new();
     let mut reasons = BTreeMap::new();
@@ -887,6 +964,13 @@ pub fn download_youtube_audio(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn ytdlp_version_age() {
+        let today = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
+        assert_eq!(super::version_age_days("2026.11.23", today), Some(8));
+        assert_eq!(super::version_age_days("2026.07.04.1", today), Some(150));
+        assert_eq!(super::version_age_days("nightly", today), None);
+    }
     #[test]
     fn sha1_vectors() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");

@@ -81,8 +81,48 @@ fn note_host(host: &str, reached: bool) {
     }
 }
 
+/// A site mirrored by another downloader references CDN files as
+/// `…/_external/cdn.host/path` (or `external/`), which the host often never
+/// uploaded; the original is `https://cdn.host/path`.
+fn mirrored_external_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let path = parsed.path();
+    let rest = ["/_external/", "/external/"]
+        .iter()
+        .find_map(|m| path.find(m).map(|i| &path[i + m.len()..]))?;
+    let (host, tail) = rest.split_once('/')?;
+    if !host.contains('.') || host.eq_ignore_ascii_case(parsed.host_str()?) {
+        return None;
+    }
+    let mut out = url::Url::parse(&format!("https://{host}/{tail}")).ok()?;
+    out.set_query(parsed.query());
+    Some(out.into())
+}
+
 impl AssetFetcher for crate::discover_net::ClientCafeFetch {
     fn fetch(&self, url: &str) -> Option<FetchedAsset> {
+        let got = self.fetch_once(url);
+        if got.as_ref().is_some_and(|a| (200..300).contains(&a.status)) {
+            return got;
+        }
+        if crate::deviantart::deviation_id(url).is_some() {
+            let fresh =
+                self.handle
+                    .block_on(crate::deviantart::refresh(&self.client, url, &self.cancel));
+            if let Some(fresh) = fresh {
+                tracing::info!("  [DeviantArt] Refreshed expired image token");
+                return self.fetch_once(&fresh).or(got);
+            }
+        }
+        match mirrored_external_origin(url) {
+            Some(origin) => self.fetch_once(&origin).or(got),
+            None => got,
+        }
+    }
+}
+
+impl crate::discover_net::ClientCafeFetch {
+    fn fetch_once(&self, url: &str) -> Option<FetchedAsset> {
         let parsed = url::Url::parse(url).ok()?;
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         if host_skipped(&host) {
@@ -1667,10 +1707,13 @@ pub fn localize_preserved_index_assets_counted(
             el.set_attr("style", processed);
         }
     }
-    if !loc.failed.is_empty() {
-        let items: Vec<FailedItem<'_>> = loc
-            .failed
-            .iter()
+    // The site-root favicon is probed speculatively; most hosts have none.
+    let real_failures = loc
+        .failed
+        .iter()
+        .filter(|(url, _, _)| !url.ends_with("/favicon.ico"));
+    if real_failures.clone().next().is_some() {
+        let items: Vec<FailedItem<'_>> = real_failures
             .map(|(url, error, kind)| FailedItem {
                 url,
                 path: "",
@@ -2286,6 +2329,20 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod external_origin_tests {
+    #[test]
+    fn mirrored_external_paths_map_to_cdn() {
+        assert_eq!(
+            super::mirrored_external_origin(
+                "https://a.cyoa.cafe/g/_external/cdn.jsdelivr.net/npm/x.woff2?v=7"
+            )
+            .as_deref(),
+            Some("https://cdn.jsdelivr.net/npm/x.woff2?v=7")
+        );
+        assert!(super::mirrored_external_origin("https://a.cyoa.cafe/g/img/x.png").is_none());
+    }
+}
 #[cfg(test)]
 mod rar_listing_tests {
     use super::common_root_prefix;

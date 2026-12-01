@@ -504,6 +504,7 @@ async fn fetch_linked_original(ctx: &FetchCtx, original: &str) -> Option<(Bytes,
 pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
     let mut asset_url = crate::fetch_plan::resolve_asset_url(asset_path, &ctx.base_url);
     let mut discord_refresh_tried = false;
+    let mut deviantart_refresh_tried = false;
 
     // DEFERRED(F-XXX): VPN interface guard is not part of this direct HTTP port.
     let blocked =
@@ -713,6 +714,29 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 return outcome(asset_path, None, "", &asset_url, "fetch cancelled");
             }
             continue;
+        }
+        if crate::deviantart::REFRESHABLE_STATUSES.contains(&status)
+            && !deviantart_refresh_tried
+            && crate::deviantart::deviation_id(&asset_url).is_some()
+        {
+            deviantart_refresh_tried = true;
+            drop(response);
+            if let Some(fresh) =
+                crate::deviantart::refresh(&ctx.client, &asset_url, &ctx.cancel).await
+                && fresh != asset_url
+            {
+                tracing::info!("  [DeviantArt] Refreshed expired image token");
+                asset_url = fresh;
+                attempt_limit += 1;
+                continue;
+            }
+            return outcome(
+                asset_path,
+                None,
+                "",
+                &asset_url,
+                format!("HTTP {status}: DeviantArt image token expired"),
+            );
         }
         if crate::discord::REFRESHABLE_STATUSES.contains(&status)
             && !discord_refresh_tried

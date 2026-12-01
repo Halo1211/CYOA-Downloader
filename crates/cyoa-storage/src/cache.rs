@@ -100,6 +100,21 @@ fn index_text(index: &BTreeMap<String, String>) -> Result<String, serde_json::Er
 const MAX_PAYLOAD_BYTES: u64 = 512 << 20;
 
 /// Stream the payload, hashing as it is read; return bytes only if the digest matches.
+/// Windows denies access to a file while another writer renames it into
+/// place; wait briefly for that writer instead of failing the cache write.
+fn settle<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn read_verified(path: &Path, expected: &str) -> io::Result<Option<Vec<u8>>> {
     if is_link_or_junction(path) {
         return Ok(None);
@@ -183,14 +198,14 @@ impl ImageCache {
             }
             fs::create_dir_all(folder)?;
         }
-        let existing = match read_verified(&target, &digest) {
+        let existing = match settle(|| read_verified(&target, &digest)) {
             Ok(value) => value.is_some(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
         if !existing
             && let Err(error) = atomic_write_bytes(&target, bytes)
-            && !matches!(read_verified(&target, &digest), Ok(Some(_)))
+            && !matches!(settle(|| read_verified(&target, &digest)), Ok(Some(_)))
         {
             // Two identical payloads (different URLs) can race to the same
             // content-addressed file; on Windows the losing rename fails.
@@ -216,14 +231,14 @@ impl ImageCache {
             fs::create_dir_all(folder)?;
         }
         let existing = !is_link_or_junction(&target)
-            && match hash_file(&target) {
+            && match settle(|| hash_file(&target)) {
                 Ok(found) => found == digest,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
             };
         if !existing
             && let Err(error) = atomic_copy_file(source, &target)
-            && !hash_file(&target).is_ok_and(|found| found == digest)
+            && !settle(|| hash_file(&target)).is_ok_and(|found| found == digest)
         {
             return Err(error.into());
         }

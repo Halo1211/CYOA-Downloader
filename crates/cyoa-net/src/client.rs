@@ -139,6 +139,8 @@ pub struct FetchOptions {
     /// Per-domain request spacing, measured after admission so queued
     /// requests do not reach the host in a burst once slots free up.
     pub domain: Option<Arc<crate::throttle::DomainThrottle>>,
+    /// `false` returns a 3xx response as-is (its `Location` header intact).
+    pub follow_redirects: bool,
 }
 
 impl Default for FetchOptions {
@@ -148,6 +150,7 @@ impl Default for FetchOptions {
             priority: 10,
             return_error_response: false,
             domain: None,
+            follow_redirects: true,
         }
     }
 }
@@ -214,6 +217,8 @@ impl Resolve for PolicyResolver {
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, 0))
                     .collect()
+            } else if let Some(ips) = crate::dns_resolve::suspect_lookup(host).await {
+                ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()
             } else {
                 tokio::net::lookup_host((host, 0)).await?.collect()
             };
@@ -614,6 +619,28 @@ impl FetchClient {
         opts: &FetchOptions,
         cancel: &Cancel,
     ) -> Result<FetchResponse, E> {
+        let first = self.get_checked(url, opts, cancel).await;
+        // ISP DNS blocking (sinkholed address, refused or reset TLS): resolve
+        // the host once more through public DNS-over-HTTPS and retry.
+        if let Err(E::Http(e)) = &first
+            && (e.is_connect() || e.is_timeout())
+            && self.cfg.dns.is_none()
+            && let Some(host) = url.host_str()
+            && host.parse::<std::net::IpAddr>().is_err()
+            && crate::dns_resolve::mark_dns_suspect(host)
+        {
+            tracing::info!("Connection to {host} failed; retrying through DNS-over-HTTPS");
+            return self.get_checked(url, opts, cancel).await;
+        }
+        first
+    }
+
+    async fn get_checked(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+        cancel: &Cancel,
+    ) -> Result<FetchResponse, E> {
         let Some(cf) = self.cfg.cloudflare.clone() else {
             return self.get_once(url, opts, cancel).await;
         };
@@ -992,7 +1019,8 @@ impl FetchClient {
             .await??;
             check(cancel, end)?;
             let status = body.status();
-            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+            if opts.follow_redirects
+                && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = body.headers().get(LOCATION).filter(|v| !v.is_empty())
             {
                 if hops >= self.cfg.max_redirects {

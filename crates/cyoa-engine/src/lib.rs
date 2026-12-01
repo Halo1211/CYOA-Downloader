@@ -10,6 +10,7 @@ pub mod browser_cookies;
 pub mod cafe;
 pub mod cafe_static;
 pub mod cyoap;
+pub mod deviantart;
 pub mod diagnostics;
 pub mod discord;
 pub mod discover_net;

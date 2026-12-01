@@ -240,6 +240,46 @@ impl CustomResolver {
     }
 }
 
+/// Hosts whose system-DNS address could not be reached (typically an ISP
+/// block page); these are resolved through public DoH instead.
+static SUSPECT_HOSTS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+static PUBLIC_DOH: std::sync::LazyLock<Vec<CustomResolver>> = std::sync::LazyLock::new(|| {
+    ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+        .iter()
+        .filter_map(|s| DnsConfig::new(*s, Some("doh"), 0, 5, false, false).ok())
+        .map(|c| CustomResolver::new(c, None))
+        .collect()
+});
+
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Flag `host` for DoH resolution; `true` only the first time.
+pub fn mark_dns_suspect(host: &str) -> bool {
+    SUSPECT_HOSTS
+        .lock()
+        .map(|mut s| s.insert(host_key(host)))
+        .unwrap_or(false)
+}
+
+/// Public-DoH addresses for a flagged host (`None` = use system DNS).
+pub async fn suspect_lookup(host: &str) -> Option<Vec<IpAddr>> {
+    let flagged = SUSPECT_HOSTS
+        .lock()
+        .is_ok_and(|s| s.contains(&host_key(host)));
+    if !flagged {
+        return None;
+    }
+    for resolver in PUBLIC_DOH.iter() {
+        if let Some(ip) = resolver.resolve_one(host, 1).await {
+            return Some(vec![ip]);
+        }
+    }
+    None
+}
+
 /// Connect to the first reachable address of a (dual-stack) DNS endpoint:
 /// an unreachable IPv6 address must not force the system DNS fallback.
 /// Attempts are staggered (happy-eyeballs style) rather than run one after

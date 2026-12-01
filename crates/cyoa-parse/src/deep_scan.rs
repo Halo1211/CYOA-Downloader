@@ -99,6 +99,11 @@ pub fn py_splitext_ext(p: &str) -> &str {
     &tail[dot..]
 }
 
+/// `yt:VIDEOID`, the YouTube BGM form some custom engines store.
+fn yt_scheme_id(v: &str) -> Option<&str> {
+    v.strip_prefix("yt:").filter(|id| is_youtube_id(id))
+}
+
 fn has_ext(ext: &str, list: &[&str]) -> bool {
     list.contains(&ext)
 }
@@ -160,7 +165,11 @@ impl Walker {
             match item {
                 Value::String(s) if !py_strip(s).is_empty() => {
                     let v = py_strip(s);
-                    if is_youtube_url(v) || is_soundcloud_url(v) {
+                    if let Some(id) = yt_scheme_id(v) {
+                        self.out
+                            .youtube
+                            .insert(format!("https://www.youtube.com/watch?v={id}"));
+                    } else if is_youtube_url(v) || is_soundcloud_url(v) {
                         self.out.youtube.insert(v.to_owned());
                     } else if is_youtube_id(v) {
                         self.out
@@ -188,6 +197,11 @@ impl Walker {
             return;
         }
         let o = &mut self.out;
+        if let Some(id) = yt_scheme_id(v) {
+            o.youtube
+                .insert(format!("https://www.youtube.com/watch?v={id}"));
+            return;
+        }
         if key_lower.ends_with("sourcetooltip") {
             o.images.extend(extract_image_references(v, false, false));
             return;
@@ -320,6 +334,16 @@ mod tests {
     }
 
     #[test]
+    fn yt_scheme_bgm_is_youtube_not_audio() {
+        let a = collect_project_assets(r#"{"bgm":"yt:7QVtZZ008Cs","useAudioURL":true}"#);
+        assert!(a.audio.is_empty(), "{:?}", a.audio);
+        assert!(
+            a.youtube
+                .contains("https://www.youtube.com/watch?v=7QVtZZ008Cs")
+        );
+    }
+
+    #[test]
     fn splitext_matches_ntpath() {
         assert_eq!(py_splitext_ext("a/b.PNG"), ".PNG");
         assert_eq!(py_splitext_ext(".bashrc"), "");
@@ -383,7 +407,10 @@ pub fn collect_project_assets(input: &str) -> ProjectAssets {
             if is_data_uri(&path) {
                 continue;
             }
-            if is_youtube_url(&path) {
+            if let Some(id) = yt_scheme_id(&path) {
+                a.youtube
+                    .insert(format!("https://www.youtube.com/watch?v={id}"));
+            } else if is_youtube_url(&path) {
                 a.youtube.insert(path);
             } else if image_lower.contains(&field.to_lowercase()) {
                 let refs = extract_image_references(&path, true, true);
