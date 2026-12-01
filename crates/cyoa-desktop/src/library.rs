@@ -443,18 +443,24 @@ fn prepare(
         .map_err(|e| e.to_string())?;
     let _guard = runtime.enter();
     let fetcher = cyoa_engine::offline_viewer::NetworkAssetFetcher::new(
-        "", net.proxy, net.dns, net.vpn, false, cancel,
+        "",
+        net.proxy,
+        net.dns,
+        net.vpn,
+        false,
+        cancel.clone(),
     );
     let no_network = cyoa_engine::offline_viewer::NoNetwork;
     let fetcher: &dyn cyoa_engine::offline_viewer::AssetFetcher = match &fetcher {
         Some(f) => f,
         None => &no_network,
     };
-    let result = cyoa_engine::manager_serve::prepare_cyoa_manager_serve_folder(
+    let result = cyoa_engine::manager_serve::prepare_cyoa_manager_serve_folder_cancellable(
         path,
         &cyoa_integrations::offline_viewers::viewers_dir(),
         &std::env::temp_dir(),
         fetcher,
+        &cancel,
     );
     drop(_guard);
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));

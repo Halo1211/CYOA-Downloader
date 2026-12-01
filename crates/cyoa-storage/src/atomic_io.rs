@@ -16,6 +16,24 @@ pub enum AtomicWriteError {
     Json(#[from] serde_json::Error),
 }
 
+/// Exclusive cross-process lock on `<target>.lock`, held until the returned
+/// file is dropped. Serializes read-merge-write cycles between app instances.
+pub fn lock_sibling(target: &Path) -> io::Result<File> {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let path = target.with_file_name(name);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn temp_path(target: &Path) -> io::Result<(PathBuf, File)> {
     let parent = target
         .parent()

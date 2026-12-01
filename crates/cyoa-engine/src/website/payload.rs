@@ -160,14 +160,22 @@ pub fn google_fonts_stylesheet(
 /// Second half: point the runtime font loaders in every `*.js` under `root`
 /// at the local stylesheet. Returns the number of files changed.
 pub fn patch_google_fonts_loaders(root: &Path) -> usize {
-    let replacement = "\"css/offline-google-fonts.css\"";
-    let patterns: Vec<regex::Regex> = [
+    const SHEET: &str = "css/offline-google-fonts.css";
+    let replacement = format!("\"{SHEET}\"");
+    let loaders = [
         r#""https://fonts\.googleapis\.com/css2\?family="\.concat\(\w+,"&display=swap"\)"#,
         r"`https://fonts\.googleapis\.com/css2\?family=\$\{\w+\}&display=swap`",
-    ]
-    .iter()
-    .filter_map(|p| regex::Regex::new(p).ok())
-    .collect();
+    ];
+    let patterns: Vec<regex::Regex> = loaders
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect();
+    // `new URL(loader, import.meta.url)` resolves against the module file,
+    // not the page, so that form gets a path relative to the script.
+    let module_patterns: Vec<regex::Regex> = loaders
+        .iter()
+        .filter_map(|p| regex::Regex::new(&format!(r"{p}(\s*,\s*import\.meta\.url)")).ok())
+        .collect();
     let mut changed = 0;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -196,8 +204,19 @@ pub fn patch_google_fonts_loaders(root: &Path) -> usize {
             };
             let content = String::from_utf8_lossy(&bytes).into_owned();
             let mut revised = content.clone();
+            let script_dir = path
+                .parent()
+                .and_then(|d| d.strip_prefix(root).ok())
+                .map(|d| d.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let module_replacement = format!("\"{}\"${{1}}", relpath(SHEET, &script_dir));
+            for re in &module_patterns {
+                revised = re
+                    .replace_all(&revised, module_replacement.as_str())
+                    .into_owned();
+            }
             for re in &patterns {
-                revised = re.replace_all(&revised, replacement).into_owned();
+                revised = re.replace_all(&revised, replacement.as_str()).into_owned();
             }
             if revised != content
                 && cyoa_storage::atomic_io::atomic_write_text(&path, &revised).is_ok()
@@ -292,5 +311,27 @@ mod tests {
         );
         assert_eq!(relpath("fonts/a.css", "css"), "../fonts/a.css");
         assert_eq!(relpath("css/x/a.css", "css"), "x/a.css");
+    }
+
+    #[test]
+    fn module_relative_font_loader_points_at_root_stylesheet() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("js")).unwrap();
+        let js = dir.path().join("js/font-loader.js");
+        std::fs::write(
+            &js,
+            "a(new URL(`https://fonts.googleapis.com/css2?family=${f}&display=swap`, import.meta.url));\nb(`https://fonts.googleapis.com/css2?family=${g}&display=swap`);",
+        )
+        .unwrap();
+        assert_eq!(patch_google_fonts_loaders(dir.path()), 1);
+        let out = std::fs::read_to_string(&js).unwrap();
+        assert!(
+            out.contains(r#"new URL("../css/offline-google-fonts.css", import.meta.url)"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"b("css/offline-google-fonts.css")"#),
+            "{out}"
+        );
     }
 }

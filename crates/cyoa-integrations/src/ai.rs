@@ -432,10 +432,21 @@ pub fn host_resolves_internal(hostname: &str) -> bool {
     if host_is_internal(hostname) {
         return true;
     }
-    (hostname, 0)
-        .to_socket_addrs()
-        .is_ok_and(|mut addrs| addrs.any(|a| ip_is_internal(a.ip())))
+    // The lookup runs on a helper thread with a deadline so a slow resolver
+    // cannot stall reply parsing; an unanswered lookup is left to the request
+    // path, which screens the destination again.
+    let host = hostname.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let internal = (host.as_str(), 0)
+            .to_socket_addrs()
+            .is_ok_and(|mut addrs| addrs.any(|a| ip_is_internal(a.ip())));
+        let _ = tx.send(internal);
+    });
+    rx.recv_timeout(HOST_LOOKUP_DEADLINE).unwrap_or(false)
 }
+
+const HOST_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `urlparse(url).hostname` / `.port` validity: Some(hostname) (possibly
 /// empty) when the port is absent or valid; None when `.port` would raise.

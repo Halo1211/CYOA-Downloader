@@ -572,9 +572,6 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 }
             }
         }
-        if ctx.domain.wait_turn(&asset_url, &ctx.cancel).await.is_err() {
-            return outcome(asset_path, None, "", &asset_url, "fetch cancelled");
-        }
         let url = match Url::parse(&asset_url) {
             Ok(url) => url,
             Err(error) => return outcome(asset_path, None, "", &asset_url, error.to_string()),
@@ -598,6 +595,7 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 &FetchOptions {
                     headers,
                     return_error_response: true,
+                    domain: Some(ctx.domain.clone()),
                     ..FetchOptions::default()
                 },
                 &ctx.cancel,

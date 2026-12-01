@@ -112,6 +112,32 @@ pub fn prepare_cyoa_manager_serve_folder(
     temp_root: &Path,
     fetcher: &dyn AssetFetcher,
 ) -> Result<PathBuf, String> {
+    prepare_cyoa_manager_serve_folder_cancellable(
+        project_json_path,
+        viewers_dir,
+        temp_root,
+        fetcher,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+/// [`prepare_cyoa_manager_serve_folder`] that stops between the local scan,
+/// build and copy steps once `cancel` fires; a cancelled build is never
+/// marked complete.
+pub fn prepare_cyoa_manager_serve_folder_cancellable(
+    project_json_path: &Path,
+    viewers_dir: &Path,
+    temp_root: &Path,
+    fetcher: &dyn AssetFetcher,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<PathBuf, String> {
+    let cancelled = || {
+        if cancel.is_cancelled() {
+            Err("Cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    };
     // Python registers bundled viewers before choosing one.
     crate::viewer_registry::auto_register_bundled_viewers_default();
     let project = fs::canonicalize(project_json_path).map_err(|e| e.to_string())?;
@@ -213,6 +239,7 @@ pub fn prepare_cyoa_manager_serve_folder(
             sig.update(format!("{name}:{}:{}", m.len(), mtime_ns(&m)).as_bytes());
         }
     }
+    cancelled()?;
     let cache_key = hex(&Sha256::digest(project.to_string_lossy().as_bytes()))[..16].to_owned();
     let cache_root = temp_root
         .join("cyoa-downloader-manager-preview")
@@ -233,6 +260,7 @@ pub fn prepare_cyoa_manager_serve_folder(
         let _ = fs::remove_dir_all(&cache_root);
     }
     fs::create_dir_all(&cache_root).map_err(|e| e.to_string())?;
+    cancelled()?;
     let shared_assets = cache_root
         .parent()
         .unwrap_or(&cache_root)
@@ -254,6 +282,7 @@ pub fn prepare_cyoa_manager_serve_folder(
     .ok_or("Unable to build a local viewer for the CYOA Manager project")?;
     let site = index.parent().unwrap_or(&cache_root).to_path_buf();
     for asset in &root_media {
+        cancelled()?;
         if let Some(name) = asset.file_name() {
             let target = site.join(name);
             if !target.exists() {
@@ -261,10 +290,27 @@ pub fn prepare_cyoa_manager_serve_folder(
             }
         }
     }
+    cancelled()?;
     let localized = site.join("__source_assets__");
     if localized.is_dir() {
         let _ = cyoa_core::paths::copytree_merge_safe(&localized, &shared_assets, "shared");
     }
-    fs::write(&complete_marker, b"").map_err(|e| e.to_string())?;
+    // A build whose asset copy came up short is served but never marked
+    // complete, so the next open rebuilds it instead of reusing a gap.
+    let copied_all = asset_dirs.iter().all(|(name, source)| {
+        rglob(source).iter().all(|asset| {
+            !asset.is_file()
+                || is_link(asset)
+                || asset
+                    .strip_prefix(source)
+                    .is_ok_and(|rel| site.join(name).join(rel).is_file())
+        })
+    });
+    cancelled()?;
+    if copied_all {
+        fs::write(&complete_marker, b"").map_err(|e| e.to_string())?;
+    } else {
+        tracing::warn!("Manager preview build is missing copied assets; it will be rebuilt");
+    }
     Ok(site)
 }

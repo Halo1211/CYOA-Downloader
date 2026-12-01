@@ -172,6 +172,27 @@ pub struct DeepScan<'a> {
     pub limits: DeepScanLimits,
 }
 
+/// `rel`, or `stem_N.ext` when another URL already wrote a file whose name
+/// folds to the same path.
+fn unclaimed_rel(claimed: &HashMap<String, String>, rel: String, url: &str) -> String {
+    let taken = |r: &str| {
+        claimed
+            .get(&crate::website::casefold(r))
+            .is_some_and(|owner| owner != url)
+    };
+    if !taken(&rel) {
+        return rel;
+    }
+    let (stem, ext) = match rel.rfind('.') {
+        Some(i) if !rel[i..].contains('/') => (&rel[..i], &rel[i..]),
+        _ => (rel.as_str(), ""),
+    };
+    (1..)
+        .map(|n| format!("{stem}_{n}{ext}"))
+        .find(|r| !taken(r))
+        .unwrap_or(rel.clone())
+}
+
 /// `os.path.splitext(name)[1].lower()`.
 fn ext_lower(name: &str) -> String {
     let stripped = name.trim_start_matches('.');
@@ -386,6 +407,10 @@ struct State {
     candidate_sources: HashMap<String, BTreeSet<String>>,
     css_sources: BTreeSet<String>,
     disk_files: BTreeSet<String>,
+    /// Case-folded relative path -> source URL of every file this scan wrote,
+    /// so two URLs whose names fold together (`A.png`/`a.png`, `a:b`/`a_b`)
+    /// do not overwrite each other.
+    claimed: HashMap<String, String>,
     generated: GeneratedEntryImageIndex,
     requests: usize,
     total_bytes: u64,
@@ -570,7 +595,11 @@ impl DeepScan<'_> {
             tracing::warn!("  [deep rejected] HTML/error document: {}", f.url);
             return false;
         }
-        let rel = local_or_basename(&f.url, self.base_url, Some(content));
+        let rel = unclaimed_rel(
+            &st.claimed,
+            local_or_basename(&f.url, self.base_url, Some(content)),
+            &f.url,
+        );
         let root = self.folder.to_string_lossy();
         let local = match cyoa_core::paths::safe_archive_join(&root, &rel, false) {
             Ok(p) => p,
@@ -592,6 +621,8 @@ impl DeepScan<'_> {
                 st.total_bytes = st.total_bytes.saturating_add(content.len() as u64);
                 st.downloaded.insert(f.url.clone(), rel.clone());
                 st.disk_files.insert(rel.clone());
+                st.claimed
+                    .insert(crate::website::casefold(&rel), f.url.clone());
                 let abs = std::path::absolute(&local).unwrap_or(local);
                 self.source_urls
                     .insert(abs, f.effective.clone().unwrap_or_else(|| f.url.clone()));
@@ -676,6 +707,7 @@ impl DeepScan<'_> {
             candidate_sources: HashMap::new(),
             css_sources: BTreeSet::new(),
             disk_files: BTreeSet::new(),
+            claimed: HashMap::new(),
             generated: GeneratedEntryImageIndex::new(),
             requests: 0,
             total_bytes: 0,
@@ -998,5 +1030,22 @@ mod tests {
             serde_json::to_string_pretty(&json).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn folded_names_from_different_urls_do_not_overwrite() {
+        let mut claimed = HashMap::new();
+        claimed.insert(
+            crate::website::casefold("img/A.png"),
+            "https://x/A.png".to_owned(),
+        );
+        assert_eq!(
+            unclaimed_rel(&claimed, "img/a.png".into(), "https://x/a.png"),
+            "img/a_1.png"
+        );
+        assert_eq!(
+            unclaimed_rel(&claimed, "img/A.png".into(), "https://x/A.png"),
+            "img/A.png"
+        );
     }
 }

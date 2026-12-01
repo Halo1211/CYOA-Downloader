@@ -276,6 +276,8 @@ pub struct PathAllocator {
     used: HashSet<String>,
     /// (url, original_path, saved_as) like Python `_collision_log`.
     pub collisions: Vec<(String, String, String)>,
+    /// URL that was given the root `project.json`.
+    project_json_owner: Option<String>,
 }
 
 impl PathAllocator {
@@ -289,6 +291,7 @@ impl PathAllocator {
             start_url: start_url.to_owned(),
             used: HashSet::new(),
             collisions: Vec::new(),
+            project_json_owner: None,
         }
     }
 
@@ -319,7 +322,15 @@ impl PathAllocator {
         }
         let parsed = py_urlparse(url);
         if kind == "json" && parsed.path.to_lowercase().ends_with("project.json") {
-            return "project.json".to_owned();
+            // The first project.json owns the root name; a different one
+            // falls through to a reserved path instead of overwriting it.
+            let owner = self.project_json_owner.get_or_insert_with(|| {
+                self.used.insert(casefold("project.json"));
+                url.to_owned()
+            });
+            if owner == url {
+                return "project.json".to_owned();
+            }
         }
         let start = py_urlparse(&self.start_url);
         if parsed.netloc == start.netloc {
@@ -914,5 +925,24 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn second_project_json_does_not_take_the_root_name() {
+        let mut alloc = PathAllocator::new("https://s.test/game/");
+        assert_eq!(
+            alloc.allocate("https://s.test/game/project.json", "application/json", ""),
+            "project.json"
+        );
+        assert_eq!(
+            alloc.allocate("https://s.test/game/project.json", "application/json", ""),
+            "project.json"
+        );
+        let other = alloc.allocate(
+            "https://s.test/game/alt/project.json",
+            "application/json",
+            "",
+        );
+        assert_ne!(other, "project.json");
     }
 }

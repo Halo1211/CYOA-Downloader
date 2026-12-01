@@ -227,6 +227,10 @@ fn atomic_save_preserves_explicit_classic_and_round_trips() {
     assert_eq!(
         fs::read_dir(path.parent().expect("parent"))
             .expect("dir")
+            // `settings.json.lock` is the cross-process save lock.
+            .filter(|e| !e
+                .as_ref()
+                .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".lock")))
             .count(),
         1
     );

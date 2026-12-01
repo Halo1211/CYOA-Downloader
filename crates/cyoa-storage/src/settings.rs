@@ -514,6 +514,7 @@ impl SettingsStore {
     }
 
     fn write_values(&self, values: &Settings) -> Result<(), SettingsError> {
+        let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
         atomic_write_text(&self.path, &format_settings_json(values)?)?;
         Ok(())
     }

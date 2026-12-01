@@ -136,6 +136,9 @@ pub struct FetchOptions {
     pub headers: HeaderMap,
     pub priority: i32,
     pub return_error_response: bool,
+    /// Per-domain request spacing, measured after admission so queued
+    /// requests do not reach the host in a burst once slots free up.
+    pub domain: Option<Arc<crate::throttle::DomainThrottle>>,
 }
 
 impl Default for FetchOptions {
@@ -144,6 +147,7 @@ impl Default for FetchOptions {
             headers: HeaderMap::new(),
             priority: 10,
             return_error_response: false,
+            domain: None,
         }
     }
 }
@@ -952,6 +956,12 @@ impl FetchClient {
             self.cfg.budget.acquire(url.as_str(), opts.priority, cancel),
         )
         .await??;
+        if let Some(domain) = &opts.domain {
+            domain
+                .wait_turn(url.as_str(), cancel)
+                .await
+                .map_err(|_| E::Cancelled)?;
+        }
         let mut at = url.clone();
         let mut hops = 0;
         loop {

@@ -320,6 +320,7 @@ async fn probe_entry(
         ]),
         priority: 20,
         return_error_response: true,
+        domain: None,
     };
     match client.get(&parsed, &opts, cancel).await {
         Ok(resp) => compare_entry(url, meta, resp.status.as_u16(), &resp.headers),

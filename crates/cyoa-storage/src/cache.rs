@@ -273,6 +273,9 @@ impl ImageCache {
         if state.dirty.is_empty() && state.removed.is_empty() && !force_replace {
             return Ok(());
         }
+        // Another app instance may flush the same index: merge and write
+        // under a cross-process lock so neither drops the other's entries.
+        let _file_lock = crate::atomic_io::lock_sibling(&self.root.join(INDEX_FILE))?;
         let mut merged = if force_replace {
             state.index.clone()
         } else {
