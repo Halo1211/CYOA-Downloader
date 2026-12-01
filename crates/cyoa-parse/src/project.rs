@@ -262,10 +262,27 @@ pub fn looks_like_project_object(obj: &Value) -> bool {
     let Some(map) = obj.as_object() else {
         return false;
     };
+    if is_bare_styling_object(map) {
+        return false;
+    }
     project_object_score(obj) >= 4
         || map
             .get("app")
             .is_some_and(|app| project_object_score(app) >= 4)
+}
+
+/// An ICC `styling` block on its own (editor defaults bundled in a custom
+/// engine's script): image-field names such as `backgroundImage` but no
+/// story structure. It must not be mistaken for the project.
+fn is_bare_styling_object(map: &serde_json::Map<String, Value>) -> bool {
+    const STRUCTURE: &[&str] = &[
+        "rows", "backpack", "cards", "sections", "scenes", "pages", "choices", "app",
+    ];
+    if STRUCTURE.iter().any(|k| map.contains_key(*k)) {
+        return false;
+    }
+    let toggles = map.keys().filter(|k| k.ends_with("IsOn")).count();
+    toggles >= 10 || map.contains_key("objectBorderRadiusTopLeft")
 }
 
 fn key_pattern(key: &str) -> Option<Regex> {
@@ -397,9 +414,41 @@ fn balanced_block_from_byte(text: &str, start_byte: usize) -> String {
     String::new()
 }
 
+/// A block lifted out of a script must carry story structure as well:
+/// custom engines bundle icon tables and style defaults whose field names
+/// (`image`, `backgroundImage`) otherwise score like a project.
+fn looks_like_js_project(block: &str) -> bool {
+    if !looks_like_project_payload(block) {
+        return false;
+    }
+    const STRUCTURE: &[&str] = &[
+        "rows", "backpack", "cards", "sections", "scenes", "pages", "choices",
+    ];
+    let has = |v: &Value| {
+        v.as_object().is_some_and(|m| {
+            STRUCTURE.iter().any(|k| {
+                m.get(*k)
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().any(Value::is_object))
+            })
+        })
+    };
+    // An empty ICC skeleton (`rows: [], backpack: []`) still counts.
+    let skeleton = |v: &Value| {
+        v.get("rows").is_some_and(Value::is_array) && v.get("backpack").is_some_and(Value::is_array)
+    };
+    match parse_jsonish_text(block) {
+        Some(v) => has(&v) || skeleton(&v) || v.get("app").is_some_and(has),
+        None => STRUCTURE.iter().any(|k| {
+            Regex::new(&format!(r#"(?:^|[^\w$])["']?{k}["']?\s*:\s*\[\s*\{{"#))
+                .is_ok_and(|re| re.is_match(block))
+        }),
+    }
+}
+
 fn block_at(text: &str, brace_idx: usize) -> Option<String> {
     let block = extract_balanced_brace_block(text, brace_idx);
-    (!block.is_empty() && looks_like_project_payload(&block)).then_some(block)
+    (!block.is_empty() && looks_like_js_project(&block)).then_some(block)
 }
 
 /// Heuristic: is byte `at` on a line that is a `//` comment? Stops a
@@ -493,7 +542,7 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
                 continue;
             }
             let block = balanced_block_from_byte(js_text, brace);
-            if !block.is_empty() && looks_like_project_payload(&block) {
+            if !block.is_empty() && looks_like_js_project(&block) {
                 return Some(block);
             }
         }
@@ -503,7 +552,7 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
     let mut budget = MAX_MARKER_CANDIDATES * 4;
     let try_block = |brace: usize| {
         let block = balanced_block_from_byte(js_text, brace);
-        (!block.is_empty() && looks_like_project_payload(&block)).then_some(block)
+        (!block.is_empty() && looks_like_js_project(&block)).then_some(block)
     };
     if let Some(re) = REACTIVE_RE.as_ref() {
         for captures in re.captures_iter(js_text) {
@@ -544,7 +593,7 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
                 if !block.is_empty()
                     && at < i + block.len()
                     && block.chars().count() > 100
-                    && looks_like_project_payload(&block)
+                    && looks_like_js_project(&block)
                 {
                     return Some(block);
                 }
@@ -691,6 +740,17 @@ mod brace_comment_tests {
 const current={rows:[{title:'Live'}]};";
         let got = extract_embedded_project_from_js(js).unwrap_or_default();
         assert!(!got.contains("Preview"), "{got}");
+    }
+
+    #[test]
+    fn icon_tables_and_style_defaults_are_not_projects() {
+        let js = r#"const ICONS = {
+  back: '<path d="M15 18"/>', rows: '<path d="M3 6h18"/>', image: '<rect/>', icon: '<g/>',
+  title: 'x', name: 'y', theme: 'z'
+};
+const app = {selFilterBlurIsOn: false, backgroundImage: '', rowBackgroundImage: '', objectBackgroundImage: '',
+  aIsOn: 1, bIsOn: 1, cIsOn: 1, dIsOn: 1, eIsOn: 1, fIsOn: 1, gIsOn: 1, hIsOn: 1, iIsOn: 1, jIsOn: 1};"#;
+        assert_eq!(extract_embedded_project_from_js(js), None);
     }
 
     #[test]

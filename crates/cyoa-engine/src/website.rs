@@ -536,14 +536,26 @@ fn should_download_from_text(candidate: &str) -> bool {
     {
         return false;
     }
-    let path = py_urlparse(c).path.to_lowercase();
+    let parsed = py_urlparse(c);
+    let relative = parsed.scheme.is_empty() && !c.starts_with("//");
+    // UI text that happens to end in an extension: file-picker filters
+    // (`audio/*,.mp3,.ogg`), ellipses and example sentences.
+    if c.contains(['*', '…', '<', '>']) || (relative && c.contains(',')) {
+        return false;
+    }
+    let path = parsed.path.to_lowercase();
     if ["project.json", "project.txt", "project.zip"]
         .iter()
         .any(|s| path.ends_with(s))
     {
-        return true;
+        return !c.contains(char::is_whitespace);
     }
     let ext = splitext(&path).1;
+    // Relative data/archive names with spaces are labels ("새 파일.txt",
+    // "Download project.json"), not files the page requests.
+    if relative && [".json", ".txt", ".zip"].contains(&ext) && c.contains(char::is_whitespace) {
+        return false;
+    }
     FONT_IMG_MEDIA_STYLE_SCRIPT
         .iter()
         .any(|set| set.contains(&ext))

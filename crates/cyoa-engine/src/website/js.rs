@@ -573,6 +573,7 @@ impl Rewriter<'_> {
             if dynamic.contains_key(&original)
                 || original.contains("${")
                 || !should_download_from_text(&original)
+                || (is_js && is_bare_export_name(&original))
             {
                 return None;
             }
@@ -637,6 +638,19 @@ impl Rewriter<'_> {
         }
         self.rewrite_direct_urls(&js, js_url, js_local)
     }
+}
+
+/// A folder-less `.zip`/`.txt`/`.json` name in a script (`site.zip`,
+/// `manifest.json`, `-site.zip`): almost always a download or export file
+/// name the editor builds, not something the page loads. Project files keep
+/// their own detection.
+pub(crate) fn is_bare_export_name(candidate: &str) -> bool {
+    let c = candidate.trim();
+    if c.contains('/') || c.contains(':') {
+        return false;
+    }
+    let lower = c.to_lowercase();
+    !lower.starts_with("project.") && [".zip", ".txt", ".json"].iter().any(|e| lower.ends_with(e))
 }
 
 #[cfg(test)]

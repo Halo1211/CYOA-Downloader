@@ -377,6 +377,18 @@ impl Ctx<'_> {
         if is_match(&MIME_LIST_RE, raw) && raw.contains(',') {
             return None;
         }
+        // Script labels and export names ("Download project.json",
+        // "site.zip", "manifest.json") are not files the page requests.
+        if is_js(self.ext) && !raw.contains("://") && !raw.starts_with("//") {
+            let lower = raw.to_lowercase();
+            let data = [".json", ".txt", ".zip"].iter().any(|e| lower.ends_with(e));
+            if (data && raw.contains(char::is_whitespace))
+                || super::js::is_bare_export_name(raw)
+                || raw.contains(['*', '…'])
+            {
+                return None;
+            }
+        }
         if [
             "data:",
             "#",

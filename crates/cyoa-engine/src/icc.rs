@@ -58,7 +58,29 @@ impl IccRun<'_> {
         let (site_c, client, cancel) = (site.clone(), self.client.clone(), self.cancel.clone());
         let handle = tokio::runtime::Handle::current();
         let auto = self.policy.strategy == "auto";
-        let pre_deep_scan = !auto && self.deep_scan;
+        // Auto trusts project data to list every asset only when it came
+        // from its own data file. A project lifted out of the page or a
+        // script (custom engines bundle sample/default projects) is not the
+        // whole story, so the deep scans still run.
+        let project_file = {
+            let path = self
+                .source
+                .project_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("");
+            let path = path.to_lowercase();
+            [".json", ".txt", ".zip", ".hjson", ".json5"]
+                .iter()
+                .any(|e| path.ends_with(e))
+        };
+        let trust_project = auto && project_file;
+        let pre_deep_scan = self.deep_scan && !trust_project;
+        if auto && !project_file {
+            tracing::info!(
+                "[Auto] Project was found inside the page or a script; running deep scans for assets it does not list."
+            );
+        }
         let policy = self.policy.clone();
         let workers = self.workers;
         let ai_rt = self.ctx.ai.clone();
@@ -150,7 +172,7 @@ impl IccRun<'_> {
         let mut sink = tokio::task::spawn_blocking(move || {
             let r = sink.write_project_payload(&project_url, &dl);
             if r.is_ok() {
-                if auto {
+                if trust_project {
                     tracing::info!(
                         "[Auto] Website text assets were already localized; skipping duplicate recovery pass."
                     );
@@ -165,7 +187,7 @@ impl IccRun<'_> {
         .map_err(RunError::OutputStage)?;
 
         // 4. Deep scan (Python default on; skip_urls = process_images URLs).
-        if auto {
+        if trust_project {
             tracing::info!(
                 "[Auto] Project assets were localized by process_images; skipping redundant post-project JS/CSS deep scan."
             );
