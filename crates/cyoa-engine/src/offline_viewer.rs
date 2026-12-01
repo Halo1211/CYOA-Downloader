@@ -162,10 +162,10 @@ impl crate::discover_net::ClientCafeFetch {
             tracing::info!("  Skipped preserved asset on unreachable host {host}: {url}");
             return None;
         }
-        // Python `fetch_response` returns None for HTTP errors, so failures
-        // are reported as "request failed" (not "HTTP 404").
+        // HTTP errors come back as responses so the report says "HTTP 404"
+        // instead of the uninformative "request failed".
         let mut opts = cyoa_net::client::FetchOptions {
-            return_error_response: false,
+            return_error_response: true,
             ..Default::default()
         };
         opts.headers.insert(
@@ -1386,6 +1386,10 @@ impl Localizer<'_> {
         let parts = urlsplit(absolute_url);
         let host = hostname(parts.netloc);
         if !matches!(parts.scheme, "http" | "https") || host.is_empty() {
+            return None;
+        }
+        // Analytics/telemetry scripts do nothing offline; leave them alone.
+        if crate::website::page::is_archive_noise_url(absolute_url) {
             return None;
         }
         if cyoa_parse::discover::ssrf_block_cross_origin(

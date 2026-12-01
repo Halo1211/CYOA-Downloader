@@ -245,7 +245,7 @@ impl ImageCache {
         if fs::metadata(source)?.len() < 64 {
             return Ok(false);
         }
-        let digest = hash_file(source)?;
+        let digest = settle(|| hash_file(source))?;
         let target = payload_path(&self.root, &digest);
         if let Some(folder) = target.parent() {
             if is_link_or_junction(folder) {
@@ -498,6 +498,45 @@ mod tests {
         assert_eq!(reopened.stats().entries, 1);
         assert_eq!(reopened.stats().size_bytes, 128);
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn concurrent_identical_payloads_never_fail() {
+        let root = root();
+        let cache =
+            std::sync::Arc::new(ImageCache::open(&root, DEFAULT_CACHE_MAX_MB).expect("open"));
+        let data = vec![9u8; 512 * 1024];
+        let src = root.join("src.bin");
+        fs::write(&src, &data).expect("src");
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let cache = cache.clone();
+                let data = data.clone();
+                let src = src.clone();
+                std::thread::spawn(move || {
+                    let mut errors = Vec::new();
+                    for round in 0..20 {
+                        let url = format!("https://example.test/{i}/{round}");
+                        let r = if (i + round) % 2 == 0 {
+                            cache.put(&url, &data).map(|_| ())
+                        } else {
+                            cache.put_file(&url, &src).map(|_| ())
+                        };
+                        if let Err(e) = r {
+                            errors.push(e.to_string());
+                        }
+                        let _ = cache.get(&url);
+                    }
+                    errors
+                })
+            })
+            .collect();
+        let errors: Vec<String> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
