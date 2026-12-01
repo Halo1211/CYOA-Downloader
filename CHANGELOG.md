@@ -3,6 +3,18 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
+## v1.1.8 — December 1, 2026
+
+### Fixes
+- Network: the VPN guard is re-checked before every redirect hop and POST; CDN headers follow redirects; a corporate proxy on a private address is no longer blocked, while a direct request to that proxy host still is; a date-form `Retry-After` no longer stalls a download; oversized or broken downloads report the real error (and are retried) instead of "cancelled"; custom DNS-over-TCP/TLS tries every server address without one dead address using up the timeout.
+- Reports: `failed_assets.txt` is appended to instead of overwritten by later batch rows or resumes; the Reports Center shows real asset errors, including for jobs that fail at the end.
+- Cancellation: Retry Assets/Images/Audio and modernization stop on Cancel (including an in-flight fetch); yt-dlp/ffmpeg and plugin child processes are killed with their whole process tree, also when the app is closed.
+- Modernization uses the network settings you just applied (VPN/proxy/DNS), not an older saved copy.
+- AI keys: moving to keyring storage never deletes a key before it is safely in the keyring; Clear Key and the Enabled toggle no longer bring back a cleared key or drop the session key after reopening Settings.
+- Offline viewers: a registration rejected because `viewers.json` is unreadable leaves the existing archive untouched; registering and removing viewers at the same time is safe.
+- Retry Images no longer corrupts longer JSON-escaped URLs that share a prefix.
+- Plus the pass 5–6 bug-hunt fixes across CYOAP, CYOA.CAFE, fonts, routes, itch, ZIP output, DNS, preview, audio, embedding, verify, updates and the CYOA Manager (see the commit history).
+
 ## v1.1.7 — November 26, 2026
 
 ### Fixes
