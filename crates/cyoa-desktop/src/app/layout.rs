@@ -1295,7 +1295,9 @@ impl DownloaderApp {
                     let _ = tx.send(message);
                     ctx.request_repaint();
                 });
-            if spawned.is_ok() {
+            if let Ok(handle) = spawned {
+                self.retry_threads.retain(|h| !h.is_finished());
+                self.retry_threads.push(handle);
                 self.retry_rx = Some(rx);
             }
             return;
@@ -1441,7 +1443,9 @@ impl DownloaderApp {
                 let _ = tx.send(message);
                 ctx.request_repaint();
             });
-        if spawned.is_ok() {
+        if let Ok(handle) = spawned {
+            self.retry_threads.retain(|h| !h.is_finished());
+            self.retry_threads.push(handle);
             self.retry_rx = Some(rx);
         }
     }
@@ -1500,7 +1504,9 @@ impl DownloaderApp {
                 let _ = tx.send(format!("Retry YT audio selesai: {ok}/{total} berhasil"));
                 ctx.request_repaint();
             });
-        if spawned.is_ok() {
+        if let Ok(handle) = spawned {
+            self.retry_threads.retain(|h| !h.is_finished());
+            self.retry_threads.push(handle);
             self.retry_rx = Some(rx);
         }
     }

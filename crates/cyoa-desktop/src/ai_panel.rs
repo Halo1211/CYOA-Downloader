@@ -145,7 +145,7 @@ impl AiPanel {
             }),
             status: String::new(),
             updated: None,
-            saved_session_key: String::new(),
+            saved_session_key: session.key.clone(),
             test: None,
             settings_path,
         };
@@ -235,7 +235,11 @@ impl AiPanel {
                 .unwrap_or_default();
             for p in ai::PROVIDERS.iter().filter(|p| **p != "ollama") {
                 if *p == prov && !key.is_empty() {
-                    continue; // written from the field below
+                    // The field's key, written before the plaintext scrub.
+                    KeyringBackend::new()
+                        .set(&ai::keyring_username(p), &key)
+                        .map_err(|e| format!("keyring write failed: {e}"))?;
+                    continue;
                 }
                 let plain = saved
                     .get(&ai::plain_key_setting(p))
@@ -312,6 +316,7 @@ impl AiPanel {
             result = Err(e.to_string());
         }
         self.key.clear();
+        self.saved_session_key.clear();
         self.updated = Some(AiSession {
             enabled: self.enabled,
             key: String::new(),

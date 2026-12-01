@@ -242,11 +242,25 @@ impl CustomResolver {
 
 /// Connect to the first reachable address of a (dual-stack) DNS endpoint:
 /// an unreachable IPv6 address must not force the system DNS fallback.
+/// Attempts are staggered (happy-eyeballs style) rather than run one after
+/// another, so a blackholed first address cannot use up the caller's whole
+/// query timeout before the next one is tried.
 async fn connect_any(host: &str, port: u16) -> Option<TcpStream> {
-    for addr in lookup_host((host, port)).await.ok()? {
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(std::time::Duration::from_secs(3), TcpStream::connect(addr)).await
-        {
+    let addrs: Vec<_> = lookup_host((host, port)).await.ok()?.collect();
+    let mut set = tokio::task::JoinSet::new();
+    for (i, addr) in addrs.into_iter().enumerate() {
+        let delay = std::time::Duration::from_millis(250 * i as u64);
+        set.spawn(async move {
+            tokio::time::sleep(delay).await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), TcpStream::connect(addr))
+                .await
+                .ok()?
+                .ok()
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(stream)) = res {
+            set.abort_all();
             return Some(stream);
         }
     }

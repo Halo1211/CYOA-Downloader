@@ -407,6 +407,12 @@ pub struct DownloaderApp {
     asset_failures: Vec<crate::reports_panel::ResultRow>,
     /// Parent token of the Retry Assets/Images/Audio operations.
     retry_cancel: tokio_util::sync::CancellationToken,
+    /// Retry worker threads, joined (bounded) on exit so their yt-dlp /
+    /// ffmpeg cleanup runs before the process ends.
+    retry_threads: Vec<std::thread::JoinHandle<()>>,
+    /// Assets reported failed by progress events, per running job: kept for
+    /// Reports when the job itself fails before returning its RunReport.
+    progress_failures: std::collections::HashMap<JobId, Vec<String>>,
     reports: Option<crate::reports_panel::ReportsPanel>,
     preflight: Option<crate::preflight_panel::PreflightPanel>,
 }
@@ -565,6 +571,8 @@ impl DownloaderApp {
             retry_rx: None,
             asset_failures: Vec::new(),
             retry_cancel: tokio_util::sync::CancellationToken::new(),
+            retry_threads: Vec::new(),
+            progress_failures: std::collections::HashMap::new(),
             reports: None,
             preflight: None,
             manager,
@@ -609,6 +617,10 @@ impl DownloaderApp {
             } => {
                 if !ok {
                     self.log.push(format!("FAILED asset: {name}"));
+                    self.progress_failures
+                        .entry(job)
+                        .or_default()
+                        .push(name.clone());
                 }
                 if let Some(j) = self.job_mut(job) {
                     j.status = Status::Running { done, total };
@@ -616,6 +628,27 @@ impl DownloaderApp {
                 }
             }
             Event::Finished { job, result } => {
+                let pending = self.progress_failures.remove(&job).unwrap_or_default();
+                if !matches!(result, JobResult::Done(_)) && !pending.is_empty() {
+                    let mode = self
+                        .job_mut(job)
+                        .and_then(|j| j.mode.as_ref().ok().copied())
+                        .map(|m| crate::theme::mode_entry(m).key.to_owned())
+                        .unwrap_or_default();
+                    for name in pending {
+                        if self.asset_failures.len() >= 100_000 {
+                            break;
+                        }
+                        self.asset_failures.push(crate::reports_panel::ResultRow {
+                            result_type: "asset".into(),
+                            status: "FAIL".into(),
+                            url: name,
+                            mode: mode.clone(),
+                            filename: String::new(),
+                            error: "download failed (job did not finish)".into(),
+                        });
+                    }
+                }
                 if let JobResult::Done(s) = &result {
                     let mode = self
                         .job_mut(job)
@@ -1127,6 +1160,17 @@ impl eframe::App for DownloaderApp {
             // the window never feels stuck. The engine cleans temp dirs on drop.
             w.shutdown(Duration::from_millis(500));
         }
+        // Retry threads poll the token (~250 ms) and then kill their process
+        // tree: give them a bounded moment to do so.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        for h in self.retry_threads.drain(..) {
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
     }
 }
 
@@ -1206,6 +1250,8 @@ mod tests {
             retry_rx: None,
             asset_failures: Vec::new(),
             retry_cancel: tokio_util::sync::CancellationToken::new(),
+            retry_threads: Vec::new(),
+            progress_failures: std::collections::HashMap::new(),
             reports: None,
             preflight: None,
         }

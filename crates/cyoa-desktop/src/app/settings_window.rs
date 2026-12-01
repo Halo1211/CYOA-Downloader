@@ -235,7 +235,7 @@ impl DownloaderApp {
                                         v.inline(ui, &vctx);
                                     }
                                 }
-                                _ => self.dash.maintenance_cards(ui, &path, &vctx),
+                                _ => self.dash.maintenance_cards(ui, &path, &vctx, &self.settings.net),
                             }
                         });
                 });

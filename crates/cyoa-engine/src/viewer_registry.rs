@@ -320,6 +320,13 @@ pub fn register_offline_viewer(
     let dest = viewers_dir.join(&source_name);
     let result = (|| -> Result<bool, String> {
         fs::create_dir_all(viewers_dir).map_err(|e| e.to_string())?;
+        // Serialized with removal, and the manifest is read before the
+        // archive is replaced, so a rejected registration changes nothing.
+        let _registry = MANIFEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut manifest = load_manifest_for_update(viewers_dir)
+            .ok_or_else(|| "viewer registry (viewers.json) is unreadable".to_owned())?;
         let same = std::path::absolute(&dest).ok() == Some(source_path.clone());
         let backup = viewers_dir.join(format!(".viewer-{}.backup", uuid_like()));
         let mut had_backup = false;
@@ -336,11 +343,6 @@ pub fn register_offline_viewer(
                 return Err(e.to_string());
             }
         }
-        let _registry = MANIFEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut manifest = load_manifest_for_update(viewers_dir)
-            .ok_or_else(|| "viewer registry (viewers.json) is unreadable".to_owned())?;
         let mut entry = Map::new();
         let name = if opts.name.is_empty() {
             viewer_id.clone()

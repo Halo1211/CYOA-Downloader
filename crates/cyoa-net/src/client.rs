@@ -251,6 +251,44 @@ pub struct FetchClient {
     flaresolverr: Arc<std::sync::OnceLock<Option<Arc<crate::cloudflare::FlareSolverr>>>>,
 }
 
+impl FetchClient {
+    /// The resolver trusts configured proxy hosts (a corporate proxy usually
+    /// resolves to a private address). A request whose destination *is* a
+    /// proxy host is checked here so that trust cannot reach internal
+    /// services directly.
+    async fn check_proxy_host(&self, url: &Url) -> Result<(), E> {
+        if self.cfg.policy.allow_internal {
+            return Ok(());
+        }
+        let Some(host) = url.host_str() else {
+            return Ok(());
+        };
+        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        if !proxy_hosts(&self.cfg.proxy)
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(host))
+        {
+            return Ok(());
+        }
+        if self
+            .cfg
+            .policy
+            .origin
+            .as_ref()
+            .is_some_and(|o| o.origin() == url.origin())
+        {
+            return Ok(());
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await
+            && addrs.map(|a| a.ip()).any(ip_is_internal)
+        {
+            return Err(PolicyError::Internal.into());
+        }
+        Ok(())
+    }
+}
+
 /// `scheme://host:port` key for per-origin solved user agents.
 fn origin_key(url: &Url) -> String {
     format!(
@@ -528,6 +566,7 @@ impl FetchClient {
             .and_then(|t| Instant::now().checked_add(t));
         check(cancel, end)?;
         self.cfg.policy.check(url)?;
+        self.check_proxy_host(url).await?;
         let _lease = wait(
             cancel,
             end,
@@ -918,6 +957,7 @@ impl FetchClient {
         loop {
             check(cancel, end)?;
             self.cfg.policy.check(&at)?;
+            self.check_proxy_host(&at).await?;
             let pinned = self.pin_for(&at, cancel, end).await?;
             // Checked after admission and before every hop: the tunnel can
             // drop while a request waits in the queue.
@@ -1051,6 +1091,9 @@ impl FetchClient {
             // after it must not report failure for a file that now exists.
             (Ok(n), Ok(())) => Ok(n),
             (Err(E::Cancelled), _) => Err(E::Cancelled),
+            // Our own cleanup cancel stopped the writer: keep the pump's
+            // real error (TooLarge, network) so callers can retry.
+            (Err(e), Err(E::Cancelled)) if late_cancel.is_none() => Err(e),
             (_, Err(e)) => Err(late_cancel.unwrap_or(e)),
             // The pump only fails with "file writer stopped" when the writer
             // stopped; the writer's own error (disk full) is reported above.

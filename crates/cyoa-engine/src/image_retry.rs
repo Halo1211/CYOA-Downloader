@@ -154,7 +154,11 @@ fn find_bounded(text: &str, needle: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(i) = text[from..].find(needle).map(|i| i + from) {
         let end = i + needle.len();
-        if !text[end..].chars().next().is_some_and(continues_url) {
+        let tail = &text[end..];
+        // JSON-escaped continuations (`\/other.png`, `&x=1`) also
+        // extend the URL.
+        let escaped = tail.starts_with("\\/") || tail.starts_with("\\u");
+        if !escaped && !tail.chars().next().is_some_and(continues_url) {
             return Some(i);
         }
         from = i + 1;
@@ -263,6 +267,15 @@ mod tests {
         assert_eq!(
             replace_bounded(text, "https://x/a.png", "data:"),
             r#"{"a":"data:","b":"https://x/a.png?size=2","c":"url(data:)"}"#
+        );
+    }
+
+    #[test]
+    fn bounded_replace_skips_escaped_longer_urls() {
+        let text = r#"{"a":"https:\/\/x\/a.png","b":"https:\/\/x\/a.png\/other.png"}"#;
+        assert_eq!(
+            replace_bounded(text, r"https:\/\/x\/a.png", "data:"),
+            r#"{"a":"data:","b":"https:\/\/x\/a.png\/other.png"}"#
         );
     }
 

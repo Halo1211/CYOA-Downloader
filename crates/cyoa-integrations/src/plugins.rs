@@ -264,13 +264,11 @@ impl PluginRegistry {
                 }
                 Ok(Some(_)) => break,
                 Ok(None) if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_tree(&mut child);
                     return Err("cancelled".into());
                 }
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_tree(&mut child);
                     return Err("timed out".into());
                 }
                 Ok(None) => {
@@ -278,8 +276,7 @@ impl PluginRegistry {
                     if std::fs::metadata(&reply_path)
                         .is_ok_and(|m| m.len() > MAX_REPLY_BYTES as u64)
                     {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_tree(&mut child);
                         return Err("reply too large".into());
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -315,6 +312,23 @@ fn scanner_urls(reply: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Kill the plugin and its descendants: on Windows killing the parent leaves
+/// a wrapper's worker running (and holding the temp files open).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

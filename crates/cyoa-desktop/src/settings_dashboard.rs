@@ -331,6 +331,8 @@ pub struct SettingsDashboard {
     /// Live "[3/20] name" progress and the cancel flag of the running job.
     modern_progress: std::sync::Arc<std::sync::Mutex<String>>,
     modern_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Cancels the running job's in-flight network fetch.
+    modern_token: tokio_util::sync::CancellationToken,
     modern_last_output: Option<PathBuf>,
     cache_limit: String,
     cache_stats: String,
@@ -400,6 +402,7 @@ impl Default for SettingsDashboard {
             modern_network: true,
             modern_progress: Default::default(),
             modern_cancel: Default::default(),
+            modern_token: Default::default(),
             modern_last_output: None,
             cache_limit: "2".into(),
             cache_stats: String::new(),
@@ -2123,7 +2126,12 @@ impl SettingsDashboard {
     /// Modernize CYOAs with current offline viewers: a whole library or one
     /// CYOA folder, templates from a viewer collection or the registered
     /// offline viewers, optional analyze-only report, live progress, cancel.
-    fn modernize_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn modernize_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        net: &crate::net::NetSettings,
+    ) {
         let violet = rgb(0x6d, 0x28, 0xd9);
         let busy = self.modern_job.is_some();
         let mut start = false;
@@ -2204,6 +2212,7 @@ impl SettingsDashboard {
                         if ui.button("Cancel").clicked() {
                             self.modern_cancel
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.modern_token.cancel();
                         }
                         ui.spinner();
                         let progress = self
@@ -2296,6 +2305,11 @@ impl SettingsDashboard {
         .into();
         let progress = std::sync::Arc::clone(&self.modern_progress);
         let cancel = std::sync::Arc::clone(&self.modern_cancel);
+        self.modern_token = tokio_util::sync::CancellationToken::new();
+        let token = self.modern_token.clone();
+        // The live (applied) network settings, not settings.json, which is
+        // saved later: a just-applied VPN/proxy must take effect.
+        let net = net.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -2311,6 +2325,8 @@ impl SettingsDashboard {
                     network,
                     &progress,
                     &cancel,
+                    &net,
+                    token,
                 );
                 let _ = tx.send(msg);
                 ctx.request_repaint();
@@ -2320,7 +2336,13 @@ impl SettingsDashboard {
         }
     }
 
-    pub fn maintenance_cards(&mut self, ui: &mut egui::Ui, path: &Path, ctx: &egui::Context) {
+    pub fn maintenance_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        ctx: &egui::Context,
+        net: &crate::net::NetSettings,
+    ) {
         self.poll();
         let blue = rgb(0x25, 0x63, 0xeb);
         let green = rgb(0x06, 0x5f, 0x46);
@@ -2363,7 +2385,7 @@ impl SettingsDashboard {
             );
         });
         self.verify_card(ui, ctx);
-        self.modernize_card(ui, ctx);
+        self.modernize_card(ui, ctx, net);
         ui.columns(2, |cols| {
             if tool(
                 &mut cols[0],
@@ -2955,6 +2977,8 @@ fn run_modernize(
     network: bool,
     progress: &std::sync::Mutex<String>,
     cancel: &std::sync::atomic::AtomicBool,
+    net_settings: &crate::net::NetSettings,
+    token: tokio_util::sync::CancellationToken,
 ) -> String {
     use cyoa_engine::modernizer as m;
     let set_progress = |text: String| {
@@ -3022,17 +3046,10 @@ fn run_modernize(
         })
         .flatten();
     let _enter = runtime.as_ref().map(tokio::runtime::Runtime::enter);
-    // The download network settings (proxy, DNS, VPN guard) as synced to
-    // settings.json: modernization must not bypass a required VPN.
+    // The download network settings (proxy, DNS, VPN guard) currently
+    // applied: modernization must not bypass a required VPN.
     let net_rt = if network {
-        let mut settings = crate::net::NetSettings::default();
-        if let Ok(map) =
-            cyoa_storage::settings::SettingsStore::new(cyoa_storage::settings::default_path())
-                .load()
-        {
-            settings.overlay_python(map);
-        }
-        match settings.build() {
+        match net_settings.build() {
             Ok(rt) => Some(rt),
             Err(e) => return format!("Network settings are invalid: {e}"),
         }
@@ -3041,12 +3058,7 @@ fn run_modernize(
     };
     let net = runtime.as_ref().zip(net_rt).and_then(|(_, rt)| {
         cyoa_engine::offline_viewer::NetworkAssetFetcher::new(
-            "",
-            rt.proxy,
-            rt.dns,
-            rt.vpn,
-            false,
-            tokio_util::sync::CancellationToken::new(),
+            "", rt.proxy, rt.dns, rt.vpn, false, token,
         )
     });
     let no_net = cyoa_engine::offline_viewer::NoNetwork;
