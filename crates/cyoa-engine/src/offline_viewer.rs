@@ -81,6 +81,36 @@ fn note_host(host: &str, reached: bool) {
     }
 }
 
+/// Quoted names inside a JS bundle that are not files on the server:
+/// CommonJS `require("./x.json")`, browserify dependency maps
+/// (`{"./x.json":22}`), `a.download="x.png"` and postcss's `"to.css"`.
+fn is_bundle_internal_name(text: &str, start: usize, end: usize, reference: &str) -> bool {
+    let before = text[..start].trim_end();
+    let after = text[end..].trim_start();
+    // A quoted key mapped to a module number is a dependency map entry.
+    if after
+        .strip_prefix(':')
+        .is_some_and(|a| a.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // `require("./x.json")` / `t("pkg/lib/x.json")`: bundled at build time.
+    let relative_module = reference.starts_with("./") || reference.starts_with("../");
+    let json = reference.to_ascii_lowercase().ends_with(".json");
+    if before.ends_with('(')
+        && (relative_module
+            || (json
+                && before[..before.len() - 1]
+                    .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$')))
+    {
+        return true;
+    }
+    let before = before.to_ascii_lowercase();
+    before.ends_with("download=")
+        || before.ends_with("download:")
+        || (reference.eq_ignore_ascii_case("to.css") && before.ends_with(':'))
+}
+
 /// A site mirrored by another downloader references CDN files as
 /// `…/_external/cdn.host/path` (or `external/`), which the host often never
 /// uploaded; the original is `https://cdn.host/path`.
@@ -114,6 +144,9 @@ impl AssetFetcher for crate::discover_net::ClientCafeFetch {
                 return self.fetch_once(&fresh).or(got);
             }
         }
+        if let Some(mirror) = crate::mirrors::mirror_url(url) {
+            return self.fetch_once(&mirror).or(got);
+        }
         match mirrored_external_origin(url) {
             Some(origin) => self.fetch_once(&origin).or(got),
             None => got,
@@ -139,6 +172,12 @@ impl crate::discover_net::ClientCafeFetch {
             "user-agent",
             cyoa_net::client::header::HeaderValue::from_static("CYOA-Downloader"),
         );
+        if let Some(referer) = crate::mirrors::referer(&parsed) {
+            opts.headers.insert(
+                "referer",
+                cyoa_net::client::header::HeaderValue::from_static(referer),
+            );
+        }
         self.handle.block_on(async {
             let resp = match self.client.get(&parsed, &opts, &self.cancel).await {
                 Ok(resp) => {
@@ -1316,7 +1355,10 @@ impl Localizer<'_> {
                 keep(&mut out);
                 continue;
             }
-            if self.safe_existing(reference, js_path).is_some() {
+            if self.safe_existing(reference, js_path).is_some()
+                || (parts.netloc.is_empty()
+                    && is_bundle_internal_name(text, m.start(), m.end(), reference))
+            {
                 keep(&mut out);
                 continue;
             }
@@ -2331,6 +2373,32 @@ mod tests {
 
 #[cfg(test)]
 mod external_origin_tests {
+    #[test]
+    fn bundle_internal_names_are_not_assets() {
+        let check = |text: &str, name: &str| {
+            let quoted = format!("\"{name}\"");
+            let Some(start) = text.find(&quoted) else {
+                return false;
+            };
+            super::is_bundle_internal_name(text, start, start + quoted.len(), name)
+        };
+        assert!(check(
+            r#"var A=r(t("./maps/entities.json"))"#,
+            "./maps/entities.json"
+        ));
+        assert!(check(
+            r#"{"./maps/entities.json":22}"#,
+            "./maps/entities.json"
+        ));
+        assert!(check(
+            r#"o=r(t("entities/lib/maps/legacy.json"))"#,
+            "entities/lib/maps/legacy.json"
+        ));
+        assert!(check(r#"e.download="canvas.png""#, "canvas.png"));
+        assert!(check(r#"this.opts.from):"to.css"}"#, "to.css"));
+        assert!(!check(r#"img.src="./img/a.png""#, "./img/a.png"));
+        assert!(!check(r#"load("img/a.png")"#, "img/a.png"));
+    }
     #[test]
     fn mirrored_external_paths_map_to_cdn() {
         assert_eq!(

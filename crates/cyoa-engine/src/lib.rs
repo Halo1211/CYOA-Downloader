@@ -26,6 +26,7 @@ pub mod itch_html5;
 pub mod localize;
 pub mod logfile;
 pub mod manager_serve;
+pub mod mirrors;
 pub mod modernizer;
 pub mod offline_viewer;
 mod offline_viewer_consts;

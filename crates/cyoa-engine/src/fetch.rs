@@ -575,6 +575,15 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
     let mut cookie_session_tried = false;
     let mut cookie_header: Option<String> = None;
     let mut transport_exhausted = false;
+    let mut mirror_tried = false;
+    if ctx
+        .headless_gate
+        .host_unreachable(&crate::browser::url_host(&asset_url))
+        && let Some(mirror) = crate::mirrors::mirror_url(&asset_url)
+    {
+        mirror_tried = true;
+        asset_url = mirror;
+    }
     let host = crate::browser::url_host(&asset_url);
     if !host.is_empty() && ctx.headless_gate.host_unreachable(&host) {
         return outcome(
@@ -626,6 +635,12 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 value.set_sensitive(true);
                 headers.insert(cyoa_net::client::header::COOKIE, value);
             }
+            if let Some(referer) = crate::mirrors::referer(&url) {
+                headers.insert(
+                    cyoa_net::client::header::REFERER,
+                    cyoa_net::client::header::HeaderValue::from_static(referer),
+                );
+            }
             let r = caller_status_retry_scope(ctx.client.get(
                 &url,
                 &FetchOptions {
@@ -668,6 +683,18 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                     &asset_url,
                     "VPN guard blocked asset request: required interface not detected",
                 );
+            }
+            Err(cyoa_net::client::FetchError::Http(_))
+                if !mirror_tried && crate::mirrors::mirror_url(&asset_url).is_some() =>
+            {
+                mirror_tried = true;
+                ctx.headless_gate.record_transport_failure(&host);
+                if let Some(mirror) = crate::mirrors::mirror_url(&asset_url) {
+                    tracing::info!("  Server unreachable; trying mirror {mirror}");
+                    asset_url = mirror;
+                }
+                attempt_limit += 1;
+                continue;
             }
             Err(cyoa_net::client::FetchError::Http(_)) => {
                 last_error = "fetch_response returned None".to_owned();
