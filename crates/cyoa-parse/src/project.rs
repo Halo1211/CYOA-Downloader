@@ -326,6 +326,15 @@ pub fn extract_balanced_brace_block(text: &str, start_idx: usize) -> String {
     let Some((start_byte, '{')) = text.char_indices().nth(start_idx) else {
         return String::new();
     };
+    balanced_block_from_byte(text, start_byte)
+}
+
+/// [`extract_balanced_brace_block`] for a byte offset already known to hold
+/// `{`, so callers walking many candidates avoid char-index rescans.
+fn balanced_block_from_byte(text: &str, start_byte: usize) -> String {
+    if text.as_bytes().get(start_byte) != Some(&b'{') {
+        return String::new();
+    }
     let tail = &text[start_byte..];
     let (mut depth, mut in_string, mut escaped, mut line_comment, mut block_comment) =
         (0_i32, false, false, false, false);
@@ -395,8 +404,20 @@ fn block_at(text: &str, brace_idx: usize) -> Option<String> {
 
 /// Heuristic: is byte `at` on a line that is a `//` comment? Stops a
 /// commented-out declaration from winning over the live project.
+const MAX_MARKER_CANDIDATES: usize = 512;
+
 fn in_js_comment(text: &str, at: usize) -> bool {
-    let before = &text[..at];
+    // Look back a bounded distance: on a giant minified line the comment
+    // check must not rescan the whole prefix for every candidate.
+    const LOOKBACK: usize = 64 * 1024;
+    let mut from = at.saturating_sub(LOOKBACK);
+    while !text.is_char_boundary(from) {
+        from -= 1;
+    }
+    let before = &text[from..at];
+    if from > 0 && !before.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return false;
+    }
     let line_start = before
         .rfind(['\n', '\r', '\u{2028}', '\u{2029}'])
         .map_or(0, |i| {
@@ -455,26 +476,41 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
         "project:{",
         r#""project":{"#,
     ];
-    for marker in markers {
-        let mut start = 0;
-        while let Some(idx) = find_char(js_text, marker, start) {
-            let Some(brace) = find_char(js_text, "{", idx) else {
+    // Byte offsets throughout, plus a candidate budget: a script with
+    // millions of `app:{};` repeats must not turn into quadratic work.
+    let mut candidates = 0;
+    'markers: for marker in markers {
+        for (idx, _) in js_text.match_indices(marker) {
+            candidates += 1;
+            if candidates > MAX_MARKER_CANDIDATES {
+                break 'markers;
+            }
+            let Some(brace) = js_text[idx..].find('{').map(|b| idx + b) else {
                 break;
             };
             // A commented-out declaration must not win over the live one.
-            if !in_js_comment(js_text, byte_of(js_text, idx))
-                && let Some(block) = block_at(js_text, brace)
-            {
+            if in_js_comment(js_text, idx) {
+                continue;
+            }
+            let block = balanced_block_from_byte(js_text, brace);
+            if !block.is_empty() && looks_like_project_payload(&block) {
                 return Some(block);
             }
-            start = idx + marker.chars().count();
         }
     }
+    // Shared budget for the regex paths below, all on byte offsets: hostile
+    // scripts full of near-miss markers must not cost quadratic time.
+    let mut budget = MAX_MARKER_CANDIDATES * 4;
+    let try_block = |brace: usize| {
+        let block = balanced_block_from_byte(js_text, brace);
+        (!block.is_empty() && looks_like_project_payload(&block)).then_some(block)
+    };
     if let Some(re) = REACTIVE_RE.as_ref() {
         for captures in re.captures_iter(js_text) {
+            budget = budget.checked_sub(1)?;
             if let Some(m) = captures.get(1)
                 && !in_js_comment(js_text, m.start())
-                && let Some(block) = block_at(js_text, char_index(js_text, m.start()))
+                && let Some(block) = try_block(m.start())
             {
                 return Some(block);
             }
@@ -482,11 +518,12 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
     }
     for re in FALLBACK_RES.iter().flatten() {
         for m in re.find_iter(js_text) {
+            budget = budget.checked_sub(1)?;
             if in_js_comment(js_text, m.start()) {
                 continue;
             }
-            if let Some(i) = find_char(js_text, "{", char_index(js_text, m.start()))
-                && let Some(block) = block_at(js_text, i)
+            if let Some(i) = js_text[m.start()..].find('{').map(|b| m.start() + b)
+                && let Some(block) = try_block(i)
             {
                 return Some(block);
             }
@@ -494,18 +531,18 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
     }
     for re in KEYWORD_RES.iter().flatten() {
         for m in re.find_iter(js_text) {
+            budget = budget.checked_sub(1)?;
             if in_js_comment(js_text, m.start()) {
                 continue;
             }
-            let at = char_index(js_text, m.start());
+            let at = m.start();
             let scan = at.saturating_sub(250_000);
-            let mut brace = js_text[..byte_of(js_text, at)]
-                .rfind('{')
-                .map(|b| char_index(js_text, b));
+            let mut brace = js_text[..at].rfind('{');
             while let Some(i) = brace {
-                let block = extract_balanced_brace_block(js_text, i);
+                budget = budget.checked_sub(1)?;
+                let block = balanced_block_from_byte(js_text, i);
                 if !block.is_empty()
-                    && at < i + block.chars().count()
+                    && at < i + block.len()
                     && block.chars().count() > 100
                     && looks_like_project_payload(&block)
                 {
@@ -514,9 +551,7 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
                 if i <= scan {
                     break;
                 }
-                brace = js_text[..byte_of(js_text, i)]
-                    .rfind('{')
-                    .map(|b| char_index(js_text, b));
+                brace = js_text[..i].rfind('{');
             }
         }
     }
@@ -656,6 +691,14 @@ mod brace_comment_tests {
 const current={rows:[{title:'Live'}]};";
         let got = extract_embedded_project_from_js(js).unwrap_or_default();
         assert!(!got.contains("Preview"), "{got}");
+    }
+
+    #[test]
+    fn many_empty_app_markers_stay_fast() {
+        let js = "app:{};".repeat(300_000);
+        let started = std::time::Instant::now();
+        let _ = extract_embedded_project_from_js(&js);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

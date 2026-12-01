@@ -445,6 +445,48 @@ pub fn default_path() -> PathBuf {
 pub struct SettingsStore {
     path: PathBuf,
     values: Settings,
+    /// Values as last read from or written to disk. A save writes only the
+    /// keys changed since then on top of the file's current contents, so
+    /// another app instance's unrelated changes are kept.
+    baseline: Baseline,
+}
+
+#[derive(Debug, Default)]
+struct Baseline(std::sync::Mutex<Option<Settings>>);
+
+impl Clone for Baseline {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.get()))
+    }
+}
+
+impl Baseline {
+    fn get(&self) -> Option<Settings> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn set(&self, values: Settings) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(values);
+    }
+}
+
+/// `disk` with every key that differs between `baseline` and `ours` taken
+/// from `ours` (added, changed or removed).
+fn merge_changes(disk: &Settings, baseline: &Settings, ours: &Settings) -> Settings {
+    let mut merged = disk.clone();
+    for key in baseline.keys().chain(ours.keys()) {
+        if baseline.get(key) == ours.get(key) {
+            continue;
+        }
+        match ours.get(key) {
+            Some(value) => {
+                merged.insert(key.clone(), value.clone());
+            }
+            None => {
+                merged.remove(key);
+            }
+        }
+    }
+    merged
 }
 
 impl SettingsStore {
@@ -452,6 +494,7 @@ impl SettingsStore {
         Self {
             path: path.into(),
             values: defaults(),
+            baseline: Baseline::default(),
         }
     }
     pub fn default_path() -> PathBuf {
@@ -493,6 +536,7 @@ impl SettingsStore {
         };
         let mut migrated = self.values.clone();
         migrate_legacy_json(&mut migrated, backend)?;
+        self.baseline.set(self.values.clone());
         if migrated != self.values {
             self.write_values(&migrated)?;
             self.values = migrated;
@@ -508,14 +552,24 @@ impl SettingsStore {
         &self,
         backend: &B,
     ) -> Result<(), SettingsError> {
-        let mut values = normalize_loaded_settings(&self.values, false);
+        let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
+        let ours = match (self.baseline.get(), read(&self.path)) {
+            (Some(baseline), Ok(Some(disk))) => merge_changes(&disk, &baseline, &self.values),
+            _ => self.values.clone(),
+        };
+        let mut values = normalize_loaded_settings(&ours, false);
         migrate_legacy_json(&mut values, backend)?;
-        self.write_values(&values)
+        self.write_locked(&values)
     }
 
     fn write_values(&self, values: &Settings) -> Result<(), SettingsError> {
         let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
+        self.write_locked(values)
+    }
+
+    fn write_locked(&self, values: &Settings) -> Result<(), SettingsError> {
         atomic_write_text(&self.path, &format_settings_json(values)?)?;
+        self.baseline.set(self.values.clone());
         Ok(())
     }
 

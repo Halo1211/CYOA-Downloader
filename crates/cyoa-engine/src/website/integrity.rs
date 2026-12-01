@@ -585,8 +585,18 @@ pub fn validate_integrity(root: &Path) -> Integrity {
                 normpath(&root.join(&top).join(strip_leading_seps(clean))),
                 normpath(&root.join(&top).join(strip_leading_seps(&decoded))),
             ];
+            // HTML and CSS references resolve against their own file, so
+            // only that location counts. Script and data references usually
+            // resolve against the hosting page, whose folder is unknown here,
+            // so the site-root and top-folder locations stay acceptable.
+            let document_relative = matches!(ext.as_str(), ".html" | ".htm" | ".css");
+            let accepted = if document_relative {
+                &candidates[..2]
+            } else {
+                &candidates[..]
+            };
             let label = format!("{source_rel} → {r}");
-            if candidates.iter().any(|c| ck.exists_exact(c)) {
+            if accepted.iter().any(|c| ck.exists_exact(c)) {
                 ok.insert(label);
             } else if !optional_fonts.contains(r) {
                 missing.insert(label);

@@ -289,6 +289,7 @@ async fn try_fetch(
     client: FetchClient,
     cancel: CancellationToken,
     url: String,
+    request: String,
     base: String,
     max_file_bytes: u64,
 ) -> Fetched {
@@ -305,13 +306,16 @@ async fn try_fetch(
     {
         return none(200);
     }
-    if cyoa_parse::discover::ssrf_block_cross_origin(&url, &base, false)
-        || resolves_internal_cross_origin(&url, &base).await
+    if cyoa_parse::discover::ssrf_block_cross_origin(&request, &base, false)
+        || resolves_internal_cross_origin(&request, &base).await
     {
-        tracing::warn!("  [SSRF blocked] cross-origin internal host: {url}");
+        tracing::warn!("  [SSRF blocked] cross-origin internal host: {request}");
         return none(0);
     }
-    let Some(parsed) = split(&url) else {
+    // `url` is the de-duplication identity (cache-busters removed);
+    // `request` is the reference as written, so signed or versioned
+    // queries reach the server intact.
+    let Some(parsed) = split(&request) else {
         return none(0);
     };
     let opts = FetchOptions {
@@ -366,7 +370,11 @@ async fn try_fetch(
 }
 
 impl DeepScan<'_> {
-    async fn fetch_many(&self, urls: Vec<String>) -> Vec<Fetched> {
+    async fn fetch_many(
+        &self,
+        urls: Vec<String>,
+        requests: &HashMap<String, String>,
+    ) -> Vec<Fetched> {
         let workers = self.max_workers.clamp(1, 8);
         let sem = Arc::new(Semaphore::new(workers));
         let mut set = tokio::task::JoinSet::new();
@@ -378,11 +386,12 @@ impl DeepScan<'_> {
             );
             let sem = sem.clone();
             let max_file_bytes = self.limits.max_file_bytes;
+            let request = requests.get(&url).cloned().unwrap_or_else(|| url.clone());
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
                 (
                     i,
-                    try_fetch(client, cancel, url, base, max_file_bytes).await,
+                    try_fetch(client, cancel, url, request, base, max_file_bytes).await,
                 )
             });
         }
@@ -411,6 +420,8 @@ struct State {
     /// so two URLs whose names fold together (`A.png`/`a.png`, `a:b`/`a_b`)
     /// do not overwrite each other.
     claimed: HashMap<String, String>,
+    /// Canonical candidate -> first reference as written (fetched as is).
+    request_urls: HashMap<String, String>,
     generated: GeneratedEntryImageIndex,
     requests: usize,
     total_bytes: u64,
@@ -555,6 +566,11 @@ impl DeepScan<'_> {
             }
             for url in urls {
                 let c = canonical_scan_url(&url);
+                if c != url {
+                    st.request_urls
+                        .entry(c.clone())
+                        .or_insert_with(|| url.clone());
+                }
                 st.candidate_sources
                     .entry(c.clone())
                     .or_default()
@@ -679,7 +695,7 @@ impl DeepScan<'_> {
                 break;
             }
             st.requests += chunk.len();
-            for f in self.fetch_many(chunk.to_vec()).await {
+            for f in self.fetch_many(chunk.to_vec(), &st.request_urls).await {
                 if self.cancel.is_cancelled() {
                     break 'ai;
                 }
@@ -708,6 +724,7 @@ impl DeepScan<'_> {
             css_sources: BTreeSet::new(),
             disk_files: BTreeSet::new(),
             claimed: HashMap::new(),
+            request_urls: HashMap::new(),
             generated: GeneratedEntryImageIndex::new(),
             requests: 0,
             total_bytes: 0,
@@ -774,7 +791,7 @@ impl DeepScan<'_> {
                     break;
                 }
                 st.requests += chunk.len();
-                for f in self.fetch_many(chunk).await {
+                for f in self.fetch_many(chunk, &st.request_urls).await {
                     if self.cancel.is_cancelled() {
                         break;
                     }
@@ -794,9 +811,32 @@ impl DeepScan<'_> {
                         }
                         st.known.insert(alt.clone());
                         st.requests += 1;
-                        let r = self.fetch_many(vec![alt]).await.into_iter().next();
+                        let r = self
+                            .fetch_many(vec![alt], &st.request_urls)
+                            .await
+                            .into_iter()
+                            .next();
                         if let Some(r) = r.filter(|r| r.content.is_some())
                             && self.save(&mut st, &r, "✓ CSS root")
+                        {
+                            saved += 1;
+                            continue;
+                        }
+                    }
+                    if let Some(alt) =
+                        super::deep_scan::repeated_dir_fallback(&f.url, self.base_url)
+                            .map(|u| canonical_scan_url(&u))
+                            .filter(|u| !st.known.contains(u))
+                    {
+                        st.known.insert(alt.clone());
+                        st.requests += 1;
+                        let r = self
+                            .fetch_many(vec![alt], &st.request_urls)
+                            .await
+                            .into_iter()
+                            .next();
+                        if let Some(r) = r.filter(|r| r.content.is_some())
+                            && self.save(&mut st, &r, "✓ collapsed")
                         {
                             saved += 1;
                             continue;
@@ -805,7 +845,11 @@ impl DeepScan<'_> {
                     if let Some(route) = viewer_route_asset_fallback(&f.url, self.base_url) {
                         st.known.insert(route.clone());
                         st.requests += 1;
-                        let r = self.fetch_many(vec![route]).await.into_iter().next();
+                        let r = self
+                            .fetch_many(vec![route], &st.request_urls)
+                            .await
+                            .into_iter()
+                            .next();
                         if let Some(r) = r.filter(|r| r.content.is_some())
                             && self.save(&mut st, &r, "✓ route")
                         {
@@ -848,7 +892,7 @@ impl DeepScan<'_> {
                     break;
                 }
                 st.requests += vite_chunk.len();
-                for f in self.fetch_many(vite_chunk).await {
+                for f in self.fetch_many(vite_chunk, &st.request_urls).await {
                     if f.content.is_some() {
                         if self.save(&mut st, &f, "✓ Vite") {
                             saved += 1;

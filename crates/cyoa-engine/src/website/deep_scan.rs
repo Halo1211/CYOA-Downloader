@@ -404,26 +404,10 @@ impl Ctx<'_> {
             return Some(format!("https:{raw}"));
         }
         if raw.starts_with("./") || raw.starts_with("../") {
-            let mut resolved = urljoin(&self.file_base, raw);
-            if self.ext == ".css" {
-                return Some(resolved);
-            }
-            if let Some(mut parsed) = urlparse(&resolved) {
-                let base_path = urlparse(self.base_url).map(|s| s.path).unwrap_or_default();
-                let base_path = base_path.trim_end_matches('/');
-                if !base_path.is_empty() {
-                    let seg = base_path.trim_start_matches('/');
-                    let double = format!("/{seg}/{seg}/");
-                    if parsed.path.contains(&double) {
-                        parsed.path = parsed.path.replacen(&double, &format!("/{seg}/"), 1);
-                        resolved = urlunparse(&parsed);
-                    }
-                }
-            }
-            if resolved.contains("/assets/assets/") {
-                resolved = resolved.replacen("/assets/assets/", "/assets/", 1);
-            }
-            return Some(resolved);
+            // Normal URL resolution: a real `/assets/assets/` folder exists
+            // on some sites. The collapsed form is only tried after a failed
+            // request (`repeated_dir_fallback`).
+            return Some(urljoin(&self.file_base, raw));
         }
         if raw.starts_with('/') {
             let src = if self.ext == ".css" {
@@ -1353,6 +1337,26 @@ pub fn deep_scan_url_to_local(url: &str, base_url: &str, content: Option<&[u8]>)
 
 /// Deep-scan `_viewer_route_asset_fallback`: retry a failed root `/assets/`
 /// URL under the deployed viewer route.
+/// Recovery for a failed fetch whose path repeats the site folder
+/// (`/game/game/x`) or `assets` (`/assets/assets/x`): the same URL with the
+/// repetition collapsed once, or `None` when nothing repeats.
+pub fn repeated_dir_fallback(url: &str, base_url: &str) -> Option<String> {
+    let mut parsed = urlparse(url)?;
+    let base_path = urlparse(base_url).map(|s| s.path).unwrap_or_default();
+    let seg = base_path.trim_end_matches('/').trim_start_matches('/');
+    let original = parsed.path.clone();
+    if !seg.is_empty() {
+        let double = format!("/{seg}/{seg}/");
+        if parsed.path.contains(&double) {
+            parsed.path = parsed.path.replacen(&double, &format!("/{seg}/"), 1);
+        }
+    }
+    if parsed.path == original && parsed.path.contains("/assets/assets/") {
+        parsed.path = parsed.path.replacen("/assets/assets/", "/assets/", 1);
+    }
+    (parsed.path != original).then(|| urlunparse(&parsed))
+}
+
 pub fn viewer_route_asset_fallback(url: &str, base_url: &str) -> Option<String> {
     let mut p = urlparse(url)?;
     let b = urlparse(base_url)?;

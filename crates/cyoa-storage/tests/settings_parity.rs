@@ -534,3 +534,27 @@ fn portable_export_strips_secrets_and_import_merges_valid_known_values() {
     assert!(store.import_json("[]").is_err());
     assert!(store.import_json("{broken").is_err());
 }
+
+#[test]
+fn save_keeps_other_instance_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    let backend = MemoryBackend::default();
+    let mut first = SettingsStore::new(&path);
+    first.save_with_backend(&backend).expect("seed");
+    first.load_with_backend(&backend).expect("load first");
+    let mut second = SettingsStore::new(&path);
+    second.load_with_backend(&backend).expect("load second");
+    second.values_mut().insert("language".into(), "id".into());
+    second.save_with_backend(&backend).expect("second save");
+    first
+        .values_mut()
+        .insert("archive_strategy".into(), "classic".into());
+    first.save_with_backend(&backend).expect("first save");
+    let loaded = SettingsStore::new(&path)
+        .load_with_backend(&backend)
+        .expect("reload")
+        .clone();
+    assert_eq!(loaded["language"], "id");
+    assert_eq!(loaded["archive_strategy"], "classic");
+}
