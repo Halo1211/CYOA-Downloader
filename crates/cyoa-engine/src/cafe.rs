@@ -547,7 +547,10 @@ impl<'a> CafeResolver<'a> {
             "loading omnitrix",
         ];
         let custom = looks_like_custom_viewer_html(text);
-        if VIEWER_MARKERS.iter().any(|m| low.contains(m)) || custom {
+        // Standard ICC viewer build (Vue CLI): the project may be embedded
+        // in `js/app.*.js`, with no `project.json` endpoint to probe.
+        let icc_build = low.contains("js/app.") && low.contains("js/chunk-vendors.");
+        if VIEWER_MARKERS.iter().any(|m| low.contains(m)) || custom || icc_build {
             if parsed.netloc.to_lowercase() == "cyoa.cafe"
                 && path.contains("/game/")
                 && !["iframe", "project.json", "interactive cyoa creator"]

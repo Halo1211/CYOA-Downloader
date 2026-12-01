@@ -99,6 +99,77 @@ pub fn py_splitext_ext(p: &str) -> &str {
     &tail[dot..]
 }
 
+/// A whole-field URL outside the image fields is a link shown as text
+/// (artist credits, sources) unless it names an image file or a known
+/// extension-less image host.
+pub fn is_link_not_image(url: &str) -> bool {
+    const IMAGE_HOSTS: &[&str] = &[
+        "imgur.com",
+        "catbox.moe",
+        "discordapp.com",
+        "discordapp.net",
+        "pximg.net",
+        "twimg.com",
+        "googleusercontent.com",
+        "imgbox.com",
+        "ibb.co",
+        "postimg.cc",
+        "wixmp.com",
+    ];
+    // Media links are routed to yt-dlp later, not fetched as images.
+    if is_youtube_url(url) || is_soundcloud_url(url) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let ext = py_splitext_ext(parsed.path()).to_lowercase();
+    if has_ext(&ext, IMAGE_EXTENSIONS)
+        || IMAGE_HOSTS
+            .iter()
+            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+    {
+        return false;
+    }
+    is_artwork_page(url) || parsed.path().ends_with('/') || ext.is_empty() || ext.len() > 6
+}
+
+/// Artist/post page (not an image file) on sites CYOAs credit as a source.
+pub fn is_artwork_page(url: &str) -> bool {
+    const PAGE_HOSTS: &[&str] = &[
+        "pixiv.net",
+        "furaffinity.net",
+        "twitter.com",
+        "x.com",
+        "deviantart.com",
+        "hentai-foundry.com",
+        "newgrounds.com",
+        "donmai.us",
+        "artstation.com",
+        "tumblr.com",
+        "patreon.com",
+        "reddit.com",
+        "instagram.com",
+        "gelbooru.com",
+        "rule34.xxx",
+        "e621.net",
+        "inkbunny.net",
+        "istockphoto.com",
+        "shutterstock.com",
+        "pinterest.com",
+    ];
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let page_host = PAGE_HOSTS
+        .iter()
+        .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+    let ext = py_splitext_ext(parsed.path()).to_lowercase();
+    page_host && !has_ext(&ext, IMAGE_EXTENSIONS)
+}
+
 /// `yt:VIDEOID`, the YouTube BGM form some custom engines store.
 fn yt_scheme_id(v: &str) -> Option<&str> {
     v.strip_prefix("yt:").filter(|id| is_youtube_id(id))
@@ -261,11 +332,13 @@ impl Walker {
             }
         }
         // A direct audio URL stays audio (embed settings and size limits).
+        // A bare artwork/post page in a text field is a credit link: it is
+        // shown as text, so it must not be fetched or rewritten as an image.
         let audio_now = o.audio.clone();
         o.images.extend(
             extract_image_references(v, false, true)
                 .into_iter()
-                .filter(|u| !audio_now.contains(u)),
+                .filter(|u| !audio_now.contains(u) && !(u == v && is_link_not_image(u))),
         );
         if let Some(re) = MD_IMG_RE.as_ref() {
             for c in re.captures_iter(v) {
@@ -331,6 +404,24 @@ mod tests {
             "{:?}",
             scan.audio
         );
+    }
+
+    #[test]
+    fn credit_links_in_text_are_not_images() {
+        let scan = deep_scan_value(&serde_json::json!({"addons": [
+            {"title": "Source", "text": "https://www.pixiv.net/en/artworks/95415908"},
+            {"text": "https://twitter.com/a/status/1"},
+            {"text": "https://gifer.com/en/9qzP"},
+            {"text": "https://nhentai.net/g/385144/1/"},
+            {"text": "https://i.imgur.com/AbCd"},
+            {"text": "https://img.example/x.png"}
+        ]}));
+        assert_eq!(
+            scan.images.iter().collect::<Vec<_>>(),
+            vec!["https://i.imgur.com/AbCd", "https://img.example/x.png"]
+        );
+        assert!(!is_artwork_page("https://i.pximg.net/img/a.png"));
+        assert!(!is_artwork_page("https://pbs.twimg.com/media/a.jpg"));
     }
 
     #[test]

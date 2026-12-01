@@ -115,6 +115,27 @@ fn settle<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
+/// Write a content-addressed payload. On Windows a rename fails while
+/// another thread holds the same target open (hashing or renaming the same
+/// bytes); that is success once the target verifies, otherwise retry.
+fn place<E>(
+    mut write: impl FnMut() -> Result<(), E>,
+    verified: impl Fn() -> bool,
+) -> Result<(), E> {
+    let mut tries = 0;
+    loop {
+        match write() {
+            Ok(()) => return Ok(()),
+            Err(_) if verified() => return Ok(()),
+            Err(_) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(30 * tries));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn read_verified(path: &Path, expected: &str) -> io::Result<Option<Vec<u8>>> {
     if is_link_or_junction(path) {
         return Ok(None);
@@ -204,8 +225,10 @@ impl ImageCache {
             Err(error) => return Err(error.into()),
         };
         if !existing
-            && let Err(error) = atomic_write_bytes(&target, bytes)
-            && !matches!(settle(|| read_verified(&target, &digest)), Ok(Some(_)))
+            && let Err(error) = place(
+                || atomic_write_bytes(&target, bytes).map(|_| ()),
+                || matches!(read_verified(&target, &digest), Ok(Some(_))),
+            )
         {
             // Two identical payloads (different URLs) can race to the same
             // content-addressed file; on Windows the losing rename fails.
@@ -237,8 +260,10 @@ impl ImageCache {
                 Err(error) => return Err(error.into()),
             };
         if !existing
-            && let Err(error) = atomic_copy_file(source, &target)
-            && !settle(|| hash_file(&target)).is_ok_and(|found| found == digest)
+            && let Err(error) = place(
+                || atomic_copy_file(source, &target).map(|_| ()),
+                || hash_file(&target).is_ok_and(|found| found == digest),
+            )
         {
             return Err(error.into());
         }
