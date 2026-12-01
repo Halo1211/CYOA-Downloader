@@ -455,6 +455,15 @@ impl Ctx<'_> {
         if is_match(&DOWNLOAD_ATTR_RE, before) {
             return true;
         }
+        // `name + '-corrupted.webp'`: a suffix glued onto a runtime value,
+        // not a file of its own.
+        let glued = before
+            .trim_end_matches(['"', '\'', '`'])
+            .trim_end()
+            .ends_with('+');
+        if glued && py_strip(raw).starts_with(['-', '_']) {
+            return true;
+        }
         py_strip(raw).to_lowercase() == "to.css" && is_match(&POSTCSS_RE, before)
     }
 

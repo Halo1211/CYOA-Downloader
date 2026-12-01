@@ -61,6 +61,10 @@ pub struct FetchCtx {
 #[derive(Debug, Default)]
 pub struct HeadlessGate {
     failed: std::sync::Mutex<HashSet<String>>,
+    /// Host -> (transport failures, ever answered). A host that refused
+    /// every connection several times is skipped for the rest of the run
+    /// instead of costing each remaining asset the full retry budget.
+    reach: std::sync::Mutex<std::collections::HashMap<String, (u32, bool)>>,
     locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -72,6 +76,27 @@ impl HeadlessGate {
     fn lock_for(&self, domain: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
         let mut locks = self.locks.lock().ok()?;
         Some(locks.entry(domain.to_owned()).or_default().clone())
+    }
+
+    const UNREACHABLE_AFTER: u32 = 3;
+
+    fn host_unreachable(&self, host: &str) -> bool {
+        self.reach.lock().is_ok_and(|r| {
+            r.get(host)
+                .is_some_and(|(fails, answered)| !answered && *fails >= Self::UNREACHABLE_AFTER)
+        })
+    }
+
+    fn record_transport_failure(&self, host: &str) {
+        if let Ok(mut r) = self.reach.lock() {
+            r.entry(host.to_owned()).or_default().0 += 1;
+        }
+    }
+
+    fn record_answer(&self, host: &str) {
+        if let Ok(mut r) = self.reach.lock() {
+            r.entry(host.to_owned()).or_default().1 = true;
+        }
     }
 
     fn mark_failed(&self, domain: &str) {
@@ -549,6 +574,16 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
     let mut cookie_session_tried = false;
     let mut cookie_header: Option<String> = None;
     let mut transport_exhausted = false;
+    let host = crate::browser::url_host(&asset_url);
+    if !host.is_empty() && ctx.headless_gate.host_unreachable(&host) {
+        return outcome(
+            asset_path,
+            None,
+            "",
+            &asset_url,
+            format!("host unreachable: {host} refused every connection; skipped"),
+        );
+    }
 
     // `while` so a refreshed Discord URL gets its own attempt even when the
     // refresh happened on the last one (a `for` range would just end).
@@ -616,7 +651,10 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             }
         };
         let response = match response {
-            Ok(response) => response,
+            Ok(response) => {
+                ctx.headless_gate.record_answer(&host);
+                response
+            }
             Err(cyoa_net::client::FetchError::Cancelled) => {
                 return outcome(asset_path, None, "", &asset_url, "fetch cancelled");
             }
@@ -633,6 +671,7 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             Err(cyoa_net::client::FetchError::Http(_)) => {
                 last_error = "fetch_response returned None".to_owned();
                 transport_exhausted = true;
+                ctx.headless_gate.record_transport_failure(&host);
                 ctx.domain.record_failure(&asset_url, || 0.5);
                 // Python stops after fetch_response exhausted its transport retries.
                 break;

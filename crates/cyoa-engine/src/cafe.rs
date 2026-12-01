@@ -92,6 +92,18 @@ pub fn classify_cyoa_cafe_record(record: Option<&Value>) -> &'static str {
         "unknown"
     }
 }
+/// First linked viewer URL of a record (`iframe_url`, `url`, …), if any.
+pub fn linked_viewer_url(record: &Value) -> Option<String> {
+    FIELDS.iter().find_map(|field| {
+        record
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| is_probable_url(u))
+            .map(str::to_owned)
+    })
+}
+
 pub fn build_cyoa_cafe_file_url(record: &Value, filename: &str) -> Result<String, String> {
     let collection = record
         .get("collectionId")

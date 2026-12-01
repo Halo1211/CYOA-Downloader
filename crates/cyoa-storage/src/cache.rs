@@ -188,8 +188,14 @@ impl ImageCache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        if !existing {
-            atomic_write_bytes(&target, bytes)?;
+        if !existing
+            && let Err(error) = atomic_write_bytes(&target, bytes)
+            && !matches!(read_verified(&target, &digest), Ok(Some(_)))
+        {
+            // Two identical payloads (different URLs) can race to the same
+            // content-addressed file; on Windows the losing rename fails.
+            // That is success when the winner already wrote the same bytes.
+            return Err(error.into());
         }
         self.record(url, digest)?;
         Ok(true)
@@ -215,8 +221,11 @@ impl ImageCache {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
             };
-        if !existing {
-            atomic_copy_file(source, &target)?;
+        if !existing
+            && let Err(error) = atomic_copy_file(source, &target)
+            && !hash_file(&target).is_ok_and(|found| found == digest)
+        {
+            return Err(error.into());
         }
         self.record(url, digest)?;
         Ok(true)

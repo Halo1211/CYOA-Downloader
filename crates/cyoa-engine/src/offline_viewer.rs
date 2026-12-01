@@ -44,9 +44,51 @@ pub struct FetchedAsset {
 /// Production fetcher over the shared client: the cyoa-net policy resolver
 /// pins vetted addresses on every request and redirect, and the body is read
 /// with a streamed `LOCALIZE_MAX_BYTES` cap (Sol review requirement).
+/// Hosts whose connections kept failing (blocked or down): preserved-asset
+/// requests to them are skipped for a while instead of each waiting out the
+/// connect timeout and transport retries in turn.
+static UNREACHABLE_HOSTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+const UNREACHABLE_AFTER: u32 = 2;
+const UNREACHABLE_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn host_skipped(host: &str) -> bool {
+    let Ok(mut map) = UNREACHABLE_HOSTS.lock() else {
+        return false;
+    };
+    match map.get(host) {
+        Some((n, at)) if *n >= UNREACHABLE_AFTER && at.elapsed() < UNREACHABLE_FOR => true,
+        Some((_, at)) if at.elapsed() >= UNREACHABLE_FOR => {
+            map.remove(host);
+            false
+        }
+        _ => false,
+    }
+}
+
+fn note_host(host: &str, reached: bool) {
+    if let Ok(mut map) = UNREACHABLE_HOSTS.lock() {
+        if reached {
+            map.remove(host);
+        } else {
+            let e = map
+                .entry(host.to_owned())
+                .or_insert((0, std::time::Instant::now()));
+            e.0 += 1;
+            e.1 = std::time::Instant::now();
+        }
+    }
+}
+
 impl AssetFetcher for crate::discover_net::ClientCafeFetch {
     fn fetch(&self, url: &str) -> Option<FetchedAsset> {
         let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if host_skipped(&host) {
+            tracing::info!("  Skipped preserved asset on unreachable host {host}: {url}");
+            return None;
+        }
         // Python `fetch_response` returns None for HTTP errors, so failures
         // are reported as "request failed" (not "HTTP 404").
         let mut opts = cyoa_net::client::FetchOptions {
@@ -58,7 +100,17 @@ impl AssetFetcher for crate::discover_net::ClientCafeFetch {
             cyoa_net::client::header::HeaderValue::from_static("CYOA-Downloader"),
         );
         self.handle.block_on(async {
-            let resp = self.client.get(&parsed, &opts, &self.cancel).await.ok()?;
+            let resp = match self.client.get(&parsed, &opts, &self.cancel).await {
+                Ok(resp) => {
+                    note_host(&host, true);
+                    resp
+                }
+                Err(cyoa_net::client::FetchError::Http(e)) if !e.is_status() => {
+                    note_host(&host, false);
+                    return None;
+                }
+                Err(_) => return None,
+            };
             let status = resp.status.as_u16();
             let content_type = resp
                 .headers
@@ -440,7 +492,11 @@ fn common_root_prefix(members: &[String]) -> String {
     if roots.len() == 1 {
         if let Some(root) = roots.iter().next() {
             let with_slash = format!("{root}/");
-            if members.iter().all(|m| m.starts_with(&with_slash)) {
+            // bsdtar lists a RAR's root folder as `Viewer 1.8` (no slash).
+            if members
+                .iter()
+                .all(|m| m.starts_with(&with_slash) || m == root)
+            {
                 return with_slash;
             }
         }
@@ -609,11 +665,23 @@ fn extract_rar(archive: &Path, site: &Path) -> Result<(), String> {
     }
     let strip_prefix = common_root_prefix(&members);
     let site_str = site.to_string_lossy();
+    // bsdtar lists RAR directory entries without a trailing `/`
+    // (`Viewer 1.8/css`); extracting one fails, so a member that is the
+    // parent of another member is a directory and is skipped.
+    let parents: std::collections::HashSet<&str> = members
+        .iter()
+        .filter_map(|m| m.rsplit_once('/').map(|(dir, _)| dir))
+        .flat_map(|dir| {
+            dir.match_indices('/')
+                .map(move |(i, _)| &dir[..i])
+                .chain(std::iter::once(dir))
+        })
+        .collect();
     // Validate every path before anything is written.
     let mut plan = Vec::new();
     for member in &members {
         let rel = member.get(strip_prefix.len()..).unwrap_or("");
-        if rel.is_empty() || rel.ends_with('/') {
+        if rel.is_empty() || rel.ends_with('/') || parents.contains(member.as_str()) {
             continue;
         }
         if member.contains(['*', '?', '[']) {
@@ -2215,5 +2283,24 @@ mod tests {
         assert_eq!(splitext("a.b.js"), ("a.b", ".js"));
         assert_eq!(splitext(".js"), (".js", ""));
         assert_eq!(splitext("..a"), ("..a", ""));
+    }
+}
+
+#[cfg(test)]
+mod rar_listing_tests {
+    use super::common_root_prefix;
+
+    #[test]
+    fn root_folder_listed_without_slash_is_still_stripped() {
+        let members: Vec<String> = [
+            "Viewer 1.8",
+            "Viewer 1.8/css",
+            "Viewer 1.8/css/a.css",
+            "Viewer 1.8/index.html",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(common_root_prefix(&members), "Viewer 1.8/");
     }
 }

@@ -110,7 +110,10 @@ async fn static_cafe_record(
     if cancel.is_cancelled() {
         return Err(RunError::Cancelled);
     }
-    let zip = matches!(opts.mode, OutputMode::IccZip | OutputMode::PureZip);
+    let zip = matches!(
+        opts.mode,
+        OutputMode::IccZip | OutputMode::PureZip | OutputMode::Zip | OutputMode::Both
+    );
     let written = {
         let (site_b, stem_b, out_b) = (site.clone(), stem.clone(), opts.output_dir.clone());
         let zip_b = zip;
@@ -572,7 +575,16 @@ async fn resolve_cafe_website_target(
         if crate::cafe::classify_cyoa_cafe_record(record.as_ref()) == "static_pages" {
             return None;
         }
-        crate::cafe::CafeResolver::new(&mut fetch).resolve(&u).ok()
+        // The resolver answers with the catalogue page itself when no
+        // validated viewer was found; that is not a website target.
+        let resolved = crate::cafe::CafeResolver::new(&mut fetch)
+            .resolve(&u)
+            .ok()
+            .filter(|r| !is_cafe_metadata_game_url(r));
+        // A linked custom viewer (plain HTML game, no ICC signature) still
+        // lives at the record's iframe URL: archive that site, not the
+        // cyoa.cafe catalogue page.
+        resolved.or_else(|| record.as_ref().and_then(crate::cafe::linked_viewer_url))
     })
     .await
     .ok()
@@ -623,13 +635,11 @@ pub async fn run_download(
         ..ClientConfig::default()
     })
     .map_err(|e| RunError::OutputDirectory(std::io::Error::other(e.to_string())))?;
-    // CYOA.CAFE static-page records (orchestrator.py 354-372): ICC and Pure
-    // Website export the PocketBase page files directly as an offline gallery.
-    if matches!(
-        opts.mode,
-        OutputMode::IccZip | OutputMode::IccFolder | OutputMode::PureZip | OutputMode::PureFolder
-    ) && let Some(report) = static_cafe_record(opts, &client, &cancel).await?
-    {
+    // CYOA.CAFE static-page records (orchestrator.py 354-372) export the
+    // PocketBase page files directly as an offline gallery. They carry no
+    // project data, so every mode uses the gallery: the JSON/ZIP modes
+    // would otherwise mirror the cyoa.cafe app shell and save no pages.
+    if let Some(report) = static_cafe_record(opts, &client, &cancel).await? {
         return Ok(report);
     }
     // final_behaviors.py `_v466_run_download`: ICC/Pure Website mirror the
@@ -747,8 +757,9 @@ pub async fn run_download(
             let spool_dir = temp_guard.0.join("spool");
             std::fs::create_dir(&spool_dir)?;
             let zip = !matches!(opts.mode, OutputMode::IccFolder | OutputMode::PureFolder);
+            let fallback_url = resolve_cafe_website_target(&opts.url, &client, &cancel).await;
             let result = crate::pure::PureRun {
-                url: &opts.url,
+                url: &fallback_url,
                 stem: output_stem(opts),
                 output_dir: opts.output_dir.clone(),
                 zip,
@@ -770,6 +781,14 @@ pub async fn run_download(
         }
     };
 
+    // The page that hosts the viewer: for a cyoa.cafe catalogue URL that is
+    // the resolved game site, not the catalogue app shell (whose own JS
+    // bundles were otherwise "preserved" into the offline viewer).
+    let viewer_page = if is_cafe_metadata_game_url(&opts.url) && !source.base_url.is_empty() {
+        source.base_url.clone()
+    } else {
+        opts.url.clone()
+    };
     // orchestrator.py 628-635: font analysis on the project + viewer HTML.
     // Python always fetches it once; Rust only when a consumer needs it.
     let viewer_html = if opts.fonts
@@ -777,7 +796,7 @@ pub async fn run_download(
         || opts.analysis_only
         || opts.offline_viewer.is_some()
     {
-        discover_net::fetch_page_text(&client, &opts.url, &cancel)
+        discover_net::fetch_page_text(&client, &viewer_page, &cancel)
             .await
             .unwrap_or_default()
     } else {
@@ -1002,7 +1021,7 @@ pub async fn run_download(
             handle: tokio::runtime::Handle::current(),
             cancel: cancel.clone(),
         };
-        let url = opts.url.clone();
+        let url = viewer_page.clone();
         let (pkg, dl_str, stem, output_dir) = viewer_stage;
         let out = tokio::task::spawn_blocking(move || {
             offline_viewer_stage(
