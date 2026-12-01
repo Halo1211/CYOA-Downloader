@@ -143,6 +143,7 @@ lazy_re!(TILED_KEY_RE, r"^[A-Za-z0-9_-]{1,80}$");
 // Python: (?<![A-Za-z0-9])https?:/{1,2}[^\s"'<>]+ . fancy-regex's look-behind
 // stalls on multi-MB strings, so the look-behind is checked by hand below.
 lazy_re!(EMBEDDED_HTTP_URL_RE, r#"(?i)https?:/{1,2}[^\s"'<>]+"#);
+lazy_re!(EMBEDDED_HTTP_SCHEME_RE, r"(?i)https?:/{1,2}");
 lazy_re!(DOCUMENT_WRITE_RE, r"(?i)document\.write\(");
 
 /// `_EMBEDDED_HTTP_URL_RE.finditer`: a match preceded by an ASCII letter or
@@ -151,16 +152,26 @@ fn embedded_http_urls(text: &str) -> Vec<&str> {
     let Some(re) = EMBEDDED_HTTP_URL_RE.as_ref() else {
         return Vec::new();
     };
+    let Some(scheme) = EMBEDDED_HTTP_SCHEME_RE.as_ref() else {
+        return Vec::new();
+    };
+    // Candidates are found by their scheme alone; the (greedy) URL body is
+    // matched only for accepted ones, so rejected runs stay linear.
     let mut out = Vec::new();
     let mut pos = 0;
-    while let Some(m) = re.find_at(text, pos) {
-        let prev = text[..m.start()].chars().next_back();
+    while let Some(s) = scheme.find_at(text, pos) {
+        let prev = text[..s.start()].chars().next_back();
         if prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
-            pos = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            pos = s.start() + 1;
             continue;
         }
-        out.push(m.as_str());
-        pos = m.end();
+        match re.find_at(text, s.start()) {
+            Some(m) if m.start() == s.start() => {
+                out.push(m.as_str());
+                pos = m.end();
+            }
+            _ => pos = s.start() + 1,
+        }
     }
     out
 }

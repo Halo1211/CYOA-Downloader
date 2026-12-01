@@ -116,7 +116,7 @@ impl IccRun<'_> {
             youtube: Some(self.audio.clone()),
             ..Default::default()
         };
-        let processed = pipeline::process_images(
+        let mut processed = pipeline::process_images(
             &working,
             &self.source.base_url,
             self.ctx.clone(),
@@ -129,6 +129,15 @@ impl IccRun<'_> {
             if src.is_dir() {
                 let report = cyoa_core::paths::copytree_merge_safe(&src, &site.join(name), label);
                 tracing::info!("Saved/merged: {name}/ ({} file(s))", report.copied);
+                for (path, why) in &report.skipped {
+                    tracing::warn!("Could not copy {}: {why}", path.display());
+                    processed.failed.push(crate::pipeline::FailedAsset {
+                        url: String::new(),
+                        path: path.display().to_string(),
+                        error: format!("copy into site folder failed: {why}"),
+                        kind: "copy".into(),
+                    });
+                }
             }
         }
         if processed.dl_str != self.source.project_json {
@@ -261,7 +270,23 @@ impl IccRun<'_> {
         if self.cancel.is_cancelled() {
             return Err(RunError::Cancelled);
         }
-        let zip = output::finalize_site_folder(&site, &self.stem, self.zip, &self.output_dir)?;
+        let zip = {
+            let (site_b, stem_b, out_b) =
+                (site.clone(), self.stem.clone(), self.output_dir.clone());
+            let zip_b = self.zip;
+            let cancel_b = self.cancel.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                output::finalize_site_folder_cancellable(&site_b, &stem_b, zip_b, &out_b, &|| {
+                    cancel_b.is_cancelled()
+                })
+            })
+            .await
+            .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))?;
+            if done.is_err() && self.cancel.is_cancelled() {
+                return Err(RunError::Cancelled);
+            }
+            done?
+        };
         tracing::info!("ICC download complete.");
         Ok(RunReport {
             stem: self.stem,

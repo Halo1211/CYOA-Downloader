@@ -227,8 +227,11 @@ pub fn infer_dynamic_asset_paths(text: &str) -> BTreeMap<String, BTreeSet<String
     }
 
     let mut inferred: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // images x prefixes can explode on hostile scripts: bound the expansion.
+    const MAX_INFERRED: usize = 20_000;
+    let mut produced = 0usize;
     if let (Some(arr), Some(lit)) = (ASSET_ARRAY.as_ref(), IMAGE_LITERAL.as_ref()) {
-        for a in arr.captures_iter(text) {
+        'arrays: for a in arr.captures_iter(text) {
             if !is_img_name(&a[1]) {
                 continue;
             }
@@ -244,6 +247,10 @@ pub fn infer_dynamic_asset_paths(text: &str) -> BTreeMap<String, BTreeSet<String
                 for prefix in &prefixes {
                     if raw.starts_with(prefix.as_str()) {
                         continue;
+                    }
+                    produced += 1;
+                    if produced > MAX_INFERRED {
+                        break 'arrays;
                     }
                     inferred.entry(raw.to_owned()).or_default().insert(format!(
                         "{}/{}",
@@ -482,10 +489,9 @@ impl Rewriter<'_> {
                 continue;
             };
             for n in lo..=hi {
-                let asset = python_urljoin(
-                    referrer,
-                    &format!("{}{n}{}", group(&c, "prefix"), group(&c, "suffix")),
-                );
+                // Relative to the document (as the browser resolves an
+                // element src), not the script: prefetch picks the base.
+                let asset = format!("{}{n}{}", group(&c, "prefix"), group(&c, "suffix"));
                 if seen_numeric.insert(asset.clone()) {
                     self.prefetch(&asset, false, referrer, &mut seen);
                 }
@@ -520,7 +526,7 @@ impl Rewriter<'_> {
                     }
                 }
                 for v in values {
-                    let asset = python_urljoin(referrer, &format!("{prefix}{v}{suffix}"));
+                    let asset = format!("{prefix}{v}{suffix}");
                     self.prefetch(&asset, false, referrer, &mut seen);
                 }
             }
@@ -704,11 +710,13 @@ mod tests {
                 .unwrap()
                 .iter()
                 .map(|c| {
-                    (
-                        s(&c[0]).to_owned(),
-                        s(&c[1]).to_owned(),
-                        c[2].as_str().map(str::to_owned),
-                    )
+                    let mut url = s(&c[0]).to_owned();
+                    // Intentional fix (pass 7): generated element URLs resolve
+                    // against the document, not the script's js/ folder.
+                    if matches!(s(&case["name"]), "random-range" | "template") {
+                        url = url.replacen("/cyoa/js/", "/cyoa/", 1);
+                    }
+                    (url, s(&c[1]).to_owned(), c[2].as_str().map(str::to_owned))
                 })
                 .collect();
             if got != s(&case["output"]) || sink.calls != want_calls {

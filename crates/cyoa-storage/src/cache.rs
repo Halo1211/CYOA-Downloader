@@ -96,6 +96,9 @@ fn index_text(index: &BTreeMap<String, String>) -> Result<String, serde_json::Er
     Ok(format!("{{{}}}", fields.join(", ")))
 }
 
+/// Largest cached payload read back (cached images are far smaller).
+const MAX_PAYLOAD_BYTES: u64 = 512 << 20;
+
 /// Stream the payload, hashing as it is read; return bytes only if the digest matches.
 fn read_verified(path: &Path, expected: &str) -> io::Result<Option<Vec<u8>>> {
     if is_link_or_junction(path) {
@@ -112,6 +115,11 @@ fn read_verified(path: &Path, expected: &str) -> io::Result<Option<Vec<u8>>> {
         }
         hash.update(&chunk[..count]);
         bytes.extend_from_slice(&chunk[..count]);
+        if bytes.len() as u64 > MAX_PAYLOAD_BYTES {
+            // A replaced/corrupt payload cannot match; stop before it
+            // exhausts memory.
+            return Ok(None);
+        }
     }
     Ok((hex(&hash.finalize()) == expected).then_some(bytes))
 }

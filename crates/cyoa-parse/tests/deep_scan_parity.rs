@@ -22,6 +22,26 @@ fn deep_scan_matches_python() {
             assert_eq!(got["images"].as_array().unwrap().len(), 1, "{src}");
             continue;
         }
+        // Intentional fixes of Python bugs (pass 7): a direct audio URL is not
+        // also an image, and `.MP3` playlist entries are audio.
+        let want = if src.contains("\"useAudioURL\"") || src.contains("song.flac") {
+            let audio: Vec<Value> = want["audio"].as_array().unwrap().clone();
+            let images: Vec<Value> = want["images"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| !audio.contains(v))
+                .cloned()
+                .collect();
+            json!({"images": images, "audio": audio, "youtube": want["youtube"]})
+        } else if src.contains("music/a.MP3") {
+            let mut audio: Vec<Value> = want["audio"].as_array().unwrap().clone();
+            audio.push(json!("music/a.MP3"));
+            audio.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            json!({"images": want["images"], "audio": audio, "youtube": want["youtube"]})
+        } else {
+            want
+        };
         if got != want {
             fails.push(format!("{src}\n  got  {got}\n  want {want}"));
         }

@@ -415,7 +415,14 @@ fn relpath(from_file: &str, to_file: &str) -> String {
     let common = from_dir
         .iter()
         .zip(&to)
-        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        // Case only folds on Windows; elsewhere `A/` and `a/` differ.
+        .take_while(|(a, b)| {
+            if cfg!(windows) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        })
         .count();
     let mut parts: Vec<&str> = vec![".."; from_dir.len() - common];
     parts.extend(&to[common..]);

@@ -123,7 +123,8 @@ async fn mirror_get_with_retries(
         // 21600 s parser limit) wins, otherwise the 0/2/4 s backoff (max 120 s).
         let delay = match retry_after.as_deref() {
             Some(v) => {
-                let ra = cyoa_net::retry::retry_after_seconds(Some(v), now).min(21_600.0);
+                let ra = cyoa_net::retry::retry_after_seconds(Some(v), now)
+                    .min(cyoa_net::retry::MAX_RETRY_AFTER_SECS);
                 if ra > 0.0 { ra } else { backoff.min(120.0) }
             }
             None => backoff.min(120.0),

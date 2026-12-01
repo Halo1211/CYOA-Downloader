@@ -432,16 +432,18 @@ impl Rewriter<'_> {
 
         let mut html_base_url = url.to_owned();
         let mut has_base = false;
-        if let Some(path) = find_all(&doc, &|e| e.name == "base" && e.attr("href").is_some())
-            .into_iter()
-            .next()
-        {
-            let href = at(&doc, &path).attr("href").unwrap_or("").to_owned();
+        // The first base wins; every base tag is removed, or the next one
+        // would take effect over the rewritten local references.
+        let bases = find_all(&doc, &|e| e.name == "base" && e.attr("href").is_some());
+        if let Some(path) = bases.first() {
+            let href = at(&doc, path).attr("href").unwrap_or("").to_owned();
             if let Some(candidate) = normalize_remote_url(&href, Some(url), self.start_url) {
                 html_base_url = candidate;
                 has_base = true;
             }
-            at_mut(&mut doc, &path).removed = true;
+        }
+        for path in &bases {
+            at_mut(&mut doc, path).removed = true;
         }
 
         let lower = html_text.to_lowercase();

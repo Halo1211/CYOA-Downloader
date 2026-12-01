@@ -461,7 +461,10 @@ pub fn extract_embedded_project_from_js(js_text: &str) -> Option<String> {
             let Some(brace) = find_char(js_text, "{", idx) else {
                 break;
             };
-            if let Some(block) = block_at(js_text, brace) {
+            // A commented-out declaration must not win over the live one.
+            if !in_js_comment(js_text, byte_of(js_text, idx))
+                && let Some(block) = block_at(js_text, brace)
+            {
                 return Some(block);
             }
             start = idx + marker.chars().count();
@@ -546,11 +549,54 @@ pub fn parse_jsonish_text(text: &str) -> Option<Value> {
         if let Ok(value) = serde_json::from_str(candidate) {
             return Some(value);
         }
-        if let Ok(value) = json5::from_str::<Value>(candidate) {
+        if let Some(value) = json5_bounded(candidate) {
             return Some(value);
         }
     }
     None
+}
+
+/// Maximum `[`/`{` nesting handed to json5, whose deserializer recurses
+/// without a depth guard (deep input would overflow the stack).
+const JSON5_MAX_DEPTH: usize = 128;
+
+/// `json5::from_str`, refused for input nested deeper than
+/// [`JSON5_MAX_DEPTH`]. Strings and comments are skipped while counting.
+pub fn json5_bounded(text: &str) -> Option<Value> {
+    let b = text.as_bytes();
+    let (mut i, mut depth) = (0usize, 0usize);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > JSON5_MAX_DEPTH {
+                    return None;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    json5::from_str(text).ok()
 }
 
 /// Python: `json.dumps(obj, ensure_ascii=False, separators=(",", ":"))` == serde_json compact.
@@ -596,6 +642,21 @@ pub fn extract_project_text_from_payload(text: &str) -> Option<String> {
 #[cfg(test)]
 mod brace_comment_tests {
     use super::*;
+
+    #[test]
+    fn json5_refuses_deep_nesting() {
+        let deep = format!("{}0{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(json5_bounded(&deep).is_none());
+        assert!(json5_bounded("{a: [1, '[[[', /* [[[ */ 2],}").is_some());
+    }
+
+    #[test]
+    fn commented_out_app_marker_does_not_win() {
+        let js = "// app:{rows:[{title:'Preview'}]}
+const current={rows:[{title:'Live'}]};";
+        let got = extract_embedded_project_from_js(js).unwrap_or_default();
+        assert!(!got.contains("Preview"), "{got}");
+    }
 
     #[test]
     fn commented_out_declaration_does_not_win() {

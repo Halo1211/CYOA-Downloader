@@ -62,13 +62,16 @@ pub const AUDIO_FIELDS: &[&str] = &[
 ];
 
 static YOUTUBE_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:https?://)?(?:www\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/")
+    Regex::new(
+        r"(?i)\A\s*(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)(?::\d+)?/",
+    )
         .ok()
 });
 static YOUTUBE_ID_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_-]{11}\z").ok());
-static SOUNDCLOUD_URL_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:https?://)?(?:www\.)?soundcloud\.com/").ok());
+static SOUNDCLOUD_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\A\s*(?:https?:)?(?://)?(?:[a-z0-9-]+\.)*soundcloud\.com(?::\d+)?/").ok()
+});
 static PROSE_IMAGE_URL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)https?:/{1,2}[^\s"<>]+"#).ok());
 static CSS_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -294,4 +297,19 @@ pub fn extract_image_references(
         refs.insert(text.to_owned());
     }
     refs
+}
+
+#[cfg(test)]
+mod media_host_tests {
+    use super::*;
+
+    #[test]
+    fn media_hosts_match_the_host_only() {
+        assert!(is_youtube_url("https://www.youtube.com/watch?v=x"));
+        assert!(is_youtube_url("https://m.youtube.com/watch?v=x"));
+        assert!(is_youtube_url("youtu.be/abc"));
+        assert!(!is_youtube_url("https://cdn.test/youtube.com/banner.png"));
+        assert!(is_soundcloud_url("https://soundcloud.com/a/b"));
+        assert!(!is_soundcloud_url("https://cdn.test/soundcloud.com/x.png"));
+    }
 }

@@ -56,32 +56,32 @@ fn split_url(s: &str) -> Parts<'_> {
 
 // RFC 3986 section 5.2.4, preserving repeated slashes and trailing slash semantics.
 fn remove_dot_segments(path: &str) -> String {
-    let mut input = path.to_owned();
+    // A cursor over `path` (no per-segment string shifting: linear time).
+    let mut input: &str = path;
     let mut output = String::new();
     while !input.is_empty() {
-        if input.starts_with("../") {
-            input.drain(..3);
-        } else if input.starts_with("./") {
-            input.drain(..2);
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
         } else if input.starts_with("/./") {
-            input.replace_range(..3, "/");
+            input = &input[2..];
         } else if input == "/." {
-            input = "/".into();
+            input = "/";
         } else if input.starts_with("/../") || input == "/.." {
-            let terminal = input == "/..";
-            input.replace_range(..if terminal { 3 } else { 4 }, "/");
+            input = if input == "/.." { "/" } else { &input[3..] };
             if let Some(i) = output.rfind('/') {
                 output.truncate(i);
             } else {
                 output.clear();
             }
         } else if input == "." || input == ".." {
-            input.clear();
+            input = "";
         } else {
             let start = usize::from(input.starts_with('/'));
             let end = input[start..].find('/').map_or(input.len(), |i| start + i);
             output.push_str(&input[..end]);
-            input.drain(..end);
+            input = &input[end..];
         }
     }
     output

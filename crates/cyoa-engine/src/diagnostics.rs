@@ -196,7 +196,7 @@ pub fn dependency_check_report() -> String {
     for (name, exes, group, purpose, install) in externals {
         total += 1;
         let found = if exes.is_empty() {
-            installed_browser()
+            installed_chromium()
         } else if name == "YouTube JS runtime" {
             let found: Vec<&str> = exes
                 .iter()
@@ -274,11 +274,31 @@ pub struct DiagCounts {
 /// Python-interpreter checks (modules, frozen bundle, Selenium/Playwright)
 /// are replaced by the Rust port's built-in components and CDP browser.
 /// Network checks contact example.com (DNS) and Google's generate_204.
+/// The app's network routing for the connectivity probes (proxy, custom
+/// DNS, VPN guard): Diagnostics must not bypass a required VPN.
+#[derive(Clone, Default)]
+pub struct DiagNet {
+    pub proxy: cyoa_net::proxy::ProxyConfig,
+    pub dns: Option<std::sync::Arc<cyoa_net::dns_resolve::CustomResolver>>,
+    pub vpn: Option<std::sync::Arc<cyoa_net::vpn::VpnGuard>>,
+}
+
 pub fn runtime_report(
     output_dir: &Path,
     check_network: bool,
     language: &str,
 ) -> (String, DiagCounts) {
+    runtime_report_net(output_dir, check_network.then(DiagNet::default), language)
+}
+
+/// [`runtime_report`] with network probes routed through `net` (`None`
+/// skips them).
+pub fn runtime_report_net(
+    output_dir: &Path,
+    net: Option<DiagNet>,
+    language: &str,
+) -> (String, DiagCounts) {
+    let check_network = net.is_some();
     let is_id = language.to_lowercase().starts_with("id");
     let mut lines: Vec<String> = Vec::new();
     let mut counts = DiagCounts::default();
@@ -615,26 +635,51 @@ pub fn runtime_report(
             },
         );
     }
-    if check_network {
-        use std::net::ToSocketAddrs;
-        match ("example.com", 443).to_socket_addrs() {
-            Ok(_) => add("PASS", "DNS resolution", "example.com resolved"),
-            Err(e) => add("FAIL", "DNS resolution", &format!("failed: {e}")),
-        }
-        match internet_probe() {
-            Ok(status) if status == 204 || status == 200 => {
-                add("PASS", "Internet connectivity", &format!("HTTP {status}"));
-            }
-            Ok(status) => add(
-                "WARN",
-                "Internet connectivity",
-                &format!("unexpected HTTP {status}"),
-            ),
-            Err(e) => add(
+    if let Some(net) = net.filter(|_| check_network) {
+        if net.vpn.as_ref().is_some_and(|v| !v.satisfied()) {
+            add(
                 "FAIL",
-                "Internet connectivity",
-                &format!("no connection: {e}"),
-            ),
+                "Network checks",
+                "skipped: VPN required but not connected",
+            );
+        } else {
+            let dns_result = match &net.dns {
+                Some(resolver) => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| {
+                        rt.block_on(resolver.lookup("example.com"))
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }),
+                None => {
+                    use std::net::ToSocketAddrs;
+                    ("example.com", 443)
+                        .to_socket_addrs()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            };
+            match dns_result {
+                Ok(()) => add("PASS", "DNS resolution", "example.com resolved"),
+                Err(e) => add("FAIL", "DNS resolution", &format!("failed: {e}")),
+            }
+            match internet_probe(&net) {
+                Ok(status) if status == 204 || status == 200 => {
+                    add("PASS", "Internet connectivity", &format!("HTTP {status}"));
+                }
+                Ok(status) => add(
+                    "WARN",
+                    "Internet connectivity",
+                    &format!("unexpected HTTP {status}"),
+                ),
+                Err(e) => add(
+                    "FAIL",
+                    "Internet connectivity",
+                    &format!("no connection: {e}"),
+                ),
+            }
         }
     } else {
         add("WARN", "Network checks", "skipped by request");
@@ -658,13 +703,16 @@ pub fn runtime_report(
 }
 
 /// GET https://www.google.com/generate_204 (8 s), on a private runtime.
-fn internet_probe() -> Result<u16, String> {
+fn internet_probe(net: &DiagNet) -> Result<u16, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     let client = cyoa_net::client::FetchClient::new(cyoa_net::client::ClientConfig {
         total_timeout: Some(std::time::Duration::from_secs(8)),
+        proxy: net.proxy.clone(),
+        dns: net.dns.clone(),
+        vpn: net.vpn.clone(),
         ..Default::default()
     })
     .map_err(|e| e.to_string())?;

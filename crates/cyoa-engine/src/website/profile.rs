@@ -183,7 +183,8 @@ fn bundle_signals(root: &Path) -> Value {
 }
 fn same_story_routes(doc: &Element, start_url: &str) -> usize {
     let start = crate::localize::py_urlparse(start_url);
-    let scope = format!("{}/", start.path.trim_end_matches('/'));
+    // `/story/index.html` scopes to `/story/` (the route crawler's rule).
+    let scope = super::routes::RouteCrawler::scope_for(start.path);
     let mut seen = HashSet::new();
     collect_elements(doc, &mut Vec::new(), &mut |tag, _| {
         if tag.name == "a"
@@ -345,7 +346,15 @@ mod tests {
             }
             let got =
                 profile_archive_target(dir.path(), case["start_url"].as_str().unwrap()).to_json();
-            let expected = case["profile"].clone();
+            let mut expected = case["profile"].clone();
+            if case["name"] == "routes" {
+                // Intentional fix (pass 7): `/story/index.html` scopes to
+                // `/story/`, so its chapter links are found (Python missed them).
+                expected["detected_engine"] = "multi_route_html".into();
+                expected["effective_strategy"] = "smart".into();
+                expected["reason"] = "same-story document routes were discovered".into();
+                expected["signals"]["same_story_route_count"] = 3.into();
+            }
             assert_eq!(got, expected, "case {}", case["name"]);
             assert_eq!(
                 serde_json::to_string(&got).unwrap(),

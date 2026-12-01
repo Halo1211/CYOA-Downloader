@@ -283,7 +283,9 @@ struct Builder {
     open_count: HashMap<String, usize>,
     preserve_ws: usize,
     current_data: Vec<String>,
-    already_closed_empty: Vec<String>,
+    /// Per-tag count of void elements already closed (BeautifulSoup's
+    /// list, as counts: constant-time lookup on hostile `<br></x>` runs).
+    already_closed_empty: std::collections::HashMap<String, usize>,
     too_deep: bool,
 }
 
@@ -300,7 +302,7 @@ impl Builder {
             open_count: HashMap::new(),
             preserve_ws: 0,
             current_data: Vec::new(),
-            already_closed_empty: Vec::new(),
+            already_closed_empty: std::collections::HashMap::new(),
             too_deep: false,
         }
     }
@@ -415,15 +417,19 @@ impl Builder {
         let is_void = self.soup_starttag(name, attrs);
         if is_void && empty_ok {
             self.handle_endtag(name, false);
-            self.already_closed_empty.push(name.to_owned());
+            *self
+                .already_closed_empty
+                .entry(name.to_owned())
+                .or_insert(0) += 1;
         }
     }
 
     fn handle_endtag(&mut self, name: &str, check_already_closed: bool) {
         if check_already_closed
-            && let Some(pos) = self.already_closed_empty.iter().position(|t| t == name)
+            && let Some(n) = self.already_closed_empty.get_mut(name)
+            && *n > 0
         {
-            self.already_closed_empty.remove(pos);
+            *n -= 1;
         } else {
             self.soup_endtag(name);
         }

@@ -49,6 +49,8 @@ fn v4_internal(ip: Ipv4Addr) -> bool {
     let [a, b, c, d] = ip.octets();
     match a {
         0 | 10 | 127 | 224..=255 => true,
+        // Carrier-grade NAT / Tailscale-style VPN addresses.
+        100 => (64..=127).contains(&b),
         169 => b == 254,
         172 => (16..=31).contains(&b),
         192 => (b == 0 && c == 0 && d != 9 && d != 10) || (b == 0 && c == 2) || b == 168,
@@ -189,6 +191,14 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).expect("test URL")
+    }
+
+    #[test]
+    fn cgnat_range_is_internal() {
+        assert!(ip_is_internal("100.101.102.103".parse().unwrap()));
+        assert!(ip_is_internal("100.64.0.1".parse().unwrap()));
+        assert!(!ip_is_internal("100.128.0.1".parse().unwrap()));
+        assert!(!ip_is_internal("100.63.255.255".parse().unwrap()));
     }
 
     fn p(origin: Option<&str>) -> DestinationPolicy {

@@ -113,12 +113,11 @@ fn preflight_file(f: &mut File, limits: ArchiveLimits) -> Result<(), ArchiveErro
     if f.read_exact(&mut tail).is_err() {
         return Ok(());
     }
-    let Some(pos) = rpos(&tail, EOCD) else {
+    // The real record is the one whose comment length reaches exactly the
+    // end of the file: a fake signature inside the comment does not.
+    let Some(pos) = eocd_pos(&tail) else {
         return Ok(());
     };
-    if tail.len() < pos + 22 {
-        return Ok(());
-    }
     let disk = u16at(&tail, pos + 8);
     let count = u16at(&tail, pos + 10);
     let cd = u32at(&tail, pos + 12);
@@ -150,6 +149,16 @@ fn preflight_file(f: &mut File, limits: ArchiveLimits) -> Result<(), ArchiveErro
         ));
     }
     Ok(())
+}
+fn eocd_pos(tail: &[u8]) -> Option<usize> {
+    let mut end = tail.len();
+    while let Some(pos) = rpos(&tail[..end], EOCD) {
+        if pos + 22 <= tail.len() && pos + 22 + usize::from(u16at(tail, pos + 20)) == tail.len() {
+            return Some(pos);
+        }
+        end = pos + EOCD.len() - 1;
+    }
+    None
 }
 fn rpos(b: &[u8], n: &[u8]) -> Option<usize> {
     b.windows(n.len()).rposition(|w| w == n)

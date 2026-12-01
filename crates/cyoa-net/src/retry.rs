@@ -6,7 +6,10 @@
 //! Media: 4 direct attempts, 1 page-like attempt, 0 after gallery prehandling.
 //! Domain backoff persists across requests, including the terminal failure.
 //! urllib3 caps its own Retry-After parser at 21600 s and backoff at 120 s; the media
-//! helper bypasses that parser: its Retry-After is uncapped; domain backoff caps at 300 s.
+//! helper bypasses that parser; both Retry-After paths cap at 300 s, as does domain backoff.
+
+/// Longest server-requested retry wait honoured (seconds).
+pub const MAX_RETRY_AFTER_SECS: f64 = 300.0;
 
 use std::future::Future;
 
@@ -211,7 +214,11 @@ impl MediaRetryPolicy {
         {
             return None;
         }
-        let delay = backoff.max(retry_after_seconds(retry_after, now));
+        // A hostile or broken Retry-After must not park a download for
+        // years: cap the server-requested wait.
+        let delay = backoff
+            .max(retry_after_seconds(retry_after, now))
+            .min(MAX_RETRY_AFTER_SECS);
         Some(if status == 429 {
             delay.max(self.wait_time)
         } else {

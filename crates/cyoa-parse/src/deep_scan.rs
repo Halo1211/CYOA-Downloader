@@ -166,10 +166,13 @@ impl Walker {
                         self.out
                             .youtube
                             .insert(format!("https://www.youtube.com/watch?v={v}"));
-                    } else if AUDIO_EXTENSIONS
-                        .iter()
-                        .any(|e| v.split(['?', '#']).next().unwrap_or(v).ends_with(e))
-                    {
+                    } else if AUDIO_EXTENSIONS.iter().any(|e| {
+                        v.split(['?', '#'])
+                            .next()
+                            .unwrap_or(v)
+                            .to_ascii_lowercase()
+                            .ends_with(e)
+                    }) {
                         self.out.audio.insert(v.to_owned());
                     }
                 }
@@ -243,7 +246,13 @@ impl Walker {
                 o.audio.insert(v.to_owned());
             }
         }
-        o.images.extend(extract_image_references(v, false, true));
+        // A direct audio URL stays audio (embed settings and size limits).
+        let audio_now = o.audio.clone();
+        o.images.extend(
+            extract_image_references(v, false, true)
+                .into_iter()
+                .filter(|u| !audio_now.contains(u)),
+        );
         if let Some(re) = MD_IMG_RE.as_ref() {
             for c in re.captures_iter(v) {
                 o.images.insert(c[1].to_owned());
@@ -279,9 +288,9 @@ pub fn deep_scan_project_assets(project_str: &str) -> DeepScan {
     if let Ok(v) = serde_json::from_str::<Value>(project_str) {
         return deep_scan_value(&v);
     }
-    match json5::from_str::<Value>(project_str) {
-        Ok(v) => deep_scan_value(&v),
-        Err(_) => DeepScan::default(),
+    match crate::project::json5_bounded(project_str) {
+        Some(v) => deep_scan_value(&v),
+        None => DeepScan::default(),
     }
 }
 

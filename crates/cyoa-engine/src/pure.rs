@@ -82,6 +82,7 @@ impl PureRun<'_> {
             let base = crate::website::js::directory_base_url(&url);
             let mut sink = MirrorSink::new(site_c, &url, &base, client, handle, cancel, 512 << 20);
             sink.workers = workers;
+            sink.deep_limits = policy.deep_limits;
             sink.archive_strategy = policy.strategy.clone();
             sink.ai = ai_rt;
             let (profile, effective) = if auto {
@@ -111,7 +112,11 @@ impl PureRun<'_> {
 
         // Auto: localize assets of a project.json the archive happened to save.
         if auto && !self.custom_fallback {
-            self.recover_captured_project(&site).await?;
+            // Assets resolve against where project.json really came from
+            // (after redirects), not the URL the user entered.
+            let project_source = sink.source_for_local.get("project.json").cloned();
+            self.recover_captured_project(&site, project_source.as_deref())
+                .await?;
         }
 
         let manifest_site = site.clone();
@@ -259,7 +264,12 @@ impl PureRun<'_> {
     }
 
     /// `_recover_captured_project_assets`.
-    async fn recover_captured_project(&self, site: &Path) -> Result<(), RunError> {
+    async fn recover_captured_project(
+        &self,
+        site: &Path,
+        project_source: Option<&str>,
+    ) -> Result<(), RunError> {
+        let source_url = project_source.unwrap_or(self.url);
         let project_path = site.join("project.json");
         if !project_path.is_file() {
             return Ok(());
@@ -293,10 +303,10 @@ impl PureRun<'_> {
                 download_dir: Some(tmp.clone()),
                 report_dir: Some(site.to_path_buf()),
                 site_folder: Some(site.to_path_buf()),
-                source_url: self.url.to_owned(),
+                source_url: source_url.to_owned(),
                 ..Default::default()
             };
-            let base = cyoa_parse::discover::strip_document_from_url(self.url);
+            let base = cyoa_parse::discover::strip_document_from_url(source_url);
             let ctx = crate::run::build_ctx(
                 &self.run_opts,
                 &self.client,
@@ -306,7 +316,7 @@ impl PureRun<'_> {
                 self.cache.clone(),
                 self.spool_dir.clone(),
             );
-            let processed =
+            let mut processed =
                 pipeline::process_images(&normalized, &base, ctx, &opts, self.progress.clone())
                     .await?;
             for name in ["images", "audio"] {
@@ -319,6 +329,15 @@ impl PureRun<'_> {
                         "Recovered {} captured-project file(s) in {name}/",
                         report.copied
                     );
+                    for (path, why) in &report.skipped {
+                        tracing::warn!("Could not copy {}: {why}", path.display());
+                        processed.failed.push(crate::pipeline::FailedAsset {
+                            url: String::new(),
+                            path: path.display().to_string(),
+                            error: format!("copy into site folder failed: {why}"),
+                            kind: "copy".into(),
+                        });
+                    }
                 }
             }
             if processed.dl_str != normalized {

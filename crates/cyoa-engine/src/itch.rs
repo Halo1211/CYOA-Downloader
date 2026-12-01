@@ -284,7 +284,14 @@ pub fn resolve_itch_api_key(
         .unwrap_or("session");
     if storage == "keyring"
         && let Some(key) = keyring
-            .and_then(|api| api.get_password(KEYRING_SERVICE, KEYRING_USER))
+            .and_then(|api| {
+                api.get_password(KEYRING_SERVICE, KEYRING_USER)
+                    .filter(|key| !key.is_empty())
+                    // Where the settings migration stores a plaintext key.
+                    .or_else(|| {
+                        api.get_password(cyoa_storage::secrets::KEYRING_SERVICE, KEYRING_USER)
+                    })
+            })
             .filter(|key| !key.is_empty())
     {
         return ResolvedKey {

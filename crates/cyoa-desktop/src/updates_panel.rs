@@ -428,7 +428,7 @@ impl UpdatesPanel {
                                                         {
                                                             requeue.push((
                                                                 r.url.clone(),
-                                                                String::new(),
+                                                                r.name.clone(),
                                                             ));
                                                             self.history_status =
                                                                 "Queued for download".into();

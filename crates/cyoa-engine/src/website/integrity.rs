@@ -195,10 +195,23 @@ impl Checker {
     /// `_local_candidate(owner, ref)`.
     fn local_candidate(&self, owner: &Path, r: &str) -> PathBuf {
         let clean = unquote(split_query(r));
-        if clean.starts_with('/') {
+        let candidate = if clean.starts_with('/') {
             normpath(&self.root.join(strip_leading_seps(&clean)))
+        } else if Path::new(&clean).has_root()
+            || Path::new(&clean)
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_)))
+        {
+            // `\\host\share\x.css` or `C:\x.css`: never probe it (an SMB
+            // probe leaks Windows credentials).
+            return self.root.join(".invalid-reference");
         } else {
             normpath(&owner.parent().unwrap_or(&self.root).join(clean))
+        };
+        if candidate.starts_with(&self.root) {
+            candidate
+        } else {
+            self.root.join(".invalid-reference")
         }
     }
 
@@ -356,6 +369,21 @@ pub fn validate_integrity(root: &Path) -> Integrity {
                 let c = ck.local_candidate(&html_path, href);
                 if c.is_file() && reachable.insert(c.clone()) {
                     queue.push(c);
+                }
+            }
+        }
+        // `<style>@import "theme.css";</style>` also makes theme.css live.
+        for style in all.iter().filter(|e| e.name == "style") {
+            let mut parts = Vec::new();
+            get_text_spaced(style, &mut parts);
+            let css = strip_comments(&parts.join(" "));
+            for m in captures_group1(&CSS_IMPORT_RE, &css) {
+                let r = strip_value(m);
+                if is_local(r) {
+                    let c = ck.local_candidate(&html_path, r);
+                    if c.is_file() && reachable.insert(c.clone()) {
+                        queue.push(c);
+                    }
                 }
             }
         }

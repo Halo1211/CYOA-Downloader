@@ -442,11 +442,27 @@ impl DownloaderApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let out = std::path::PathBuf::from(&self.settings.output_dir);
         let lang = lang_key();
+        // Probes use the applied proxy/DNS/VPN settings; invalid settings
+        // skip them rather than fall back to a direct connection.
+        let net = match self.net_runtime() {
+            Ok(rt) => Some(cyoa_engine::diagnostics::DiagNet {
+                proxy: rt.proxy,
+                dns: rt.dns,
+                vpn: rt.vpn,
+            }),
+            Err(e) => {
+                self.log
+                    .push(format!("Diagnostics: network checks skipped: {e}"));
+                None
+            }
+        };
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("diagnostics".into())
             .spawn(move || {
-                let _ = tx.send(cyoa_engine::diagnostics::runtime_report(&out, true, lang));
+                let _ = tx.send(cyoa_engine::diagnostics::runtime_report_net(
+                    &out, net, lang,
+                ));
                 ctx.request_repaint();
             });
         if spawned.is_ok() {

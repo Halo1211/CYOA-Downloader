@@ -153,19 +153,36 @@ pub fn gallery_html(record: &Value, pages: &[Value], cover: &str) -> String {
         ),
         true,
     );
-    let figures = pages.iter().enumerate().map(|(i,item)| { let local = item.get("local").map(py_string).unwrap_or_default(); let n=i+1; format!("<figure><img src=\"{}\" loading=\"lazy\" alt=\"Page {n}\"><figcaption>Page {n}</figcaption></figure>", html_escape(&local,true)) }).collect::<Vec<_>>().join("\n");
+    let figures = pages.iter().enumerate().map(|(i,item)| { let local = item.get("local").map(py_string).unwrap_or_default(); let n=i+1; format!("<figure><img src=\"{}\" loading=\"lazy\" alt=\"Page {n}\"><figcaption>Page {n}</figcaption></figure>", html_escape(&url_path(&local),true)) }).collect::<Vec<_>>().join("\n");
     let cover_html = if cover.is_empty() {
         String::new()
     } else {
         format!(
             "<img class=\"cover\" src=\"{}\" alt=\"Cover\">",
-            html_escape(cover, true)
+            html_escape(&url_path(cover), true)
         )
     };
     format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{title}</title><style>\n:root{{color-scheme:dark}}body{{margin:0;background:#0b0f16;color:#e5e7eb;font:15px system-ui,sans-serif}}\nheader{{position:sticky;top:0;z-index:2;padding:12px 18px;background:#111827ee;border-bottom:1px solid #263244}}\nh1{{font-size:18px;margin:0 0 4px}}a{{color:#67e8f9}}main{{max-width:1500px;margin:auto;padding:16px}}\n.cover{{display:block;max-width:min(460px,100%);max-height:420px;object-fit:contain;margin:0 auto 18px;border-radius:10px}}\nfigure{{margin:0 0 18px;background:#111827;border:1px solid #263244;border-radius:10px;overflow:hidden}}\nfigure img{{display:block;width:100%;height:auto}}figcaption{{padding:8px 12px;color:#94a3b8}}\n</style></head><body><header><h1>{title}</h1><a href=\"{source}\">Original CYOA.CAFE record</a></header>\n<main>{cover_html}{figures}</main></body></html>"
     )
 }
+/// Percent-encode a relative file path for use as a URL (`#`, `?`, `%` in
+/// a saved file name are part of the name, not URL syntax).
+fn url_path(local: &str) -> String {
+    const SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}');
+    percent_encoding::utf8_percent_encode(local, SET).to_string()
+}
+
 fn under_folder(folder: &Path, relative: &str) -> Result<PathBuf, String> {
     let root = fs::canonicalize(folder).map_err(|e| e.to_string())?;
     let target = folder.join(relative);

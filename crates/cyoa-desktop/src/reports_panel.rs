@@ -46,14 +46,23 @@ pub fn results_csv(rows: &[ResultRow]) -> Result<Vec<u8>, String> {
         .from_writer(Vec::new());
     w.write_record(["result_type", "status", "url", "mode", "filename", "error"])
         .map_err(|e| e.to_string())?;
+    // Cells starting with = + - @ (or tab/CR) run as formulas in Excel:
+    // prefix untrusted values with an apostrophe.
+    let safe = |v: &str| -> String {
+        if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            format!("'{v}")
+        } else {
+            v.to_owned()
+        }
+    };
     for r in rows {
         w.write_record([
-            &r.result_type,
-            &r.status,
-            &r.url,
-            &r.mode,
-            &r.filename,
-            &r.error,
+            safe(&r.result_type),
+            safe(&r.status),
+            safe(&r.url),
+            safe(&r.mode),
+            safe(&r.filename),
+            safe(&r.error),
         ])
         .map_err(|e| e.to_string())?;
     }
