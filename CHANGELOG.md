@@ -3,7 +3,7 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
-## v1.1.8 — December 1, 2026
+## v1.1.8 — December 2, 2026
 
 ### Fixes
 - Network: the VPN guard is re-checked before every redirect hop and POST; CDN headers follow redirects; a corporate proxy on a private address is no longer blocked, while a direct request to that proxy host still is; a date-form `Retry-After` no longer stalls a download; oversized or broken downloads report the real error (and are retried) instead of "cancelled"; custom DNS-over-TCP/TLS tries every server address without one dead address using up the timeout.
@@ -13,6 +13,11 @@ instructions are in [README.md](README.md) and the linked guides.
 - AI keys: moving to keyring storage never deletes a key before it is safely in the keyring; Clear Key and the Enabled toggle no longer bring back a cleared key or drop the session key after reopening Settings.
 - Offline viewers: a registration rejected because `viewers.json` is unreadable leaves the existing archive untouched; registering and removing viewers at the same time is safe.
 - Retry Images no longer corrupts longer JSON-escaped URLs that share a prefix.
+- YouTube music: an outdated yt-dlp is updated automatically (fixes HTTP 403 on tracks); `yt:ID` track links are recognised.
+- Images: expired DeviantArt links get a fresh token; blocked Gelbooru servers and DNS-blocked hosts (e.g. neocities) are reached through a working mirror or public DNS; files the origin deleted (404/410) are recovered from the Wayback Machine when archived.
+- CYOA.CAFE: credit links in text are no longer treated as missing images; ICC builds with the project inside `app.js` download in full; custom-engine sites keep all their assets.
+- Offline viewers: analytics scripts are skipped, bundle-internal module names are no longer fetched, and reports say "HTTP 404" instead of "request failed".
+- Cache: "Access is denied" while antivirus scans a new file is retried instead of failing.
 - Plus the pass 5–6 bug-hunt fixes across CYOAP, CYOA.CAFE, fonts, routes, itch, ZIP output, DNS, preview, audio, embedding, verify, updates and the CYOA Manager (see the commit history).
 
 ## v1.1.7 — November 26, 2026
