@@ -34,6 +34,9 @@ pub enum DiscoverError {
     Fetch(#[from] FetchError),
     #[error("Could not download page HTML.")]
     PageUnavailable,
+    /// The entry page answered with an HTTP error (e.g. a deleted site).
+    #[error("Could not download page HTML: the site answered HTTP {0}.")]
+    PageStatus(u16),
     #[error("Project search finished without result.")]
     NotFound,
 }
@@ -44,6 +47,16 @@ async fn request_text(
     cancel: &CancellationToken,
     cap: u64,
 ) -> Result<Option<String>, FetchError> {
+    Ok(request_page(client, url, cancel, cap).await?.ok())
+}
+
+/// `request_text` that keeps the HTTP status of a failed page.
+async fn request_page(
+    client: &FetchClient,
+    url: &str,
+    cancel: &CancellationToken,
+    cap: u64,
+) -> Result<Result<String, u16>, FetchError> {
     let parsed = Url::parse(url)
         .map_err(|_| FetchError::Policy(cyoa_net::policy::PolicyError::InvalidUrl))?;
     let opts = FetchOptions {
@@ -52,12 +65,12 @@ async fn request_text(
     };
     let response = client.get(&parsed, &opts, cancel).await?;
     if !response.status.is_success() {
-        return Ok(None);
+        return Ok(Err(response.status.as_u16()));
     }
     // Python get_source: try_decode_bytes(response.content) (BOM/UTF-16/
     // UTF-32 aware), not the response charset and not lossy UTF-8.
     let bytes = FetchClient::bytes(response, cap).await?;
-    Ok(Some(try_decode_bytes(&bytes, "")))
+    Ok(Ok(try_decode_bytes(&bytes, "")))
 }
 
 async fn candidate(
@@ -379,10 +392,11 @@ async fn get_at_depth(
     {
         return Ok(found);
     }
-    let source = request_text(client, url, cancel, MAX_PAGE_BYTES).await?;
-    let Some(source) = source else {
-        // Python's get_project_source returns (None, "") on page-fetch failure.
-        return Err(DiscoverError::PageUnavailable);
+    let source = match request_page(client, url, cancel, MAX_PAGE_BYTES).await? {
+        Ok(source) => source,
+        // Python's get_project_source returns (None, "") on page-fetch
+        // failure; the status tells a deleted site from a network problem.
+        Err(status) => return Err(DiscoverError::PageStatus(status)),
     };
 
     let hints = scan_html_for_project_hints(&source, url, &base_url, false);
@@ -653,7 +667,7 @@ mod tests {
             .await;
         assert!(matches!(
             resolve(&s, "/missing.html").await,
-            Err(DiscoverError::PageUnavailable)
+            Err(DiscoverError::PageStatus(404))
         ));
     }
     #[tokio::test]

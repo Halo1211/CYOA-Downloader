@@ -699,7 +699,8 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 continue;
             }
             Err(cyoa_net::client::FetchError::Http(_)) => {
-                last_error = "fetch_response returned None".to_owned();
+                last_error =
+                    format!("connection failed: could not reach {host} (site offline or blocked)");
                 transport_exhausted = true;
                 ctx.headless_gate.record_transport_failure(&host);
                 ctx.domain.record_failure(&asset_url, || 0.5);
@@ -1388,7 +1389,13 @@ mod tests {
         .unwrap();
         let started = std::time::Instant::now();
         let result = fetch_one(&context, "a.png").await;
-        assert_eq!(result.error, "fetch_response returned None");
+        assert!(
+            result
+                .error
+                .starts_with("connection failed: could not reach "),
+            "{}",
+            result.error
+        );
         // 1 initial + 3 transport retries (Python urllib3 Retry); then the media
         // loop stops instead of multiplying attempts.
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 4);

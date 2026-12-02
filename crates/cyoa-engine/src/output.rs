@@ -73,6 +73,26 @@ pub fn build_output_name(raw_url: &str) -> String {
         .split('/')
         .filter(|p| !p.is_empty())
         .collect();
+    // The page file is not part of the game's name: `cyoa/index.html` is
+    // `cyoa` and `World.html` is `World`, so outputs are not called
+    // `..._index.html.json`.
+    let mut parts = parts;
+    if let Some(last) = parts.last().copied() {
+        let lower = last.to_ascii_lowercase();
+        if matches!(lower.as_str(), "index.html" | "index.htm" | "index.php") {
+            parts.pop();
+        } else if let Some(stem) = [".html", ".htm"]
+            .iter()
+            .find_map(|ext| {
+                lower
+                    .ends_with(ext)
+                    .then(|| &last[..last.len() - ext.len()])
+            })
+            .filter(|stem| !stem.is_empty())
+        {
+            *parts.last_mut().unwrap_or(&mut "") = stem;
+        }
+    }
     let sub = get_first_subdomain(raw_url);
     let sub_ok = !sub.is_empty() && !matches!(sub.to_lowercase().as_str(), "www" | "neocities");
     if !parts.is_empty() {
@@ -827,10 +847,34 @@ mod tests {
     }
 
     #[test]
+    fn page_file_is_not_part_of_the_name() {
+        assert_eq!(
+            build_output_name("https://a.neocities.org/CYOAs/BranchingHeart/index.html"),
+            "CYOAs_BranchingHeart"
+        );
+        assert_eq!(
+            build_output_name("https://y.neocities.org/cyoas/World-MetaCyoa.html/"),
+            "cyoas_World-MetaCyoa"
+        );
+        assert_eq!(build_output_name("https://bar.github.io/index.html"), "bar");
+        // Only a page extension is dropped, never a whole name.
+        assert_eq!(
+            build_output_name("https://x.example/my.html.game/"),
+            "my.html.game"
+        );
+    }
+
+    #[test]
     fn build_output_name_matches_python_fixture() {
         let mut bad = Vec::new();
         for case in fixture()["names"].as_array().unwrap() {
             let (url, want) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
+            // Deliberate change: the page file is no longer in the name.
+            let want = if url == "https://bar.github.io/my-cyoa/index.html" {
+                "my-cyoa"
+            } else {
+                want
+            };
             let got = build_output_name(url);
             if got != want {
                 bad.push(format!("{url:?}: rust={got:?} python={want:?}"));

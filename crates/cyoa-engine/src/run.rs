@@ -506,6 +506,14 @@ try using mode: ICC ZIP/Folder or --icc to download
 the viewer HTML/CSS/JS directly without needing a project file."
     )]
     ProjectUnresolved,
+    #[error(
+        "The page is gone: the site answered HTTP {0}. Check the URL; a deleted CYOA may still be on the Wayback Machine (web.archive.org)."
+    )]
+    PageGone(u16),
+    #[error(
+        "The site refused the download (HTTP {0}): it is rate-limited or behind a bot check (e.g. Vercel Security Checkpoint). Try again later."
+    )]
+    PageBlocked(u16),
     #[error("invalid URL: expected an absolute http:// or https:// URL")]
     InvalidUrl,
     #[error("could not prepare output directory: {0}")]
@@ -747,6 +755,17 @@ pub async fn run_download(
         Ok(s) => s,
         Err((e, ai)) => {
             tracing::warn!("project discovery failed: {e}");
+            // A deleted page has nothing to archive: say so instead of
+            // suggesting another download mode.
+            match e {
+                discover_net::DiscoverError::PageStatus(status @ (404 | 410)) => {
+                    return Err(RunError::PageGone(status));
+                }
+                discover_net::DiscoverError::PageStatus(status @ 429) => {
+                    return Err(RunError::PageBlocked(status));
+                }
+                _ => {}
+            }
             // orchestrator.py 484-527: an HTML page without a project payload
             // is archived as a custom viewer website (any output mode).
             let page = discover_net::fetch_page_text(&client, &opts.url, &cancel)
