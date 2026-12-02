@@ -191,6 +191,13 @@ const FEATURES: &[(&str, &str, &str, &str, bool)] = &[
         "itch_enabled",
         false,
     ),
+    (
+        "WB",
+        "Wayback fallback",
+        "Fetch files the site deleted (404) from the Internet Archive. Slower.",
+        "wayback_fallback_enabled",
+        false,
+    ),
 ];
 
 /// Python `f"{x:g}"` (6 significant digits, no trailing zeros).
@@ -2578,6 +2585,7 @@ const FEATURE_COLORS: &[egui::Color32] = &[
     egui::Color32::from_rgb(0x14, 0xb8, 0xa6),
     egui::Color32::from_rgb(0xef, 0x44, 0x44),
     egui::Color32::from_rgb(0xec, 0x48, 0x99),
+    egui::Color32::from_rgb(0x84, 0xcc, 0x16),
 ];
 
 /// Settings-local secondary text (Python overrides `muted` in Settings).

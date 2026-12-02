@@ -24,6 +24,19 @@ pub fn referer(url: &url::Url) -> Option<&'static str> {
         .then_some("https://gelbooru.com/")
 }
 
+static WAYBACK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the Wayback Machine fallback on or off (setting
+/// `wayback_fallback_enabled`, off by default).
+pub fn set_wayback_enabled(on: bool) {
+    WAYBACK_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether missing files may be fetched from the Wayback Machine.
+pub fn wayback_enabled() -> bool {
+    WAYBACK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Internet Archive copy of a file the origin no longer serves (404/410).
 /// `id_` asks Wayback for the original bytes without its toolbar; the
 /// archive redirects to the nearest capture or answers 404 itself.

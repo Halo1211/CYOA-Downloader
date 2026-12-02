@@ -794,7 +794,10 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
         }
         if status == 404 || status == 410 {
             drop(response);
-            if !wayback_tried && let Some(archived) = crate::mirrors::wayback_url(&asset_url) {
+            if !wayback_tried
+                && crate::mirrors::wayback_enabled()
+                && let Some(archived) = crate::mirrors::wayback_url(&asset_url)
+            {
                 wayback_tried = true;
                 tracing::info!("  [Wayback] Origin answered {status}; trying archived copy");
                 let original = std::mem::replace(&mut asset_url, archived);

@@ -237,6 +237,7 @@ fn saved_run_toggles(path: Option<&std::path::Path>) -> RunToggles {
                 .map_or(1, |n| n.clamp(1, 16) as i32),
             itch_only: flag("itch_only", false),
             discord_refresh: flag("discord_refresh_enabled", true),
+            wayback: flag("wayback_fallback_enabled", false),
             ytdlp_cookies: (!cookies.is_empty() && std::path::Path::new(&cookies).is_file())
                 .then(|| std::path::PathBuf::from(&cookies)),
             ..defaults

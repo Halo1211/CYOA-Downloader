@@ -217,6 +217,10 @@ struct Args {
     /// Disable automatic Discord attachment URL recovery for this run.
     #[arg(long)]
     no_discord_refresh: bool,
+    /// Fetch files the origin answers 404/410 for from the Wayback Machine
+    /// (default: settings `wayback_fallback_enabled`, off).
+    #[arg(long)]
+    wayback: bool,
     /// Force GUI.
     #[arg(long)]
     gui: bool,
@@ -1060,6 +1064,7 @@ async fn main() -> ExitCode {
         discord_token: Some(args.discord_token.trim().to_owned()).filter(|t| !t.is_empty()),
         // The flag disables it for this run; the GUI toggle persists it.
         discord_refresh: !args.no_discord_refresh && saved_bool("discord_refresh_enabled", true),
+        wayback: args.wayback || saved_bool("wayback_fallback_enabled", false),
         selenium: if args.no_selenium {
             false
         } else {

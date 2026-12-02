@@ -304,6 +304,9 @@ pub struct Integrations {
     pub itch_only: bool,
     /// Discord API root (tests point it at a local mock).
     pub discord_api_root: String,
+    /// Settings `wayback_fallback_enabled` / `--wayback`: fetch files the
+    /// origin answers 404/410 for from the Wayback Machine.
+    pub wayback: bool,
 }
 
 impl Default for Integrations {
@@ -313,6 +316,7 @@ impl Default for Integrations {
             ytdlp_cookies: None,
             discord_token: None,
             discord_refresh: true,
+            wayback: false,
             selenium: true,
             gallery_dl_mode: "off".into(),
             gallery_dl_path: "gallery-dl".into(),
@@ -608,6 +612,7 @@ pub async fn run_download(
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(RunError::InvalidUrl);
     }
+    crate::mirrors::set_wayback_enabled(opts.integrations.wayback);
     std::fs::create_dir_all(&opts.output_dir)?;
     if !opts.output_dir.is_dir() {
         return Err(std::io::Error::new(

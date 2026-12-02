@@ -14,7 +14,7 @@ instructions are in [README.md](README.md) and the linked guides.
 - Offline viewers: a registration rejected because `viewers.json` is unreadable leaves the existing archive untouched; registering and removing viewers at the same time is safe.
 - Retry Images no longer corrupts longer JSON-escaped URLs that share a prefix.
 - YouTube music: an outdated yt-dlp is updated automatically (fixes HTTP 403 on tracks); `yt:ID` track links are recognised.
-- Images: expired DeviantArt links get a fresh token; blocked Gelbooru servers and DNS-blocked hosts (e.g. neocities) are reached through a working mirror or public DNS; files the origin deleted (404/410) are recovered from the Wayback Machine when archived.
+- Images: expired DeviantArt links get a fresh token; blocked Gelbooru servers and DNS-blocked hosts (e.g. neocities) are reached through a working mirror or public DNS; files the origin deleted (404/410) can be recovered from the Wayback Machine — optional, off by default (Settings → **Wayback fallback**, or `--wayback`).
 - CYOA.CAFE: credit links in text are no longer treated as missing images; ICC builds with the project inside `app.js` download in full; custom-engine sites keep all their assets.
 - Offline viewers: analytics scripts are skipped, bundle-internal module names are no longer fetched, and reports say "HTTP 404" instead of "request failed".
 - Cache: "Access is denied" while antivirus scans a new file is retried instead of failing.
