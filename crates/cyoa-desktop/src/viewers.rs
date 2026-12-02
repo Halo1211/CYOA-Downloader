@@ -278,12 +278,12 @@ impl ViewerPanel {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(crate::i18n::tr("Viewer selection")).family(egui::FontFamily::Name("bold".into())).size(10.0));
                 egui::ComboBox::from_id_salt("preferred_viewer_inline").icon(crate::theme::combo_icon)
-                    .selected_text(self.preferred.clone())
+                    .selected_text(crate::i18n::trd(&self.preferred).to_owned())
                     .width(ui.available_width() - 8.0)
                     .show_ui(ui, |ui| {
                         for label in self.labels() {
                             changed |= ui
-                                .selectable_value(&mut self.preferred, label.clone(), label)
+                                .selectable_value(&mut self.preferred, label.clone(), crate::i18n::trd(&label).to_owned())
                                 .changed();
                         }
                     });
@@ -331,14 +331,14 @@ impl ViewerPanel {
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(
-                                        rec.get("title_en").and_then(Value::as_str).unwrap_or(""),
+                                        rec.get(if crate::i18n::is_indonesian() { "title_id" } else { "title_en" }).and_then(Value::as_str).unwrap_or(""),
                                     )
                                     .family(egui::FontFamily::Name("bold".into()))
                                     .size(10.0),
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        rec.get("use_en").and_then(Value::as_str).unwrap_or(""),
+                                        rec.get(if crate::i18n::is_indonesian() { "use_id" } else { "use_en" }).and_then(Value::as_str).unwrap_or(""),
                                     )
                                     .size(9.0)
                                     .color(muted(ui)),

@@ -685,7 +685,7 @@
    ],
    "setup": [
     [
-     "❔  Quick Start — ID CYOA-v1.1.8",
+     "❔  Quick Start — ID CYOA-v1.1.9",
      "accent",
      [
       [
@@ -2009,7 +2009,7 @@
    ],
    "setup": [
     [
-     "❔  Mulai Cepat — ID CYOA-v1.1.8",
+     "❔  Mulai Cepat — ID CYOA-v1.1.9",
      "accent",
      [
       [
@@ -2794,7 +2794,7 @@
     "🍪 Cookie"
    ]
   ],
-  "header_text": "❔  Help / Guide — CYOA Downloader v1.1.8  ·  CYOA-v1.1.8",
+  "header_text": "❔  Help / Guide — CYOA Downloader v1.1.9  ·  CYOA-v1.1.9",
   "COLOR_MAP": {
    "accent": "#3b82f6",
    "muted": "#64748b",
@@ -3551,7 +3551,7 @@
    ],
    "setup": [
     [
-     "❔  Quick Start — ID CYOA-v1.1.8",
+     "❔  Quick Start — ID CYOA-v1.1.9",
      "accent",
      [
       [
@@ -4875,7 +4875,7 @@
    ],
    "setup": [
     [
-     "❔  Mulai Cepat — ID CYOA-v1.1.8",
+     "❔  Mulai Cepat — ID CYOA-v1.1.9",
      "accent",
      [
       [
@@ -5660,7 +5660,7 @@
     "🍪 Cookie"
    ]
   ],
-  "header_text": "❔  Bantuan / Panduan — CYOA Downloader v1.1.8  ·  CYOA-v1.1.8",
+  "header_text": "❔  Bantuan / Panduan — CYOA Downloader v1.1.9  ·  CYOA-v1.1.9",
   "COLOR_MAP": {
    "accent": "#3b82f6",
    "muted": "#64748b",

@@ -2,6 +2,7 @@
 # F-037 V3: Python-vs-Rust parity of the offline viewer step (orchestrator.py
 # 797-997) on the local fixture site, in embed / zip / both modes.
 # Usage (from repo root): bash scripts/viewer_parity.sh
+# Rust reports the HTTP status ("HTTP 404") where Python said "request failed".
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
@@ -59,7 +60,7 @@ for pref in fetchv auto; do
     for sub in "${STEM}_offline" audio; do
       if [ ! -e "$P/$sub" ] && [ ! -e "$R/$sub" ]; then continue; fi
       if [ ! -e "$P/$sub" ] || [ ! -e "$R/$sub" ]; then echo "MISSING [$name] $sub (py=$([ -e "$P/$sub" ] && echo y || echo n) rs=$([ -e "$R/$sub" ] && echo y || echo n))"; fail=1; continue; fi
-      if diff -r -I "^Generated : " "$P/$sub" "$R/$sub" >"$WORK/$name.$sub.diff"; then echo "OK   [$name] $sub"; else echo "DIFF [$name] $sub"; head -20 "$WORK/$name.$sub.diff"; fail=1; fi
+      if diff -r -I "^Generated : " -I "^  Err  : \(request failed\|HTTP [0-9][0-9]*\)" "$P/$sub" "$R/$sub" >"$WORK/$name.$sub.diff"; then echo "OK   [$name] $sub"; else echo "DIFF [$name] $sub"; head -20 "$WORK/$name.$sub.diff"; fail=1; fi
     done
     pv=$(grep -c "Offline viewer ready" "$WORK/$name.py.log" || true)
     echo "     [$name] python viewer runs: $pv"
@@ -85,7 +86,7 @@ for flag in "" "--both"; do
   for sub in "$off" audio; do
     if [ ! -e "$P/$sub" ] && [ ! -e "$R/$sub" ]; then continue; fi
     if [ ! -e "$P/$sub" ] || [ ! -e "$R/$sub" ]; then echo "MISSING [$name] $sub"; fail=1; continue; fi
-    if diff -r -I "^Generated : " "$P/$sub" "$R/$sub" >"$WORK/$name.diff"; then echo "OK   [$name] $sub"; else echo "DIFF [$name] $sub"; head -30 "$WORK/$name.diff"; fail=1; fi
+    if diff -r -I "^Generated : " -I "^  Err  : \(request failed\|HTTP [0-9][0-9]*\)" "$P/$sub" "$R/$sub" >"$WORK/$name.diff"; then echo "OK   [$name] $sub"; else echo "DIFF [$name] $sub"; head -30 "$WORK/$name.diff"; fail=1; fi
   done
   grep -h "Offline viewer selected" "$WORK/$name.py.log" | sed 's/^.* - INFO - /     py: /' | head -1
   grep -h "Offline viewer selected" "$WORK/$name.rs.log" | sed 's/^.*INFO[^:]*: /     rs: /' | head -1
