@@ -333,13 +333,33 @@ impl Rewriter<'_> {
         let _ = self.sink.download(&asset_url, kind, Some(referrer));
     }
 
-    /// `_download_runtime_template_assets` (sequential; Python with one worker).
+    /// `_download_runtime_template_assets`. Its paths are guesses built from
+    /// JS string pieces, so a 404 is not reported as a missing file.
     pub fn download_runtime_template_assets(
         &mut self,
         text: &str,
         referrer: &str,
         chunk_maps_only: bool,
     ) {
+        let mark = self.sink.failure_mark();
+        self.runtime_template_assets(text, referrer, chunk_maps_only);
+        // A path written out whole in the source is a real reference and
+        // stays reported; one assembled from pieces (or a bare `-x.webp`
+        // suffix fragment) is a guess.
+        let dir = crate::fetch_plan::python_urljoin(referrer, "./");
+        let guessed = |url: &str| {
+            if text.contains(url) {
+                return false;
+            }
+            let rel = url.strip_prefix(dir.as_str()).unwrap_or(url);
+            let quoted = text.contains(&format!("\"{rel}\"")) || text.contains(&format!("'{rel}'"));
+            !quoted || rel.starts_with(['-', '_', '.'])
+        };
+        self.sink.forgive_missing_since(mark, &guessed);
+    }
+
+    /// Sequential; Python with one worker.
+    fn runtime_template_assets(&mut self, text: &str, referrer: &str, chunk_maps_only: bool) {
         static DIRECT: LazyLock<Option<FRegex>> = LazyLock::new(|| {
             fre(
                 r#"(?i)(?P<quote>["'])(?P<path>(?:(?:https?:)?//|/?(?:[A-Za-z0-9_@.-]+/))*[A-Za-z0-9_@.-]+\.(?:js|mjs|css|json|wasm|png|jpe?g|gif|webp|svg|avif|woff2?|ttf|otf|mp3|ogg|wav)(?:\?[^"'\s<>]*)?)\k<quote>"#,

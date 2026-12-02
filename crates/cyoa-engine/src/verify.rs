@@ -572,9 +572,12 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
             missing_refs.push((r.into(), src.into()))
         }
     }
+    let gone = gone_at_source(&root);
     for label in integrity.external {
         let url = label.split_once(" → ").map_or(label.as_str(), |(_, u)| u);
-        if optional_icon(&label) {
+        if gone.iter().any(|g| g == url) {
+            notes.push(format!("gone from the source server (HTTP 404): {label}"))
+        } else if optional_icon(&label) {
             notes.push(format!("optional external icon remains: {label}"))
         } else if crate::website::page::is_archive_noise_url(url) {
             // Analytics never run offline and are skipped on purpose.
@@ -583,17 +586,34 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
             issues.push(format!("external dependency remains: {label}"))
         }
     }
-    // A missing site favicon only costs the tab icon.
+    // A missing site favicon only costs the tab icon; a file the source
+    // server itself answers 404 for cannot be bundled by any download.
     missing_refs.retain(|(r, s)| {
-        let icon = r
-            .trim_start_matches(['.', '/'])
-            .eq_ignore_ascii_case("favicon.ico");
+        let clean = r.trim_start_matches(['.', '/']);
+        let icon = clean
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("favicon.ico"));
         if icon {
             notes.push(format!(
                 "site favicon not bundled: {r}  (referenced by {s})"
             ));
+            return false;
         }
-        !icon
+        let lost = !clean.is_empty()
+            && gone.iter().any(|g| {
+                g == clean
+                    || g.split(['?', '#'])
+                        .next()
+                        .unwrap_or(g)
+                        .ends_with(&format!("/{clean}"))
+            });
+        if lost {
+            notes.push(format!(
+                "gone from the source server (HTTP 404): {r}  (referenced by {s})"
+            ));
+        }
+        !lost
     });
     if missing_refs.is_empty() {
         lines.push(format!(
@@ -642,6 +662,40 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         format!("Result: FAIL — {} blocking issue(s)", issues.len())
     });
     (ok, lines.join("\n"))
+}
+
+/// URLs and paths the download reports recorded as HTTP 404/410.
+fn gone_at_source(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(b) = std::fs::read(root.join("failed_assets.txt")) {
+        let text = String::from_utf8_lossy(&b);
+        let (mut path, mut url) = (String::new(), String::new());
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("Path :") {
+                path = v.trim().to_owned();
+            } else if let Some(v) = t.strip_prefix("URL  :") {
+                url = v.trim().to_owned();
+            } else if let Some(v) = t.strip_prefix("Err  :")
+                && (v.contains("404") || v.contains("410"))
+            {
+                out.push(std::mem::take(&mut url));
+                out.push(std::mem::take(&mut path));
+            }
+        }
+    }
+    if let Ok(b) = std::fs::read(root.join("backup_report.txt")) {
+        for line in String::from_utf8_lossy(&b).lines() {
+            if let Some(rest) = line.trim().strip_prefix("✗ ")
+                && (rest.contains("(HTTP 404") || rest.contains("(HTTP 410"))
+                && let Some(u) = rest.split_whitespace().next()
+            {
+                out.push(u.to_owned());
+            }
+        }
+    }
+    out.retain(|x| !x.is_empty());
+    out
 }
 
 #[cfg(test)]

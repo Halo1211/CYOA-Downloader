@@ -127,6 +127,7 @@ impl PureRun<'_> {
             if fallback {
                 return Ok(PathBuf::new());
             }
+            sink.repair_missing_references();
             let manifest = sink.write_manifest("");
             let result = integrity::validate_integrity(&manifest_site);
             if let Err(e) = integrity::append_to_backup_report(&manifest_site, &result) {

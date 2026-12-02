@@ -27,6 +27,7 @@ pub mod page;
 pub mod payload;
 pub mod profile;
 pub mod routes;
+pub mod template_images;
 
 const STYLE: &[&str] = &[".css"];
 const SCRIPT: &[&str] = &[".js", ".mjs"];
@@ -496,6 +497,13 @@ pub trait AssetSink {
     fn set_custom_viewer_route(&mut self) {}
     /// `_patch_local_audio_scripts` (see [`page::patch_local_audio_text`]).
     fn patch_local_audio_scripts(&mut self) {}
+    /// Number of failures recorded so far.
+    fn failure_mark(&self) -> usize {
+        0
+    }
+    /// Drop HTTP 404/410 failures recorded after `mark` for which `guessed`
+    /// holds: paths the server does not have are not lost files.
+    fn forgive_missing_since(&mut self, _mark: usize, _guessed: &dyn Fn(&str) -> bool) {}
 }
 
 const FONT_IMG_MEDIA_STYLE_SCRIPT: &[&[&str]] = &[FONT, IMAGE, AUDIO_VIDEO, STYLE, SCRIPT];

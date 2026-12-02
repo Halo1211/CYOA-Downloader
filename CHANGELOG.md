@@ -14,6 +14,11 @@ instructions are in [README.md](README.md) and the linked guides.
 - `--verify`: analytics scripts and a missing favicon are notes, not failures; a folder holding only logs fails.
 - `-L` with a missing local file says so; `--write-manifest` requires `--verify` instead of being ignored.
 - Help / Guide: CLI examples use `cyoa-downloader.exe` and the current flags.
+- CYOAP Vue sites are detected automatically in ICC Folder/ZIP modes, not only when CYOAP mode or "CYOAP Vue first" is chosen.
+- Custom JS sites: images named in story data and loaded through a script template (`image/${name}.webp`, `imageSrc + "card/" + id + ".webp"`) are now downloaded, checked folder by folder and fetched in parallel.
+- Pure Website / ICC folders: files the saved pages still reference but no stage fetched are downloaded before the report is written.
+- Reports no longer list hundreds of false failures: guessed paths that the server does not have, a file found under another folder, or a Google Fonts file re-resolved against the stylesheet host.
+- `--verify`: a file the source server itself answers 404 for, or any missing `favicon.ico`, is a note instead of a blocking issue.
 - Clearer errors: a deleted page says "HTTP 404 — the page is gone" (instead of suggesting another mode), a rate-limited page says HTTP 429, and an unreachable asset host says "connection failed" instead of "fetch_response returned None".
 - Output names no longer include the page file: `CYOAs/BranchingHeart/index.html` is saved as `CYOAs_BranchingHeart`, not `CYOAs_BranchingHeart_index.html`.
 

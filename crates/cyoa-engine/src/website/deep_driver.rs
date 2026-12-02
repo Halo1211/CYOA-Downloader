@@ -423,6 +423,9 @@ struct State {
     /// Canonical candidate -> first reference as written (fetched as is).
     request_urls: HashMap<String, String>,
     generated: GeneratedEntryImageIndex,
+    template: super::template_images::TemplateImageIndex,
+    /// Inferred candidates: a 404 here is a wrong guess, not a lost file.
+    speculative: BTreeSet<String>,
     requests: usize,
     total_bytes: u64,
     limits: DeepScanLimits,
@@ -542,12 +545,15 @@ impl DeepScan<'_> {
                 continue;
             }
             let abs = std::path::absolute(&fpath).unwrap_or_else(|_| fpath.clone());
-            let f_url = self.source_urls.get(&abs).cloned().unwrap_or_else(|| {
-                urljoin(
-                    &format!("{}/", self.base_url.trim_end_matches('/')),
-                    &quote_path(&rel),
-                )
-            });
+            let local_url = urljoin(
+                &format!("{}/", self.base_url.trim_end_matches('/')),
+                &quote_path(&rel),
+            );
+            let f_url = self
+                .source_urls
+                .get(&abs)
+                .cloned()
+                .unwrap_or_else(|| local_url.clone());
             if ext == ".css" {
                 st.css_sources.insert(f_url.clone());
             }
@@ -556,6 +562,9 @@ impl DeepScan<'_> {
             };
             let text = String::from_utf8_lossy(&bytes);
             st.generated.add_source(&text, false);
+            if ext != ".css" {
+                st.template.add_source(&text);
+            }
             // `run_asset_scanner_plugins`: built-in scanner plus user plugins.
             let mut urls = scan_file_for_assets(&text, &f_url, self.base_url, &ext);
             if !st.plugins.is_empty() {
@@ -564,7 +573,26 @@ impl DeepScan<'_> {
                         .run_asset_scanners(&text, &f_url, self.base_url, &ext),
                 );
             }
+            // A saved external file (e.g. a Google Fonts stylesheet) already
+            // has its references rewritten to local paths; resolving those
+            // against its remote URL invents addresses that 404. Skip a
+            // reference whose local target is already on disk.
+            let on_disk: std::collections::HashSet<String> = if f_url != local_url {
+                scan_file_for_assets(&text, &local_url, self.base_url, &ext)
+                    .into_iter()
+                    .filter(|u| {
+                        let r = deep_scan_url_to_local(u, self.base_url, None);
+                        !r.is_empty() && self.folder.join(&r).is_file()
+                    })
+                    .filter_map(|u| last_segment(&u))
+                    .collect()
+            } else {
+                Default::default()
+            };
             for url in urls {
+                if !on_disk.is_empty() && last_segment(&url).is_some_and(|s| on_disk.contains(&s)) {
+                    continue;
+                }
                 let c = canonical_scan_url(&url);
                 if c != url {
                     st.request_urls
@@ -590,6 +618,20 @@ impl DeepScan<'_> {
                 .or_default()
                 .insert("generated Entry.id image contract".into());
             if !st.known.contains(&c) {
+                new.insert(c);
+            }
+        }
+        for inferred in st.template.paths() {
+            let c = canonical_scan_url(&urljoin(
+                &format!("{}/", self.base_url.trim_end_matches('/')),
+                &inferred,
+            ));
+            if !st.known.contains(&c) && !st.disk_files.contains(&inferred) {
+                st.candidate_sources
+                    .entry(c.clone())
+                    .or_default()
+                    .insert("template image name".into());
+                st.speculative.insert(c.clone());
                 new.insert(c);
             }
         }
@@ -726,6 +768,8 @@ impl DeepScan<'_> {
             claimed: HashMap::new(),
             request_urls: HashMap::new(),
             generated: GeneratedEntryImageIndex::new(),
+            template: Default::default(),
+            speculative: BTreeSet::new(),
             requests: 0,
             total_bytes: 0,
             limits: self.limits,
@@ -879,6 +923,9 @@ impl DeepScan<'_> {
                             continue;
                         }
                     }
+                    if st.speculative.contains(&f.url) && matches!(f.status, 404 | 410) {
+                        continue;
+                    }
                     let rel = deep_scan_url_to_local(&f.url, self.base_url, None);
                     st.record_failure(&f.url, &rel, &http_error(f.status));
                 }
@@ -976,6 +1023,13 @@ fn http_error(status: u16) -> String {
     } else {
         format!("HTTP {status}")
     }
+}
+
+/// File name of a URL path, without query or fragment.
+fn last_segment(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    let name = path.rsplit('/').next()?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 #[cfg(test)]

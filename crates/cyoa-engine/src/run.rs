@@ -694,9 +694,9 @@ pub async fn run_download(
     }
     // CYOAP Vue (orchestrator.py 426-446): website modes with engine
     // cyoap_vue/auto try the dist/platform.json + dist/nodes/list.json flow.
-    if matches!(opts.mode, OutputMode::IccZip | OutputMode::IccFolder)
-        && matches!(opts.engine, Engine::CyoapVue | Engine::Auto)
-    {
+    // Standard also probes: the two small dist/ files cost little, and a
+    // CYOAP site saved through the ICC viewer flow comes out incomplete.
+    if matches!(opts.mode, OutputMode::IccZip | OutputMode::IccFolder) {
         tracing::info!("Phase 0/4: probing cyoap_vue dist/ structure…");
         let stem = output_stem(opts);
         let site = opts.output_dir.join(&stem);

@@ -1485,8 +1485,208 @@ impl MirrorSink {
                 crawl.runtime = Some(result.to_json());
             }
         }
+        if !self.cancel.is_cancelled() {
+            self.fetch_template_images();
+        }
         Some(crawl)
     }
+
+    /// Images named in story data and loaded through a JS template such as
+    /// `image/${name}.webp`: the data files often arrive only with the
+    /// route crawl or runtime capture, after the deep scan has run.
+    fn fetch_template_images(&mut self) {
+        let mut index = super::template_images::TemplateImageIndex::default();
+        let mut stack = vec![self.root.clone()];
+        let mut budget: u64 = 64 * 1024 * 1024;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if p.is_dir() {
+                    if name != "external" && name != "__original_site__" {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if !(name.ends_with(".js")
+                    || name.ends_with(".mjs")
+                    || name.ends_with(".html")
+                    || name.ends_with(".json"))
+                {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&p) else {
+                    continue;
+                };
+                budget = budget.saturating_sub(bytes.len() as u64);
+                if budget == 0 {
+                    break;
+                }
+                index.add_source(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        let missing: Vec<String> = index
+            .paths()
+            .into_iter()
+            .filter(|rel| normalize_rel(rel).is_some_and(|r| !self.is_file(&r)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        tracing::info!(
+            "Template images: {} name(s) from story data not saved yet; fetching…",
+            missing.len()
+        );
+        let start = self.start_url.clone();
+        let jobs: Vec<(String, String, PathBuf)> = missing
+            .iter()
+            .filter_map(|rel| {
+                let full = normalize_remote_url(rel, Some(&start), &start)?;
+                let path = contained_path(&self.root, rel)?;
+                Some((full, rel.clone(), path))
+            })
+            .collect();
+        let (client, cancel, max_bytes) =
+            (self.client.clone(), self.cancel.clone(), self.max_bytes);
+        let workers = self.workers.clamp(4, 8);
+        // Guesses: fetched in parallel; a 404 is a wrong guess, not a failure.
+        // Each folder is sampled first, so a template that resolves to the
+        // wrong folder costs a few requests instead of thousands.
+        let mut groups: std::collections::BTreeMap<String, Vec<(String, String, PathBuf)>> =
+            std::collections::BTreeMap::new();
+        for job in jobs {
+            let dir = job.1.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+            groups.entry(dir).or_default().push(job);
+        }
+        const SAMPLE: usize = 24;
+        let mut sample = Vec::new();
+        let mut rest: std::collections::BTreeMap<String, Vec<(String, String, PathBuf)>> =
+            std::collections::BTreeMap::new();
+        for (dir, mut list) in groups {
+            let tail = list.split_off(list.len().min(SAMPLE));
+            sample.extend(list);
+            if !tail.is_empty() {
+                rest.insert(dir, tail);
+            }
+        }
+        let mut results = self.handle.block_on(fetch_guesses(
+            client.clone(),
+            cancel.clone(),
+            max_bytes,
+            workers,
+            sample,
+        ));
+        let live: std::collections::HashSet<String> = results
+            .iter()
+            .filter(|(_, _, r)| r.is_ok())
+            .filter_map(|(_, rel, _)| rel.rsplit_once('/').map(|(d, _)| d.to_owned()))
+            .collect();
+        let skipped: usize = rest
+            .iter()
+            .filter(|(d, _)| !live.contains(*d))
+            .map(|(_, v)| v.len())
+            .sum();
+        let second: Vec<_> = rest
+            .into_iter()
+            .filter(|(d, _)| live.contains(d))
+            .flat_map(|(_, v)| v)
+            .collect();
+        if !second.is_empty() && !self.cancel.is_cancelled() {
+            results.extend(
+                self.handle
+                    .block_on(fetch_guesses(client, cancel, max_bytes, workers, second)),
+            );
+        }
+        if skipped > 0 {
+            tracing::info!("Template images: skipped {skipped} name(s) in folders with no match");
+        }
+        let (mut saved, mut dropped) = (0usize, 0usize);
+        for (full, rel, r) in results {
+            match r {
+                Ok(n) => {
+                    saved += 1;
+                    self.total_bytes = self.total_bytes.saturating_add(n);
+                    self.alloc.reserve_path(&rel);
+                    self.set_entry(&full, Entry::Done(Some(rel.clone())));
+                    self.source_for_local
+                        .entry(rel.clone())
+                        .or_insert_with(|| full.clone());
+                    let item = (full.clone(), rel, kind_from(&full, "", "").to_owned());
+                    if !self.success.contains(&item) {
+                        self.success.push(item);
+                    }
+                }
+                Err(e) if e.contains("404") || e.contains("410") => {
+                    if dropped < 3 {
+                        tracing::debug!("Template images: {full} -> {e}");
+                    }
+                    dropped += 1
+                }
+                Err(e) => self.fail(&full, e),
+            }
+        }
+        tracing::info!("Template images: {saved} saved, {dropped} name(s) not on the server");
+    }
+}
+
+/// Fetch guessed asset paths in parallel, writing each found file to disk.
+async fn fetch_guesses(
+    client: FetchClient,
+    cancel: CancellationToken,
+    max_bytes: u64,
+    workers: usize,
+    jobs: Vec<(String, String, PathBuf)>,
+) -> Vec<(String, String, Result<u64, String>)> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(jobs)
+        .map(|(full, rel, path)| {
+            let (client, cancel) = (client.clone(), cancel.clone());
+            async move {
+                let r: Result<u64, String> = async {
+                    let url = Url::parse(&full).map_err(|e| e.to_string())?;
+                    let opts = FetchOptions {
+                        return_error_response: true,
+                        ..Default::default()
+                    };
+                    let resp = mirror_get_with_retries(&client, &url, &opts, &cancel)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let status = resp.status.as_u16();
+                    if status != 200 {
+                        return Err(format!("HTTP {status}"));
+                    }
+                    let ct = resp
+                        .headers
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ct.contains("text/html") {
+                        return Err("HTTP 404".into());
+                    }
+                    let bytes = FetchClient::bytes(resp, max_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if let Some(d) = path.parent() {
+                        tokio::fs::create_dir_all(d)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    tokio::fs::write(&path, &bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(bytes.len() as u64)
+                }
+                .await;
+                (full, rel, r)
+            }
+        })
+        .buffer_unordered(workers)
+        .collect()
+        .await
 }
 
 impl Drop for MirrorSink {
@@ -1820,6 +2020,59 @@ impl MirrorSink {
         }
     }
 
+    /// Fetch same-site files that saved pages still reference but that no
+    /// stage downloaded (e.g. a name in a preload list the browser skipped).
+    pub fn repair_missing_references(&mut self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        // A 404 for `card/x.webp` while `image/card/x.webp` was saved: the
+        // same file joined to the wrong folder by a guess, so it is noise.
+        let base = format!("{}/", self.base_url.trim_end_matches('/'));
+        let done: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e, Entry::Done(Some(_))))
+            .map(|(k, _)| k.clone())
+            .collect();
+        self.failed.retain(|(u, e)| {
+            if !(e.starts_with("HTTP 404") || e.starts_with("HTTP 410")) {
+                return true;
+            }
+            let Some(rel) = u.strip_prefix(base.as_str()).filter(|r| !r.is_empty()) else {
+                return true;
+            };
+            let tail = format!("/{rel}");
+            !done.iter().any(|k| k != u && k.ends_with(&tail))
+        });
+        let check = super::integrity::validate_integrity(&self.root);
+        let start = self.start_url.clone();
+        let mut fixed = 0usize;
+        let mut tried = 0usize;
+        for m in &check.missing {
+            let Some((source, reference)) = m.split_once(" → ") else {
+                continue;
+            };
+            if tried >= 200 || self.cancel.is_cancelled() {
+                break;
+            }
+            let base = format!("{}/", self.base_url.trim_end_matches('/'));
+            let source_url = crate::fetch_plan::python_urljoin(&base, source);
+            let target = crate::fetch_plan::python_urljoin(&source_url, reference);
+            if !cyoa_core::url::same_origin(&target, &start) {
+                continue;
+            }
+            tried += 1;
+            let kind = super::asset_kind_from_path(&target);
+            if self.download(&target, kind, Some(&source_url)).is_some() {
+                fixed += 1;
+            }
+        }
+        if tried > 0 {
+            tracing::info!("Missing references: {fixed}/{tried} fetched from the site");
+        }
+    }
+
     /// Python `validate_integrity()` over this site folder.
     pub fn validate_integrity(&self) -> super::integrity::Integrity {
         super::integrity::validate_integrity(&self.root)
@@ -1841,6 +2094,20 @@ impl MirrorSink {
 }
 
 impl AssetSink for MirrorSink {
+    fn failure_mark(&self) -> usize {
+        self.failed.len()
+    }
+
+    fn forgive_missing_since(&mut self, mark: usize, guessed: &dyn Fn(&str) -> bool) {
+        if mark >= self.failed.len() {
+            return;
+        }
+        let tail = self.failed.split_off(mark);
+        self.failed.extend(tail.into_iter().filter(|(u, e)| {
+            !((e.starts_with("HTTP 404") || e.starts_with("HTTP 410")) && guessed(u))
+        }));
+    }
+
     fn download(
         &mut self,
         url: &str,

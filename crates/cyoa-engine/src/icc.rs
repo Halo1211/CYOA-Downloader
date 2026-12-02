@@ -278,6 +278,7 @@ impl IccRun<'_> {
         let site_c = site.clone();
         let check = tokio::task::spawn_blocking(move || {
             sink.close_browser();
+            sink.repair_missing_references();
             let manifest = sink.write_manifest(&project_url);
             let result = integrity::validate_integrity(&site_c);
             if let Err(e) = integrity::append_to_backup_report(&site_c, &result) {
