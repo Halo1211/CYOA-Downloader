@@ -72,7 +72,11 @@ fn open_path(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn label(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    ui.label(RichText::new(text).size(10.5).color(p.muted));
+    ui.label(
+        RichText::new(crate::i18n::trd(text))
+            .size(10.5)
+            .color(p.muted),
+    );
 }
 
 fn entry(
@@ -331,7 +335,7 @@ impl DownloaderApp {
                 let hdr = |ui: &mut egui::Ui, t: &str, w: f32| {
                     theme::flat(
                         ui,
-                        bold(t, 10.0).color(p.muted),
+                        bold(crate::i18n::trd(t), 10.0).color(p.muted),
                         p.surface2,
                         vec2(w, 26.0),
                         true,
@@ -591,7 +595,7 @@ impl DownloaderApp {
                     self.export_list();
                 }
                 if theme::flat(ui, RichText::new(tr("Import List…")).size(10.5).color(p.muted), p.surface2, vec2(208.0, 26.0), self.list_pick.is_none())
-                    .on_hover_text(".txt (url | filename | mode), or .csv/.xlsx/.xls with url/filename/mode columns")
+                    .on_hover_text(crate::i18n::tr(".txt (url | filename | mode), or .csv/.xlsx/.xls with url/filename/mode columns"))
                     .clicked()
                 {
                     self.start_list_import(ui.ctx());
@@ -659,11 +663,15 @@ impl DownloaderApp {
             ui.add_space(20.0);
             ui.label(
                 bold(
-                    format!(
-                        "QUEUE — {} ITEM{}",
-                        self.jobs.len(),
-                        if self.jobs.len() == 1 { "" } else { "S" }
-                    ),
+                    if crate::i18n::is_indonesian() {
+                        format!("ANTREAN — {} ITEM", self.jobs.len())
+                    } else {
+                        format!(
+                            "QUEUE — {} ITEM{}",
+                            self.jobs.len(),
+                            if self.jobs.len() == 1 { "" } else { "S" }
+                        )
+                    },
                     10.5,
                 )
                 .color(p.muted),
@@ -835,7 +843,9 @@ impl DownloaderApp {
             };
             if theme::flat(
                 ui,
-                RichText::new(label).size(10.5).color(p.fg),
+                RichText::new(crate::i18n::trd(label))
+                    .size(10.5)
+                    .color(p.fg),
                 p.surface2,
                 vec2(86.0, h),
                 active,
@@ -1027,12 +1037,21 @@ impl DownloaderApp {
         ui.horizontal(|ui| {
             ui.label(
                 bold(
-                    format!(
-                        "Progress: {state} | Job {} of {} | Overall {:.1}%",
-                        s.job_index,
-                        s.total,
-                        s.overall * 100.0
-                    ),
+                    if crate::i18n::is_indonesian() {
+                        format!(
+                            "Progres: {state} | Job {} dari {} | Total {:.1}%",
+                            s.job_index,
+                            s.total,
+                            s.overall * 100.0
+                        )
+                    } else {
+                        format!(
+                            "Progress: {state} | Job {} of {} | Overall {:.1}%",
+                            s.job_index,
+                            s.total,
+                            s.overall * 100.0
+                        )
+                    },
                     11.0,
                 )
                 .color(p.fg),
@@ -1045,7 +1064,7 @@ impl DownloaderApp {
                 };
                 if theme::flat(
                     ui,
-                    RichText::new(t).size(10.5).color(p.muted),
+                    RichText::new(crate::i18n::tr(t)).size(10.5).color(p.muted),
                     p.surface2,
                     vec2(0.0, 26.0),
                     true,
@@ -1058,20 +1077,36 @@ impl DownloaderApp {
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new(format!(
-                "Job {} of {} — Overall: {:.1}%",
-                s.job_index,
-                s.total,
-                s.overall * 100.0
-            ))
+            RichText::new(if crate::i18n::is_indonesian() {
+                format!(
+                    "Job {} dari {} — Total: {:.1}%",
+                    s.job_index,
+                    s.total,
+                    s.overall * 100.0
+                )
+            } else {
+                format!(
+                    "Job {} of {} — Overall: {:.1}%",
+                    s.job_index,
+                    s.total,
+                    s.overall * 100.0
+                )
+            })
             .size(9.0)
             .color(p.muted),
         );
         ui.label(
-            RichText::new(format!(
-                "Completed: {} | Failed: {} | Remaining: {}",
-                s.completed, s.failed, s.remaining
-            ))
+            RichText::new(if crate::i18n::is_indonesian() {
+                format!(
+                    "Selesai: {} | Gagal: {} | Sisa: {}",
+                    s.completed, s.failed, s.remaining
+                )
+            } else {
+                format!(
+                    "Completed: {} | Failed: {} | Remaining: {}",
+                    s.completed, s.failed, s.remaining
+                )
+            })
             .size(9.0)
             .color(p.muted),
         );
@@ -1205,16 +1240,18 @@ impl DownloaderApp {
                 if items.is_empty() {
                     rfd::MessageDialog::new()
                         .set_level(rfd::MessageLevel::Warning)
-                        .set_title("Export List")
-                        .set_description("Queue is empty. Add at least one URL before exporting.")
+                        .set_title(crate::i18n::tr("Export List"))
+                        .set_description(crate::i18n::tr(
+                            "Queue is empty. Add at least one URL before exporting.",
+                        ))
                         .show();
                     return;
                 }
                 let Some(path) = rfd::FileDialog::new()
                     .set_file_name("cyoa_queue.csv")
-                    .add_filter("CSV list", &["csv"])
-                    .add_filter("Text list", &["txt"])
-                    .add_filter("All files", &["*"])
+                    .add_filter(crate::i18n::tr("CSV list"), &["csv"])
+                    .add_filter(crate::i18n::tr("Text list"), &["txt"])
+                    .add_filter(crate::i18n::tr("All files"), &["*"])
                     .save_file()
                 else {
                     return;
@@ -1223,15 +1260,15 @@ impl DownloaderApp {
                     Ok(n) => {
                         tracing::info!("Exported {n} queue item(s) to {}", path.display());
                         rfd::MessageDialog::new()
-                            .set_title("Export Complete")
+                            .set_title(crate::i18n::tr("Export Complete"))
                             .set_description(format!("Exported {n} item(s)."))
                             .show();
                     }
                     Err(e) => {
                         rfd::MessageDialog::new()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_title("Export Failed")
-                            .set_description(e)
+                            .set_title(crate::i18n::tr("Export Failed"))
+                            .set_description(crate::i18n::trd(&e))
                             .show();
                     }
                 }
@@ -1252,8 +1289,10 @@ impl DownloaderApp {
                     return;
                 }
             };
-            self.log
-                .push("Retry Assets: membaca report dan manifest website...".to_owned());
+            self.log.push(
+                crate::i18n::tr("Retry Assets: reading the website report and manifest...")
+                    .to_owned(),
+            );
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new()
@@ -1312,14 +1351,14 @@ impl DownloaderApp {
                 .any(|j| !matches!(j.status, Status::Pending));
             let _ = std::thread::Builder::new().name("retry-info".into()).spawn(move || {
                 let (title, text) = if has_results {
-                    ("Retry Failed", "No failed items found.")
+                    (crate::i18n::tr("Retry Failed"), crate::i18n::tr("No failed items found."))
                 } else {
                     (
-                        "Retry Assets",
-                        "Tidak ditemukan failed_assets.txt, archive_manifest.json, atau job gagal di folder output.",
+                        crate::i18n::tr("Retry Assets"),
+                        crate::i18n::tr("No failed_assets.txt, archive_manifest.json or failed job found in the output folder."),
                     )
                 };
-                rfd::MessageDialog::new().set_title(title).set_description(text).show();
+                rfd::MessageDialog::new().set_title(crate::i18n::trd(title)).set_description(crate::i18n::trd(text)).show();
             });
             return;
         }
@@ -1347,8 +1386,8 @@ impl DownloaderApp {
                 .name("retry-images-info".into())
                 .spawn(move || {
                     rfd::MessageDialog::new()
-                        .set_title("Retry Failed Images")
-                        .set_description(text)
+                        .set_title(crate::i18n::tr("Retry Failed Images"))
+                        .set_description(crate::i18n::trd(&text))
                         .show();
                 });
         };
@@ -1382,8 +1421,10 @@ impl DownloaderApp {
                 .spawn(|| {
                     rfd::MessageDialog::new()
                         .set_level(rfd::MessageLevel::Warning)
-                        .set_title("Retry Failed Images")
-                        .set_description("Please wait for the current download to finish.")
+                        .set_title(crate::i18n::tr("Retry Failed Images"))
+                        .set_description(crate::i18n::tr(
+                            "Please wait for the current download to finish.",
+                        ))
                         .show();
                 });
             return;
@@ -1519,8 +1560,8 @@ impl DownloaderApp {
                 .spawn(|| {
                     rfd::MessageDialog::new()
                         .set_level(rfd::MessageLevel::Warning)
-                        .set_title("Queue Empty")
-                        .set_description("Add at least one URL.")
+                        .set_title(crate::i18n::tr("Queue Empty"))
+                        .set_description(crate::i18n::tr("Add at least one URL."))
                         .show();
                 });
             return;
@@ -1569,8 +1610,8 @@ impl DownloaderApp {
                 .name("reports-info".into())
                 .spawn(|| {
                     rfd::MessageDialog::new()
-                        .set_title("Reports")
-                        .set_description("No results yet. Run a download first.")
+                        .set_title(crate::i18n::tr("Reports"))
+                        .set_description(crate::i18n::tr("No results yet. Run a download first."))
                         .show();
                 });
             return;

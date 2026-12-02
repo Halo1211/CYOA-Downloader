@@ -88,7 +88,7 @@ impl DownloaderApp {
                 .show(ui, |ui| {
                     ui.label(theme::bold("📤  CYOA Manager Center", 15.0).color(p.fg));
                     ui.label(
-                        RichText::new("Import, export, auto-add, library path, and manual project registration.")
+                        RichText::new(crate::i18n::tr("Import, export, auto-add, library path, and manual project registration."))
                             .size(10.0)
                             .color(p.muted),
                     );
@@ -99,7 +99,7 @@ impl DownloaderApp {
                 .frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(14, 6)))
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let b = egui::Button::new(RichText::new("Close").size(13.0).color(p.fg))
+                        let b = egui::Button::new(RichText::new(crate::i18n::tr("Close")).size(13.0).color(p.fg))
                             .fill(p.surface2)
                             .corner_radius(6.0)
                             .min_size(egui::vec2(90.0, 28.0));
@@ -117,7 +117,7 @@ impl DownloaderApp {
                         Some(false) => rgb(0xf5, 0x9e, 0x0b),
                         None => p.muted,
                     };
-                    ui.label(RichText::new(&mc.status).size(10.0).color(color));
+                    ui.label(RichText::new(crate::i18n::trd(&mc.status)).size(10.0).color(color));
                 });
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(12)))
@@ -140,9 +140,9 @@ impl DownloaderApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("📚").size(18.0).color(p.manager.1));
                                 ui.vertical(|ui| {
-                                    ui.label(theme::bold("Auto-add successful downloads", 13.0).color(p.fg));
+                                    ui.label(theme::bold(crate::i18n::tr("Auto-add successful downloads"), 13.0).color(p.fg));
                                     ui.label(
-                                        RichText::new("When enabled, successful project.json outputs are registered into CYOA Manager.")
+                                        RichText::new(crate::i18n::tr("When enabled, successful project.json outputs are registered into CYOA Manager."))
                                             .size(10.0)
                                             .color(p.muted),
                                     );
@@ -168,7 +168,7 @@ impl DownloaderApp {
                                     ui.horizontal(|ui| {
                                         ui.label(theme::bold("library.sqlite3", 12.0).color(p.fg));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let b = egui::Button::new(RichText::new("Browse").size(13.0).color(p.fg))
+                                            let b = egui::Button::new(RichText::new(crate::i18n::tr("Browse")).size(13.0).color(p.fg))
                                                 .fill(p.surface2)
                                                 .corner_radius(6.0)
                                                 .min_size(egui::vec2(76.0, 30.0));
@@ -181,10 +181,10 @@ impl DownloaderApp {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut mc.db_text)
                                                 .font(egui::TextStyle::Monospace)
-                                                .hint_text("Select or auto-detect library.sqlite3")
+                                                .hint_text(crate::i18n::tr("Select or auto-detect library.sqlite3"))
                                                 .desired_width(ui.available_width() - 90.0),
                                         );
-                                        let b = egui::Button::new(RichText::new("Save").size(13.0).color(Color32::WHITE))
+                                        let b = egui::Button::new(RichText::new(crate::i18n::tr("Save")).size(13.0).color(Color32::WHITE))
                                             .fill(rgb(0x25, 0x63, 0xeb))
                                             .corner_radius(6.0)
                                             .min_size(egui::vec2(76.0, 30.0));
@@ -198,14 +198,14 @@ impl DownloaderApp {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.add_space(6.0);
-                            ui.label(theme::bold("LIBRARY ACTIONS", 10.0).color(p.accent));
+                            ui.label(theme::bold(crate::i18n::tr("LIBRARY ACTIONS"), 10.0).color(p.accent));
                         });
                         let actions: [ActionCard; 5] = [
-                            ("📚", "Browse CYOA Manager", "Queue URLs or Serve local projects from the Manager library.", p.manager, "browse"),
-                            ("📦", "Export to CYOA Manager", "Export finished downloads or selected project.json files to the library.", (rgb(0x6d, 0x28, 0xd9), rgb(0xed, 0xe9, 0xfe)), "export"),
-                            ("📄", "Add project.json", "Register one local project.json/project.txt manually.", (rgb(0x25, 0x63, 0xeb), Color32::WHITE), "manual"),
-                            ("📋", "Add current session", "Register successful downloads from the latest run.", (p.surface2, p.fg), "session"),
-                            ("📁", "Scan folder for project.json", "Recursively find project.json/project.txt and register them.", (p.surface2, p.fg), "scan"),
+                            ("📚", crate::i18n::tr("Browse CYOA Manager"), crate::i18n::tr("Queue URLs or Serve local projects from the Manager library."), p.manager, "browse"),
+                            ("📦", crate::i18n::tr("Export to CYOA Manager"), crate::i18n::tr("Export finished downloads or selected project.json files to the library."), (rgb(0x6d, 0x28, 0xd9), rgb(0xed, 0xe9, 0xfe)), "export"),
+                            ("📄", crate::i18n::tr("Add project.json"), crate::i18n::tr("Register one local project.json/project.txt manually."), (rgb(0x25, 0x63, 0xeb), Color32::WHITE), "manual"),
+                            ("📋", crate::i18n::tr("Add current session"), crate::i18n::tr("Register successful downloads from the latest run."), (p.surface2, p.fg), "session"),
+                            ("📁", crate::i18n::tr("Scan folder for project.json"), crate::i18n::tr("Recursively find project.json/project.txt and register them."), (p.surface2, p.fg), "scan"),
                         ];
                         for pair in actions.chunks(2) {
                             ui.columns(2, |cols| {
@@ -277,7 +277,7 @@ impl DownloaderApp {
         match action {
             "browse_db" => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Select library.sqlite3")
+                    .set_title(crate::i18n::tr("Select library.sqlite3"))
                     .add_filter("SQLite DB", &["sqlite3"])
                     .add_filter("All", &["*"])
                     .pick_file()
@@ -305,7 +305,7 @@ impl DownloaderApp {
             "browse" => *browse_library = true,
             "manual" => {
                 let Some(path) = rfd::FileDialog::new()
-                    .set_title("Select project JSON or ZIP")
+                    .set_title(crate::i18n::tr("Select project JSON or ZIP"))
                     .add_filter("CYOA project", &["json", "zip"])
                     .add_filter("All", &["*"])
                     .pick_file()
@@ -413,7 +413,7 @@ impl DownloaderApp {
                     return;
                 };
                 let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Select folder containing project.json")
+                    .set_title(crate::i18n::tr("Select folder containing project.json"))
                     .pick_folder()
                 else {
                     return;
@@ -468,9 +468,9 @@ impl DownloaderApp {
                     return;
                 };
                 let Some(files) = rfd::FileDialog::new()
-                    .set_title("Select project.json/project.txt files")
-                    .add_filter("Project files", &["json", "txt"])
-                    .add_filter("All files", &["*"])
+                    .set_title(crate::i18n::tr("Select project.json/project.txt files"))
+                    .add_filter(crate::i18n::tr("Project files"), &["json", "txt"])
+                    .add_filter(crate::i18n::tr("All files"), &["*"])
                     .pick_files()
                 else {
                     return;

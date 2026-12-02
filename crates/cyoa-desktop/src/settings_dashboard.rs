@@ -689,14 +689,14 @@ impl SettingsDashboard {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("Default Auto Output")
+                            egui::RichText::new(crate::i18n::tr("Default Auto Output"))
                                 .family(egui::FontFamily::Name("bold".into()))
                                 .size(12.0),
                         );
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(crate::i18n::tr(
                                 "Chooses Folder or ZIP whenever output mode is Auto.",
-                            )
+                            ))
                             .size(9.0)
                             .color(muted(ui)),
                         );
@@ -710,7 +710,11 @@ impl SettingsDashboard {
                         } else {
                             self.auto_status.clone()
                         };
-                        ui.label(egui::RichText::new(status).size(9.0).color(muted2(ui)));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::trd(&status))
+                                .size(9.0)
+                                .color(muted2(ui)),
+                        );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(v) =
@@ -729,8 +733,8 @@ impl SettingsDashboard {
 
         title(
             ui,
-            "Download Features",
-            "Optional helpers are applied immediately to the current session.",
+            crate::i18n::tr("Download Features"),
+            crate::i18n::tr("Optional helpers are applied immediately to the current session."),
         );
         for pair in (0..FEATURES.len()).collect::<Vec<_>>().chunks(2) {
             ui.columns(2, |cols| {
@@ -747,11 +751,15 @@ impl SettingsDashboard {
                             badge_label(ui, badge, color);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new(name)
+                                    egui::RichText::new(crate::i18n::trd(name))
                                         .family(egui::FontFamily::Name("bold".into()))
                                         .size(11.0),
                                 );
-                                ui.label(egui::RichText::new(desc).size(9.0).color(muted(ui)));
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::trd(desc))
+                                        .size(9.0)
+                                        .color(muted(ui)),
+                                );
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -793,23 +801,25 @@ impl SettingsDashboard {
 
         title(
             ui,
-            "Access & Credentials",
-            "Optional authentication used by download services.",
+            crate::i18n::tr("Access & Credentials"),
+            crate::i18n::tr("Optional authentication used by download services."),
         );
         boxed(
             ui,
             "YT",
             rgb(0xb9, 0x1c, 0x1c),
-            "YouTube cookies",
-            "Used by yt-dlp for login or age-restricted media; the file remains local.",
+            crate::i18n::tr("YouTube cookies"),
+            crate::i18n::tr(
+                "Used by yt-dlp for login or age-restricted media; the file remains local.",
+            ),
             |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cookie)
-                            .hint_text("Netscape cookies.txt (optional)")
+                            .hint_text(crate::i18n::tr("Netscape cookies.txt (optional)"))
                             .desired_width(ui.available_width() - 160.0),
                     );
-                    if ui.button("Browse").clicked()
+                    if ui.button(crate::i18n::tr("Browse")).clicked()
                         && let Some(p) = rfd::FileDialog::new()
                             .add_filter("Cookies", &["txt"])
                             .pick_file()
@@ -837,13 +847,13 @@ impl SettingsDashboard {
             "KEY",
             rgb(0x25, 0x63, 0xeb),
             "itch.io API key",
-            "Required by itch-dl; keyring storage is preferred.",
+            crate::i18n::tr("Required by itch-dl; keyring storage is preferred."),
             |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.itch_key)
                             .password(true)
-                            .hint_text("itch.io API key")
+                            .hint_text(crate::i18n::tr("itch.io API key"))
                             .desired_width(220.0),
                     );
                     if accent_button(ui, "Save", rgb(0x25, 0x63, 0xeb)) {
@@ -854,15 +864,23 @@ impl SettingsDashboard {
                 let mut changed = false;
                 ui.horizontal(|ui| {
                     changed |= ui
-                        .checkbox(&mut self.itch_mirror, "Mirror linked web builds")
+                        .checkbox(
+                            &mut self.itch_mirror,
+                            crate::i18n::tr("Mirror linked web builds"),
+                        )
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.itch_only, "itch.io only (skip the CYOA download)")
-                        .on_hover_text("For itch.io URLs, run only itch-dl, like --itch-only.")
+                        .checkbox(
+                            &mut self.itch_only,
+                            crate::i18n::tr("itch.io only (skip the CYOA download)"),
+                        )
+                        .on_hover_text(crate::i18n::tr(
+                            "For itch.io URLs, run only itch-dl, like --itch-only.",
+                        ))
                         .changed();
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Parallel downloads");
+                    ui.label(crate::i18n::tr("Parallel downloads"));
                     changed |= ui
                         .add(egui::DragValue::new(&mut self.itch_parallel).range(1..=16))
                         .changed();
@@ -884,24 +902,26 @@ impl SettingsDashboard {
 
         title(
             ui,
-            "JavaScript Archive Policy",
-            "Auto + Safe is recommended. These are safety caps for dynamic website discovery.",
+            crate::i18n::tr("JavaScript Archive Policy"),
+            crate::i18n::tr(
+                "Auto + Safe is recommended. These are safety caps for dynamic website discovery.",
+            ),
         );
         let cyan = rgb(0x08, 0x91, 0xb2);
         let mut archive_preset: Option<(&str, [i64; 7])> = None;
         frame(ui, cyan).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Preset").size(10.0));
+                ui.label(egui::RichText::new(crate::i18n::tr("Preset")).size(10.0));
                 for (name, help, strategy, values) in ARCHIVE_PRESETS {
-                    if ui.button(*name).on_hover_text(*help).clicked() {
+                    if ui.button(crate::i18n::trd(name)).on_hover_text(crate::i18n::trd(help)).clicked() {
                         archive_preset = Some((strategy, *values));
                     }
                 }
             });
-            group_label(ui, "Archive behavior");
+            group_label(ui, crate::i18n::tr("Archive behavior"));
             ui.columns(2, |cols| {
-                field_label(&mut cols[0], "Strategy", "Auto selects the lightest complete pipeline.");
+                field_label(&mut cols[0], "Strategy", crate::i18n::tr("Auto selects the lightest complete pipeline."));
                 combo(
                     &mut cols[0],
                     "arch-strategy",
@@ -910,14 +930,14 @@ impl SettingsDashboard {
                 );
                 field_label(
                     &mut cols[1],
-                    "Safe interaction",
-                    "Safe permits guarded scroll/click; Off never clicks.",
+                    crate::i18n::tr("Safe interaction"),
+                    crate::i18n::tr("Safe permits guarded scroll/click; Off never clicks."),
                 );
                 combo(&mut cols[1], "arch-interaction", &mut self.interaction, &["safe", "off"]);
             });
             for (group, idx) in [
-                ("Discovery limits", vec![0usize, 1]),
-                ("Browser runtime limits", vec![2, 3, 4, 5, 6]),
+                (crate::i18n::tr("Discovery limits"), vec![0usize, 1]),
+                (crate::i18n::tr("Browser runtime limits"), vec![2, 3, 4, 5, 6]),
             ] {
                 group_label(ui, group);
                 for pair in idx.chunks(2) {
@@ -939,7 +959,7 @@ impl SettingsDashboard {
                                 .show(&mut cols[1], |ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Every number is a safety cap, not a download target. Keep the defaults unless a site is incomplete.",
+                                            crate::i18n::tr("Every number is a safety cap, not a download target. Keep the defaults unless a site is incomplete."),
                                         )
                                         .size(9.0)
                                         .color(muted(ui)),
@@ -957,7 +977,7 @@ impl SettingsDashboard {
                         .color(rgb(0x22, 0xd3, 0xee)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if accent_button(ui, "Save archive policy", cyan) {
+                    if accent_button(ui, crate::i18n::tr("Save archive policy"), cyan) {
                         self.save_archive(path);
                     }
                 });
@@ -986,26 +1006,28 @@ impl SettingsDashboard {
             (
                 "serve_open_browser",
                 opts.open_browser,
-                "Open the browser when Serve starts",
-                "Off: copy the URL from the main window instead.",
+                crate::i18n::tr("Open the browser when Serve starts"),
+                crate::i18n::tr("Off: copy the URL from the main window instead."),
             ),
             (
                 "serve_tools_enabled",
                 opts.tools,
-                "Inject Serve Tools (⚡ bar + ⚙ cheat panel)",
-                "Off: pages are served exactly as downloaded.",
+                crate::i18n::tr("Inject Serve Tools (⚡ bar + ⚙ cheat panel)"),
+                crate::i18n::tr("Off: pages are served exactly as downloaded."),
             ),
             (
                 "serve_clear_on_start",
                 opts.clear_on_start,
-                "Start with cleared browser storage",
-                "Opens /__clear_cache__ first so old saves or cached builds don't interfere.",
+                crate::i18n::tr("Start with cleared browser storage"),
+                crate::i18n::tr(
+                    "Opens /__clear_cache__ first so old saves or cached builds don't interfere.",
+                ),
             ),
             (
                 "serve_auto_after_download",
                 opts.auto_after_download,
-                "Serve automatically after a website download",
-                "Starts the preview as soon as a website folder finishes.",
+                crate::i18n::tr("Serve automatically after a website download"),
+                crate::i18n::tr("Starts the preview as soon as a website folder finishes."),
             ),
         ];
         let mut changed: Option<(&'static str, bool)> = None;
@@ -1013,18 +1035,18 @@ impl SettingsDashboard {
             ui,
             "SRV",
             amber,
-            "Serve preview",
-            "Local preview server on 127.0.0.1 (main window → Start Serve).",
+            crate::i18n::tr("Serve preview"),
+            crate::i18n::tr("Local preview server on 127.0.0.1 (main window → Start Serve)."),
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Port");
+                    ui.label(crate::i18n::tr("Port"));
                     let resp = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.serve_port)
                                 .hint_text("0")
                                 .desired_width(60.0),
                         )
-                        .on_hover_text("0 picks a random free port each time; set a number to keep the same URL.");
+                        .on_hover_text(crate::i18n::tr("0 picks a random free port each time; set a number to keep the same URL."));
                     if resp.lost_focus() {
                         match self.serve_port.trim().parse::<u16>() {
                             Ok(port) => {
@@ -1042,13 +1064,17 @@ impl SettingsDashboard {
                         }
                     }
                     ui.label(
-                        egui::RichText::new("0 = random")
+                        egui::RichText::new(crate::i18n::tr("0 = random"))
                             .size(9.0)
                             .color(muted(ui)),
                     );
                 });
                 for (key, on, label, help) in &mut flags {
-                    if ui.checkbox(on, *label).on_hover_text(*help).changed() {
+                    if ui
+                        .checkbox(on, crate::i18n::trd(label))
+                        .on_hover_text(crate::i18n::trd(help))
+                        .changed()
+                    {
                         changed = Some((key, *on));
                     }
                 }
@@ -1073,14 +1099,16 @@ impl SettingsDashboard {
         title(
             ui,
             "Deep Scan",
-            "Follows JS/CSS/JSON references to fetch assets the page loads later. Raise the limits for big sites.",
+            crate::i18n::tr(
+                "Follows JS/CSS/JSON references to fetch assets the page loads later. Raise the limits for big sites.",
+            ),
         );
         frame(ui, teal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Preset").size(10.0));
+                ui.label(egui::RichText::new(crate::i18n::tr("Preset")).size(10.0));
                 for (name, values) in DEEP_PRESETS {
-                    if ui.button(*name).clicked() {
+                    if ui.button(crate::i18n::trd(name)).clicked() {
                         for (slot, v) in self.deep_limits.iter_mut().zip(values) {
                             *slot = v.to_string();
                         }
@@ -1101,7 +1129,7 @@ impl SettingsDashboard {
                 });
             }
             ui.horizontal(|ui| {
-                if accent_button(ui, "Save deep scan limits", teal) {
+                if accent_button(ui, crate::i18n::tr("Save deep scan limits"), teal) {
                     save = true;
                 }
                 ui.label(
@@ -1209,38 +1237,40 @@ impl SettingsDashboard {
         if ui
             .checkbox(
                 &mut allow_internal,
-                "Allow internal network hosts (this session only)",
+                crate::i18n::tr("Allow internal network hosts (this session only)"),
             )
-            .on_hover_text(
+            .on_hover_text(crate::i18n::tr(
                 "Lets downloads reach localhost/LAN addresses (e.g. a self-hosted CYOA). \
                  Leave off for public sites: it disables SSRF protection until the app restarts.",
-            )
+            ))
             .changed()
         {
             cyoa_core::set_allow_internal_hosts(allow_internal);
         }
         if allow_internal {
             ui.label(
-                egui::RichText::new("⚠ Internal hosts allowed for this session.")
-                    .size(9.0)
-                    .color(rgb(0xf5, 0x9e, 0x0b)),
+                egui::RichText::new(crate::i18n::tr(
+                    "⚠ Internal hosts allowed for this session.",
+                ))
+                .size(9.0)
+                .color(rgb(0xf5, 0x9e, 0x0b)),
             );
         }
         frame(ui, p.border).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let section = |ui: &mut egui::Ui, name: &str, desc: &str| {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(name).family(egui::FontFamily::Name("bold".into())).size(11.0));
-                ui.label(egui::RichText::new(desc).size(9.0).color(muted(ui)));
+                ui.label(egui::RichText::new(crate::i18n::trd(name)).family(egui::FontFamily::Name("bold".into())).size(11.0));
+                ui.label(egui::RichText::new(crate::i18n::trd(desc)).size(9.0).color(muted(ui)));
                 ui.add_space(4.0);
             };
             let label = |ui: &mut egui::Ui, t: &str| {
-                ui.label(egui::RichText::new(t).size(9.0).color(muted(ui)));
+                ui.label(egui::RichText::new(crate::i18n::trd(t)).size(9.0).color(muted(ui)));
             };
             section(
                 ui,
                 "Proxy",
-                "HTTP, HTTPS, SOCKS4/5, and SOCKS5h are accepted. SOCKS5h resolves names through the proxy.",
+                crate::i18n::tr("HTTP, HTTPS, SOCKS4/5, and SOCKS5h are accepted. SOCKS5h resolves names through the proxy."),
             );
             let quarter = (ui.available_width() - 30.0) / 4.0;
             ui.horizontal_top(|ui| {
@@ -1249,7 +1279,7 @@ impl SettingsDashboard {
                     combo_w(ui, "net-mode", &mut draft.proxy_mode, &["inherit_env", "manual", "disabled"], quarter);
                 });
                 ui.vertical(|ui| {
-                    label(ui, "Common proxy");
+                    label(ui, crate::i18n::tr("Common proxy"));
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.proxy)
                             .hint_text("socks5h://127.0.0.1:1080")
@@ -1258,14 +1288,14 @@ impl SettingsDashboard {
                 });
             });
             ui.columns(2, |cols| {
-                label(&mut cols[0], "HTTP override");
+                label(&mut cols[0], crate::i18n::tr("HTTP override"));
                 let w = cols[0].available_width();
                 cols[0].add(
                     egui::TextEdit::singleline(&mut draft.proxy_http)
                         .hint_text("http://127.0.0.1:8080")
                         .desired_width(w),
                 );
-                label(&mut cols[1], "HTTPS override");
+                label(&mut cols[1], crate::i18n::tr("HTTPS override"));
                 let w = cols[1].available_width();
                 cols[1].add(
                     egui::TextEdit::singleline(&mut draft.proxy_https)
@@ -1273,16 +1303,16 @@ impl SettingsDashboard {
                         .desired_width(w),
                 );
             });
-            label(ui, "Bypass hosts / NO_PROXY");
+            label(ui, crate::i18n::tr("Bypass hosts / NO_PROXY"));
             ui.add(
                 egui::TextEdit::singleline(&mut draft.proxy_no_proxy)
-                    .hint_text("localhost,127.0.0.1,::1,.local")
+                    .hint_text(crate::i18n::tr("localhost,127.0.0.1,::1,.local"))
                     .desired_width(ui.available_width()),
             );
             section(
                 ui,
                 "DNS",
-                "Choose system DNS, plain UDP/TCP, DNS-over-HTTPS (DoH), or DNS-over-TLS (DoT).",
+                crate::i18n::tr("Choose system DNS, plain UDP/TCP, DNS-over-HTTPS (DoH), or DNS-over-TLS (DoT)."),
             );
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -1311,24 +1341,24 @@ impl SettingsDashboard {
                     label(ui, "Resolver endpoint");
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.dns)
-                            .hint_text("1.1.1.1 or https://cloudflare-dns.com/dns-query")
+                            .hint_text(crate::i18n::tr("1.1.1.1 or https://cloudflare-dns.com/dns-query"))
                             .desired_width(ui.available_width()),
                     );
                 });
             });
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    label(ui, "Port (0 = default)");
+                    label(ui, crate::i18n::tr("Port (0 = default)"));
                     ui.add(egui::TextEdit::singleline(&mut self.net_port).desired_width(quarter));
                 });
                 ui.vertical(|ui| {
-                    label(ui, "Timeout (seconds)");
+                    label(ui, crate::i18n::tr("Timeout (seconds)"));
                     ui.add(egui::TextEdit::singleline(&mut self.net_timeout).desired_width(quarter));
                 });
                 ui.vertical(|ui| {
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        crate::theme::checkbox(ui, &p, &mut draft.dns_fallback_system, "Fall back to system DNS", p.accent, true);
+                        crate::theme::checkbox(ui, &p, &mut draft.dns_fallback_system, crate::i18n::tr("Fall back to system DNS"), p.accent, true);
                         ui.add_space(20.0);
                         crate::theme::checkbox(ui, &p, &mut draft.dns_ipv6, "Resolve IPv6 / AAAA", p.accent, true);
                     });
@@ -1336,8 +1366,8 @@ impl SettingsDashboard {
             });
             section(
                 ui,
-                "VPN guard",
-                "System follows the OS route table. Require blocks downloader requests unless a VPN-like interface is active; it never starts or changes a VPN.",
+                crate::i18n::tr("VPN guard"),
+                crate::i18n::tr("System follows the OS route table. Require blocks downloader requests unless a VPN-like interface is active; it never starts or changes a VPN."),
             );
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -1345,10 +1375,10 @@ impl SettingsDashboard {
                     combo_w(ui, "net-vpn", &mut draft.vpn_policy, &["system", "require"], quarter);
                 });
                 ui.vertical(|ui| {
-                    label(ui, "Interface name contains (optional)");
+                    label(ui, crate::i18n::tr("Interface name contains (optional)"));
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.vpn_interface)
-                            .hint_text("WireGuard, Wintun, NordLynx, Tailscale…")
+                            .hint_text(crate::i18n::tr("WireGuard, Wintun, NordLynx, Tailscale…"))
                             .desired_width(ui.available_width()),
                     );
                 });
@@ -1357,8 +1387,8 @@ impl SettingsDashboard {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.net_status).size(9.0).color(muted(ui)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    validate = ui.button("Validate offline").clicked();
-                    apply = accent_button(ui, "Save & apply", rgb(0x25, 0x63, 0xeb));
+                    validate = ui.button(crate::i18n::tr("Validate offline")).clicked();
+                    apply = accent_button(ui, crate::i18n::tr("Save & apply"), rgb(0x25, 0x63, 0xeb));
                 });
             });
         });
@@ -1466,24 +1496,29 @@ impl SettingsDashboard {
             "GD",
             rgb(0x0f, 0x76, 0x6e),
             "gallery-dl",
-            "Mode, executable and config used for gallery URLs.",
+            crate::i18n::tr("Mode, executable and config used for gallery URLs."),
             |ui| {
                 let mut save = false;
                 for (label, value, hint, file) in [
                     (
                         "Executable",
                         &mut self.gdl_path,
-                        "gallery-dl (on PATH)",
+                        crate::i18n::tr("gallery-dl (on PATH)"),
                         true,
                     ),
-                    ("Config", &mut self.gdl_config, "Default config.json", true),
+                    (
+                        "Config",
+                        &mut self.gdl_config,
+                        crate::i18n::tr("Default config.json"),
+                        true,
+                    ),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([70.0, 18.0], egui::Label::new(label));
+                        ui.add_sized([70.0, 18.0], egui::Label::new(crate::i18n::trd(label)));
                         save |= ui
                             .add(
                                 egui::TextEdit::singleline(value)
-                                    .hint_text(hint)
+                                    .hint_text(crate::i18n::trd(hint))
                                     .desired_width(240.0),
                             )
                             .lost_focus();
@@ -1497,13 +1532,13 @@ impl SettingsDashboard {
                     });
                 }
                 ui.horizontal(|ui| {
-                    if accent_button(ui, "Edit JSON", rgb(0x0f, 0x76, 0x6e)) {
+                    if accent_button(ui, crate::i18n::tr("Edit JSON"), rgb(0x0f, 0x76, 0x6e)) {
                         self.status = match open_gallery_dl_config(path) {
                             Ok(()) => String::new(),
                             Err(e) => format!("Open gallery-dl config: {e}"),
                         };
                     }
-                    ui.label("Mode");
+                    ui.label(crate::i18n::tr("Mode"));
                     let mut mode = if self.features_gdl_on() {
                         self.gallery_dl_on_mode.clone()
                     } else {
@@ -1551,13 +1586,13 @@ impl SettingsDashboard {
             "DC",
             blurple,
             "Discord Bot Token",
-            "Used only to refresh expired Discord attachment URLs.",
+            crate::i18n::tr("Used only to refresh expired Discord attachment URLs."),
             |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.discord)
                             .password(true)
-                            .hint_text("Discord Bot Token")
+                            .hint_text(crate::i18n::tr("Discord Bot Token"))
                             .desired_width(260.0),
                     );
                     if accent_button(ui, "Save", blurple) {
@@ -1574,7 +1609,10 @@ impl SettingsDashboard {
                         };
                     }
                     if ui
-                        .add_enabled(self.discord_job.is_none(), egui::Button::new("Test"))
+                        .add_enabled(
+                            self.discord_job.is_none(),
+                            egui::Button::new(crate::i18n::tr("Test")),
+                        )
                         .clicked()
                     {
                         self.test_discord(ctx);
@@ -1583,7 +1621,7 @@ impl SettingsDashboard {
                 if ui
                     .checkbox(
                         &mut self.discord_refresh,
-                        "Refresh expired Discord attachment URLs",
+                        crate::i18n::tr("Refresh expired Discord attachment URLs"),
                     )
                     .changed()
                 {
@@ -1611,20 +1649,20 @@ impl SettingsDashboard {
             "CF",
             orange,
             "Cloudflare / FlareSolverr",
-            "Challenge-solving behavior for protected websites.",
+            crate::i18n::tr("Challenge-solving behavior for protected websites."),
             |ui| {
                 for (l, h, r, rh) in [
                     (
                         "Mode",
-                        "Auto selects a solver only when challenged.",
-                        "Auto priority",
-                        "Solver attempted first in Auto mode.",
+                        crate::i18n::tr("Auto selects a solver only when challenged."),
+                        crate::i18n::tr("Auto priority"),
+                        crate::i18n::tr("Solver attempted first in Auto mode."),
                     ),
                     (
                         "Session",
-                        "Controls challenge-cookie reuse.",
+                        crate::i18n::tr("Controls challenge-cookie reuse."),
                         "Proxy",
-                        "Inherit uses the proxy from the main form.",
+                        crate::i18n::tr("Inherit uses the proxy from the main form."),
                     ),
                 ] {
                     ui.columns(2, |cols| {
@@ -1667,7 +1705,7 @@ impl SettingsDashboard {
                 field_label(
                     ui,
                     "FlareSolverr API URL",
-                    "Address of the running FlareSolverr service.",
+                    crate::i18n::tr("Address of the running FlareSolverr service."),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cf_url)
@@ -1676,13 +1714,13 @@ impl SettingsDashboard {
                 ui.columns(2, |cols| {
                     field_label(
                         &mut cols[0],
-                        "Timeout (s)",
-                        "Maximum time allowed to solve a challenge.",
+                        crate::i18n::tr("Timeout (s)"),
+                        crate::i18n::tr("Maximum time allowed to solve a challenge."),
                     );
                     field_label(
                         &mut cols[1],
-                        "Wait after solve (s)",
-                        "Extra delay for the solved page to stabilize.",
+                        crate::i18n::tr("Wait after solve (s)"),
+                        crate::i18n::tr("Extra delay for the solved page to stabilize."),
                     );
                     let (w0, w1) = (cols[0].available_width(), cols[1].available_width());
                     cols[0].add(egui::TextEdit::singleline(&mut self.cf_timeout).desired_width(w0));
@@ -1700,14 +1738,17 @@ impl SettingsDashboard {
                             self.status = "Cloudflare settings saved.".into();
                         }
                         if ui
-                            .add_enabled(self.cf_job.is_none(), egui::Button::new("Test"))
+                            .add_enabled(
+                                self.cf_job.is_none(),
+                                egui::Button::new(crate::i18n::tr("Test")),
+                            )
                             .clicked()
                             && let Some(cfg) = self.apply_cf(path)
                         {
                             self.cf_status = "Testing FlareSolverr…".into();
                             self.spawn_cf(ctx, cfg, true);
                         }
-                        if ui.button("Clear sessions").clicked() {
+                        if ui.button(crate::i18n::tr("Clear sessions")).clicked() {
                             self.cf_status = "Clearing sessions…".into();
                             if let Some(cfg) = self.apply_cf(path) {
                                 self.spawn_cf(ctx, cfg, false);
@@ -1865,12 +1906,14 @@ impl SettingsDashboard {
             "UI",
             accent_now,
             "Appearance",
-            "Theme mode, accent color, custom palette and UI scale.",
+            crate::i18n::tr("Theme mode, accent color, custom palette and UI scale."),
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_sized([60.0, 18.0], egui::Label::new("Theme"));
+                    ui.add_sized([60.0, 18.0], egui::Label::new(crate::i18n::tr("Theme")));
                     for mode in ["System", "Light", "Dark"] {
-                        if ui.selectable_label(self.theme_mode == mode, mode).clicked()
+                        if ui
+                            .selectable_label(self.theme_mode == mode, crate::i18n::tr(mode))
+                            .clicked()
                             && self.theme_mode != mode
                         {
                             mode_pick = Some(mode);
@@ -1878,7 +1921,7 @@ impl SettingsDashboard {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add_sized([60.0, 18.0], egui::Label::new("Accent"));
+                    ui.add_sized([60.0, 18.0], egui::Label::new(crate::i18n::tr("Accent")));
                     for preset in crate::theme::ACCENT_PRESETS {
                         let Some(rgb) = crate::theme::parse_accent(preset) else {
                             continue;
@@ -1898,7 +1941,7 @@ impl SettingsDashboard {
                                 egui::StrokeKind::Outside,
                             );
                         }
-                        if resp.on_hover_text(preset).clicked() && !selected {
+                        if resp.on_hover_text(crate::i18n::trd(preset)).clicked() && !selected {
                             accent_pick = Some(preset.to_owned());
                         }
                     }
@@ -1909,7 +1952,7 @@ impl SettingsDashboard {
                         &mut custom,
                         egui::color_picker::Alpha::Opaque,
                     )
-                    .on_hover_text("Custom accent color")
+                    .on_hover_text(crate::i18n::tr("Custom accent color"))
                     .changed()
                     {
                         accent_pick = Some(format!(
@@ -1933,7 +1976,7 @@ impl SettingsDashboard {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add_sized([60.0, 18.0], egui::Label::new("UI scale"));
+                    ui.add_sized([60.0, 18.0], egui::Label::new(crate::i18n::tr("UI scale")));
                     let mut scale = crate::theme::ui_scale();
                     let resp = ui.add(
                         egui::Slider::new(&mut scale, crate::theme::SCALE_RANGE)
@@ -1953,12 +1996,12 @@ impl SettingsDashboard {
                         scale_changed = true;
                     }
                 });
-                egui::CollapsingHeader::new("Advanced colors")
+                egui::CollapsingHeader::new(crate::i18n::tr("Advanced colors"))
                     .id_salt("theme-advanced")
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "Override any palette color for dark and light mode. ↺ resets one color.",
+                                crate::i18n::tr("Override any palette color for dark and light mode. ↺ resets one color."),
                             )
                             .size(9.0)
                             .color(muted(ui)),
@@ -1968,11 +2011,11 @@ impl SettingsDashboard {
                             .spacing([14.0, 6.0])
                             .show(ui, |ui| {
                                 ui.label("");
-                                ui.label(egui::RichText::new("Dark").strong());
-                                ui.label(egui::RichText::new("Light").strong());
+                                ui.label(egui::RichText::new(crate::i18n::tr("Dark")).strong());
+                                ui.label(egui::RichText::new(crate::i18n::tr("Light")).strong());
                                 ui.end_row();
                                 for (key, label) in crate::theme::EDITABLE {
-                                    ui.label(label);
+                                    ui.label(crate::i18n::trd(label));
                                     for dark in [true, false] {
                                         ui.horizontal(|ui| {
                                             let (mut color, overridden) =
@@ -1990,7 +2033,7 @@ impl SettingsDashboard {
                                             if overridden
                                                 && ui
                                                     .small_button("↺")
-                                                    .on_hover_text("Reset to default")
+                                                    .on_hover_text(crate::i18n::tr("Reset to default"))
                                                     .clicked()
                                             {
                                                 crate::theme::set_override(dark, key, None);
@@ -2003,8 +2046,8 @@ impl SettingsDashboard {
                             });
                         ui.add_space(4.0);
                         if ui
-                            .button("Reset theme to defaults")
-                            .on_hover_text("Default accent, colors and 100% scale")
+                            .button(crate::i18n::tr("Reset theme to defaults"))
+                            .on_hover_text(crate::i18n::tr("Default accent, colors and 100% scale"))
                             .clicked()
                         {
                             reset = true;
@@ -2058,17 +2101,19 @@ impl SettingsDashboard {
             ui,
             "CHK",
             teal,
-            "Verify output",
-            "Check a downloaded folder against its package manifest, or write a new manifest.",
+            crate::i18n::tr("Verify output"),
+            crate::i18n::tr(
+                "Check a downloaded folder against its package manifest, or write a new manifest.",
+            ),
             |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.verify_folder)
-                            .hint_text("Output folder")
+                            .hint_text(crate::i18n::tr("Output folder"))
                             .desired_width(260.0),
                     );
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Browse…"))
+                        .add_enabled(!busy, egui::Button::new(crate::i18n::tr("Browse…")))
                         .clicked()
                         && let Some(dir) = rfd::FileDialog::new().pick_folder()
                     {
@@ -2078,7 +2123,7 @@ impl SettingsDashboard {
                         run = Some(false);
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Write manifest"))
+                        .add_enabled(!busy, egui::Button::new(crate::i18n::tr("Write manifest")))
                         .clicked()
                     {
                         run = Some(true);
@@ -2146,27 +2191,40 @@ impl SettingsDashboard {
             ui,
             "MOD",
             violet,
-            "Modernize CYOAs",
-            "Copy CYOAs into a new folder with modern offline viewers. Originals are never changed.",
+            crate::i18n::tr("Modernize CYOAs"),
+            crate::i18n::tr(
+                "Copy CYOAs into a new folder with modern offline viewers. Originals are never changed.",
+            ),
             |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_sized([110.0, 18.0], egui::Label::new("Target"));
+                        ui.add_sized([110.0, 18.0], egui::Label::new(crate::i18n::tr("Target")));
                         ui.selectable_value(
                             &mut self.modern_target,
                             0,
-                            "Library (folder of CYOAs)",
+                            crate::i18n::tr("Library (folder of CYOAs)"),
                         );
-                        ui.selectable_value(&mut self.modern_target, 1, "Single CYOA folder");
+                        ui.selectable_value(
+                            &mut self.modern_target,
+                            1,
+                            crate::i18n::tr("Single CYOA folder"),
+                        );
                     });
                     ui.horizontal(|ui| {
-                        ui.add_sized([110.0, 18.0], egui::Label::new("Viewers from"));
+                        ui.add_sized(
+                            [110.0, 18.0],
+                            egui::Label::new(crate::i18n::tr("Viewers from")),
+                        );
                         ui.selectable_value(
                             &mut self.modern_source,
                             1,
-                            "Registered offline viewers",
+                            crate::i18n::tr("Registered offline viewers"),
                         );
-                        ui.selectable_value(&mut self.modern_source, 0, "Viewer collection folder");
+                        ui.selectable_value(
+                            &mut self.modern_source,
+                            0,
+                            crate::i18n::tr("Viewer collection folder"),
+                        );
                     });
                     let source_label = if self.modern_target == 0 {
                         "Library folder"
@@ -2174,27 +2232,27 @@ impl SettingsDashboard {
                         "CYOA folder"
                     };
                     let mut rows: Vec<(usize, &str, &str)> =
-                        vec![(0, source_label, "Folder to modernize")];
+                        vec![(0, source_label, crate::i18n::tr("Folder to modernize"))];
                     if self.modern_source == 0 {
                         rows.push((
                             1,
-                            "Viewer collection",
-                            "Folder with viewer template ZIP/RAR files",
+                            crate::i18n::tr("Viewer collection"),
+                            crate::i18n::tr("Folder with viewer template ZIP/RAR files"),
                         ));
                     }
                     if !self.modern_analyze {
                         rows.push((
                             2,
-                            "Output folder",
-                            "Empty or new folder (default: <source>_edited)",
+                            crate::i18n::tr("Output folder"),
+                            crate::i18n::tr("Empty or new folder (default: <source>_edited)"),
                         ));
                     }
                     for (i, label, hint) in rows {
                         ui.horizontal(|ui| {
-                            ui.add_sized([110.0, 18.0], egui::Label::new(label));
+                            ui.add_sized([110.0, 18.0], egui::Label::new(crate::i18n::trd(label)));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.modern_paths[i])
-                                    .hint_text(hint)
+                                    .hint_text(crate::i18n::trd(hint))
                                     .desired_width(260.0),
                             );
                             if ui.button("…").clicked()
@@ -2206,17 +2264,19 @@ impl SettingsDashboard {
                     }
                     ui.checkbox(
                         &mut self.modern_analyze,
-                        "Analyze only (report viewer types, change nothing)",
+                        crate::i18n::tr("Analyze only (report viewer types, change nothing)"),
                     );
                     ui.checkbox(
                         &mut self.modern_network,
-                        "Fetch missing viewer assets from the internet",
+                        crate::i18n::tr("Fetch missing viewer assets from the internet"),
                     )
-                    .on_hover_text("Off: only files already present are used (fully offline run).");
+                    .on_hover_text(crate::i18n::tr(
+                        "Off: only files already present are used (fully offline run).",
+                    ));
                 });
                 ui.horizontal(|ui| {
                     if busy {
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(crate::i18n::tr("Cancel")).clicked() {
                             self.modern_cancel
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                             self.modern_token.cancel();
@@ -2239,7 +2299,7 @@ impl SettingsDashboard {
                         }
                         if let Some(out) = self.modern_last_output.clone()
                             && out.is_dir()
-                            && ui.button("Open output").clicked()
+                            && ui.button(crate::i18n::tr("Open output")).clicked()
                         {
                             let _ = open_with_os(&out);
                         }
@@ -2360,16 +2420,16 @@ impl SettingsDashboard {
                 &mut cols[0],
                 "CFG",
                 blue,
-                "Settings file",
-                "Edit the active settings.json.",
-                "Edit JSON",
+                crate::i18n::tr("Settings file"),
+                crate::i18n::tr("Edit the active settings.json."),
+                crate::i18n::tr("Edit JSON"),
             );
             clicks[1] = tool(
                 &mut cols[1],
                 "DIR",
                 blue,
-                "Settings folder",
-                "Show the local settings/history folder.",
+                crate::i18n::tr("Settings folder"),
+                crate::i18n::tr("Show the local settings/history folder."),
                 "Show",
             );
         });
@@ -2378,16 +2438,16 @@ impl SettingsDashboard {
                 &mut cols[0],
                 "OUT",
                 green,
-                "Export settings",
-                "Create a portable secret-safe export.",
+                crate::i18n::tr("Export settings"),
+                crate::i18n::tr("Create a portable secret-safe export."),
                 "Export…",
             );
             clicks[3] = tool(
                 &mut cols[1],
                 "IN",
                 deep,
-                "Import settings",
-                "Merge a previous portable export.",
+                crate::i18n::tr("Import settings"),
+                crate::i18n::tr("Merge a previous portable export."),
                 "Import…",
             );
         });
@@ -2399,7 +2459,7 @@ impl SettingsDashboard {
                 "UPD",
                 rgb(0x0e, 0x74, 0x90),
                 "Updates",
-                "Check the app and downloaded projects for updates.",
+                crate::i18n::tr("Check the app and downloaded projects for updates."),
                 "Open",
             ) {
                 self.open_updates = true;
@@ -2427,24 +2487,24 @@ impl SettingsDashboard {
             ui,
             "IMG",
             rgb(0x7c, 0x3a, 0xed),
-            "Image cache",
+            crate::i18n::tr("Image cache"),
             &self.cache_stats.clone(),
             |ui| {
                 let p = crate::theme::palette(ui);
                 ui.label(
                     egui::RichText::new(
-                        "Speeds up repeated downloads; clearing it does not remove completed output.",
+                        crate::i18n::tr("Speeds up repeated downloads; clearing it does not remove completed output."),
                     )
                     .size(9.0)
                     .color(p.muted),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Maximum size (GB)");
+                    ui.label(crate::i18n::tr("Maximum size (GB)"));
                     ui.add(egui::TextEdit::singleline(&mut self.cache_limit).desired_width(80.0));
-                    if accent_button(ui, "Save limit", blue) {
+                    if accent_button(ui, crate::i18n::tr("Save limit"), blue) {
                         self.save_cache_limit(path, ctx);
                     }
-                    if ui.button("Show folder").clicked()
+                    if ui.button(crate::i18n::tr("Show folder")).clicked()
                         && let Some(root) = cyoa_storage::cache::ImageCache::default_root()
                     {
                         let _ = std::fs::create_dir_all(&root);
@@ -2452,7 +2512,7 @@ impl SettingsDashboard {
                     }
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new("Clear cache").color(p.danger_fg),
+                            egui::RichText::new(crate::i18n::tr("Clear cache")).color(p.danger_fg),
                         ))
                         .clicked()
                     {
@@ -2463,13 +2523,15 @@ impl SettingsDashboard {
                     ui.horizontal(|ui| {
                         ui.colored_label(
                             rgb(0xf5, 0x9e, 0x0b),
-                            "Remove cached images? Completed downloads are not touched.",
+                            crate::i18n::tr(
+                                "Remove cached images? Completed downloads are not touched.",
+                            ),
                         );
-                        if ui.button("Yes").clicked() {
+                        if ui.button(crate::i18n::tr("Yes")).clicked() {
                             self.confirm_clear = false;
                             self.clear_cache(ctx);
                         }
-                        if ui.button("No").clicked() {
+                        if ui.button(crate::i18n::tr("No")).clicked() {
                             self.confirm_clear = false;
                         }
                     });
@@ -2492,24 +2554,28 @@ impl SettingsDashboard {
             m.insert("image_cache_max_mb".into(), mb.into());
         }) {
             Ok(()) => {
-                self.start_cache_job(ctx, "Saving limit and trimming cache…", move || {
-                    let root = cyoa_storage::cache::ImageCache::default_root()
-                        .ok_or_else(|| "Image cache unavailable".to_owned())?;
-                    let cache = cyoa_storage::cache::ImageCache::open(&root, mb)
-                        .map_err(|error| error.to_string())?;
-                    cache.enforce_limit().map_err(|error| error.to_string())?;
-                    Ok((
-                        format!("Limit saved: {} GB", py_g(mb as f64 / 1024.0)),
-                        cache.stats(),
-                    ))
-                });
+                self.start_cache_job(
+                    ctx,
+                    crate::i18n::tr("Saving limit and trimming cache…"),
+                    move || {
+                        let root = cyoa_storage::cache::ImageCache::default_root()
+                            .ok_or_else(|| "Image cache unavailable".to_owned())?;
+                        let cache = cyoa_storage::cache::ImageCache::open(&root, mb)
+                            .map_err(|error| error.to_string())?;
+                        cache.enforce_limit().map_err(|error| error.to_string())?;
+                        Ok((
+                            format!("Limit saved: {} GB", py_g(mb as f64 / 1024.0)),
+                            cache.stats(),
+                        ))
+                    },
+                );
             }
             Err(e) => self.cache_status = e,
         }
     }
 
     fn clear_cache(&mut self, ctx: &egui::Context) {
-        self.start_cache_job(ctx, "Clearing image cache…", move || {
+        self.start_cache_job(ctx, crate::i18n::tr("Clearing image cache…"), move || {
             let root = cyoa_storage::cache::ImageCache::default_root()
                 .ok_or_else(|| "Image cache unavailable".to_owned())?;
             let limit =
@@ -2543,16 +2609,16 @@ impl SettingsDashboard {
                 let mut store = cyoa_storage::settings::SettingsStore::new(&settings_path);
                 let msg = if export {
                     rfd::FileDialog::new()
-                        .set_title("Export Settings")
+                        .set_title(crate::i18n::tr("Export Settings"))
                         .set_file_name("cyoa_settings_export.json")
                         .add_filter("JSON", &["json"])
                         .save_file()
                         .map(|p| cyoa_storage::settings::export_settings_file(&mut store, &p).1)
                 } else {
                     rfd::FileDialog::new()
-                        .set_title("Import Settings")
+                        .set_title(crate::i18n::tr("Import Settings"))
                         .add_filter("JSON", &["json"])
-                        .add_filter("All files", &["*"])
+                        .add_filter(crate::i18n::tr("All files"), &["*"])
                         .pick_file()
                         .map(|p| {
                             let (ok, msg) =
@@ -2625,12 +2691,16 @@ pub(crate) fn title(ui: &mut egui::Ui, text: &str, desc: &str) {
     let p = crate::theme::palette(ui);
     ui.add_space(10.0);
     ui.label(
-        egui::RichText::new(text)
+        egui::RichText::new(crate::i18n::trd(text))
             .family(egui::FontFamily::Name("bold".into()))
             .size(14.0)
             .color(p.fg),
     );
-    ui.label(egui::RichText::new(desc).size(9.0).color(muted(ui)));
+    ui.label(
+        egui::RichText::new(crate::i18n::trd(desc))
+            .size(9.0)
+            .color(muted(ui)),
+    );
     ui.add_space(2.0);
 }
 
@@ -2643,7 +2713,7 @@ pub(crate) fn badge_label(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         .show(ui, |ui| {
             ui.set_min_width(22.0);
             ui.label(
-                egui::RichText::new(text)
+                egui::RichText::new(crate::i18n::trd(text))
                     .family(egui::FontFamily::Name("bold".into()))
                     .size(9.0)
                     .color(egui::Color32::WHITE),
@@ -2667,13 +2737,17 @@ pub(crate) fn boxed(
             badge_label(ui, badge, color);
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(name)
+                    egui::RichText::new(crate::i18n::trd(name))
                         .family(egui::FontFamily::Name("bold".into()))
                         .size(11.0)
                         .color(p.fg),
                 );
                 if !desc.is_empty() {
-                    ui.label(egui::RichText::new(desc).size(9.0).color(muted(ui)));
+                    ui.label(
+                        egui::RichText::new(crate::i18n::trd(desc))
+                            .size(9.0)
+                            .color(muted(ui)),
+                    );
                 }
                 ui.add_space(3.0);
                 add(ui);
@@ -2695,8 +2769,16 @@ pub(crate) fn group_label(ui: &mut egui::Ui, text: &str) {
 pub(crate) fn field_label(ui: &mut egui::Ui, label: &str, hint: &str) {
     let p = crate::theme::palette(ui);
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).size(9.0).color(p.muted));
-        ui.label(egui::RichText::new(hint).size(8.0).color(p.muted2));
+        ui.label(
+            egui::RichText::new(crate::i18n::trd(label))
+                .size(9.0)
+                .color(p.muted),
+        );
+        ui.label(
+            egui::RichText::new(crate::i18n::trd(hint))
+                .size(8.0)
+                .color(p.muted2),
+        );
     });
 }
 
@@ -2704,7 +2786,7 @@ pub(crate) fn field_label(ui: &mut egui::Ui, label: &str, hint: &str) {
 pub(crate) fn accent_button(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> bool {
     ui.add(
         egui::Button::new(
-            egui::RichText::new(text)
+            egui::RichText::new(crate::i18n::trd(text))
                 .size(13.0)
                 .color(egui::Color32::WHITE),
         )
@@ -2748,12 +2830,16 @@ fn tool(
             badge_label(ui, badge, color);
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(name)
+                    egui::RichText::new(crate::i18n::trd(name))
                         .family(egui::FontFamily::Name("bold".into()))
                         .size(11.0)
                         .color(p.fg),
                 );
-                ui.label(egui::RichText::new(desc).size(9.0).color(muted(ui)));
+                ui.label(
+                    egui::RichText::new(crate::i18n::trd(desc))
+                        .size(9.0)
+                        .color(muted(ui)),
+                );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 clicked = accent_button(ui, button, color);
@@ -2909,7 +2995,7 @@ pub(crate) fn segmented(
             for (label, value) in options {
                 let on = current == *value;
                 let button = egui::Button::new(
-                    egui::RichText::new(*label)
+                    egui::RichText::new(crate::i18n::trd(label))
                         .size(12.0)
                         .color(egui::Color32::WHITE),
                 )

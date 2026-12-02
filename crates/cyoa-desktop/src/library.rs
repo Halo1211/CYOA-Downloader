@@ -217,11 +217,15 @@ impl LibraryPanel {
                     .show(ui, |ui| {
                         ui.label(theme::bold(&title, 14.0).color(p.fg));
                         ui.add_space(6.0);
-                        ui.label(RichText::new(&self.status).size(13.0).color(p.muted));
+                        ui.label(
+                            RichText::new(crate::i18n::trd(&self.status))
+                                .size(13.0)
+                                .color(p.muted),
+                        );
                         ui.add_space(6.0);
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Search name, URL or file…")
+                                .hint_text(crate::i18n::tr("Search name, URL or file…"))
                                 .min_size(vec2(0.0, 26.0))
                                 .desired_width(f32::INFINITY),
                         );
@@ -251,9 +255,11 @@ impl LibraryPanel {
                                             ui.vertical_centered(|ui| {
                                                 ui.add_space(30.0);
                                                 ui.label(
-                                                    RichText::new("Library not found or empty.")
-                                                        .size(13.0)
-                                                        .color(p.fg),
+                                                    RichText::new(crate::i18n::tr(
+                                                        "Library not found or empty.",
+                                                    ))
+                                                    .size(13.0)
+                                                    .color(p.fg),
                                                 );
                                             });
                                             return;
@@ -344,7 +350,11 @@ impl LibraryPanel {
                                 vec2(w, 28.0),
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
-                                    ui.label(RichText::new(label).size(13.0).color(p.muted));
+                                    ui.label(
+                                        RichText::new(crate::i18n::trd(&label))
+                                            .size(13.0)
+                                            .color(p.muted),
+                                    );
                                 },
                             );
                             if theme::flat(
@@ -364,14 +374,16 @@ impl LibraryPanel {
                             let btn = |ui: &mut egui::Ui, t: &str, w: f32, en: bool| {
                                 theme::flat(
                                     ui,
-                                    RichText::new(t).size(13.0).color(Color32::WHITE),
+                                    RichText::new(crate::i18n::trd(t))
+                                        .size(13.0)
+                                        .color(Color32::WHITE),
                                     ctk_blue,
                                     vec2(w, 28.0),
                                     en,
                                 )
                                 .clicked()
                             };
-                            if btn(ui, "Select All Matches", 124.0, enabled) {
+                            if btn(ui, crate::i18n::tr("Select All Matches"), 124.0, enabled) {
                                 self.selected.extend(self.matching.iter().copied());
                                 self.selection_status();
                             }
@@ -379,7 +391,7 @@ impl LibraryPanel {
                                 self.selected.clear();
                                 self.selection_status();
                             }
-                            if btn(ui, "Queue URLs", 114.0, enabled) {
+                            if btn(ui, crate::i18n::tr("Queue URLs"), 114.0, enabled) {
                                 let records = queue_records(&self.projects, &self.selected);
                                 if records.is_empty() {
                                     self.status = "Select projects with URLs.".into();
@@ -389,7 +401,7 @@ impl LibraryPanel {
                                     close = true;
                                 }
                             }
-                            if btn(ui, "Serve Local", 114.0, enabled) {
+                            if btn(ui, crate::i18n::tr("Serve Local"), 114.0, enabled) {
                                 serve_clicked = true;
                             }
                             ui.with_layout(

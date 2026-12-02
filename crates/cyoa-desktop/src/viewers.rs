@@ -143,7 +143,7 @@ impl ViewerPanel {
                     dialog.pick_folder()
                 } else {
                     dialog
-                        .add_filter("Viewer archive", &["zip", "rar"])
+                        .add_filter(crate::i18n::tr("Viewer archive"), &["zip", "rar"])
                         .pick_file()
                 };
                 let _ = tx.send(picked);
@@ -239,10 +239,10 @@ impl ViewerPanel {
             ui.horizontal(|ui| {
                 badge_label(ui, "AUTO", blue);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Automatic viewer handling").family(egui::FontFamily::Name("bold".into())).size(13.0));
+                    ui.label(egui::RichText::new(crate::i18n::tr("Automatic viewer handling")).family(egui::FontFamily::Name("bold".into())).size(13.0));
                     ui.label(
                         egui::RichText::new(
-                            "Both workflows are opt-in and remain OFF by default. Auto is safest.",
+                            crate::i18n::tr("Both workflows are opt-in and remain OFF by default. Auto is safest."),
                         )
                         .size(9.0)
                         .color(muted(ui)),
@@ -258,25 +258,25 @@ impl ViewerPanel {
                     for (on, label, hint) in [
                         (
                             &mut self.json_enabled,
-                            "JSON-only downloads → create a playable viewer folder",
-                            "Uses project schema/version plus HTML evidence to choose a compatible runtime.",
+                            crate::i18n::tr("JSON-only downloads → create a playable viewer folder"),
+                            crate::i18n::tr("Uses project schema/version plus HTML evidence to choose a compatible runtime."),
                         ),
                         (
                             &mut self.website_enabled,
-                            "Full ICC website downloads → modernize viewer for file://",
-                            "Legacy is patched in place; Plus 2/Remix use matched local templates and preserve custom HTML.",
+                            crate::i18n::tr("Full ICC website downloads → modernize viewer for file://"),
+                            crate::i18n::tr("Legacy is patched in place; Plus 2/Remix use matched local templates and preserve custom HTML."),
                         ),
                     ] {
                         ui.horizontal(|ui| {
                             changed |= toggle(ui, on, blue);
-                            ui.label(egui::RichText::new(label).size(12.0));
+                            ui.label(egui::RichText::new(crate::i18n::trd(label)).size(12.0));
                         });
-                        ui.label(egui::RichText::new(hint).size(9.0).color(muted(ui)));
+                        ui.label(egui::RichText::new(crate::i18n::trd(hint)).size(9.0).color(muted(ui)));
                         ui.add_space(6.0);
                     }
                 });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Viewer selection").family(egui::FontFamily::Name("bold".into())).size(10.0));
+                ui.label(egui::RichText::new(crate::i18n::tr("Viewer selection")).family(egui::FontFamily::Name("bold".into())).size(10.0));
                 egui::ComboBox::from_id_salt("preferred_viewer_inline").icon(crate::theme::combo_icon)
                     .selected_text(self.preferred.clone())
                     .width(ui.available_width() - 8.0)
@@ -290,7 +290,7 @@ impl ViewerPanel {
             });
             ui.label(
                 egui::RichText::new(
-                    "Manual choice overrides compatibility detection. Use only for testing.",
+                    crate::i18n::tr("Manual choice overrides compatibility detection. Use only for testing."),
                 )
                 .size(9.0)
                 .color(muted(ui)),
@@ -302,10 +302,10 @@ impl ViewerPanel {
 
         frame(ui, p.border).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Recommended viewer set").family(egui::FontFamily::Name("bold".into())).size(12.0));
+            ui.label(egui::RichText::new(crate::i18n::tr("Recommended viewer set")).family(egui::FontFamily::Name("bold".into())).size(12.0));
             ui.label(
                 egui::RichText::new(
-                    "Install both Required families before enabling Auto; Plus 2 must be the offline/local build.",
+                    crate::i18n::tr("Install both Required families before enabling Auto; Plus 2 must be the offline/local build."),
                 )
                 .size(9.0)
                 .color(muted(ui)),
@@ -316,9 +316,9 @@ impl ViewerPanel {
                 let (badge, bg, fg) = if ready {
                     ("READY", rgb(0x14, 0x53, 0x2d), rgb(0xbb, 0xf7, 0xd0))
                 } else if required {
-                    ("MISSING · REQUIRED", rgb(0x7f, 0x1d, 0x1d), rgb(0xfe, 0xca, 0xca))
+                    (crate::i18n::tr("MISSING · REQUIRED"), rgb(0x7f, 0x1d, 0x1d), rgb(0xfe, 0xca, 0xca))
                 } else {
-                    ("MISSING · OPTIONAL", p.surface2, muted(ui))
+                    (crate::i18n::tr("MISSING · OPTIONAL"), p.surface2, muted(ui))
                 };
                 egui::Frame::new()
                     .fill(p.bg)
@@ -355,7 +355,7 @@ impl ViewerPanel {
                                             ui.set_width(100.0);
                                             ui.vertical_centered(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(badge)
+                                                    egui::RichText::new(crate::i18n::trd(badge))
                                                         .family(egui::FontFamily::Name("bold".into()))
                                                         .size(8.0)
                                                         .color(fg),
@@ -373,12 +373,12 @@ impl ViewerPanel {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Registered archives")
+                    egui::RichText::new(crate::i18n::tr("Registered archives"))
                         .family(egui::FontFamily::Name("bold".into()))
                         .size(12.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Open folder").clicked() {
+                    if ui.button(crate::i18n::tr("Open folder")).clicked() {
                         let dir = viewers_dir();
                         let _ = std::fs::create_dir_all(&dir);
                         if let Err(e) = open_folder(&dir) {
@@ -391,17 +391,17 @@ impl ViewerPanel {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.path)
-                        .hint_text("Viewer ZIP/RAR or unpacked folder")
+                        .hint_text(crate::i18n::tr("Viewer ZIP/RAR or unpacked folder"))
                         .desired_width(ui.available_width() - 180.0),
                 );
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Archive…"))
+                    .add_enabled(!busy, egui::Button::new(crate::i18n::tr("Archive…")))
                     .clicked()
                 {
                     self.start_pick(false, ctx);
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Folder…"))
+                    .add_enabled(!busy, egui::Button::new(crate::i18n::tr("Folder…")))
                     .clicked()
                 {
                     self.start_pick(true, ctx);
@@ -410,7 +410,7 @@ impl ViewerPanel {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name)
-                        .hint_text("Display name")
+                        .hint_text(crate::i18n::tr("Display name"))
                         .desired_width(ui.available_width() - 330.0),
                 );
                 egui::ComboBox::from_id_salt("viewer_type_inline")
@@ -428,7 +428,7 @@ impl ViewerPanel {
             });
             if self.manifest.is_empty() {
                 ui.label(
-                    egui::RichText::new("No offline viewers registered.")
+                    egui::RichText::new(crate::i18n::tr("No offline viewers registered."))
                         .size(9.0)
                         .color(muted(ui)),
                 );
@@ -464,7 +464,12 @@ impl ViewerPanel {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked()
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(crate::i18n::tr("Remove")),
+                                        )
+                                        .clicked()
                                     {
                                         remove = Some(id.clone());
                                     }
@@ -481,7 +486,7 @@ impl ViewerPanel {
                     ui.label(format!(
                         "Remove '{id}' from the registry? The archive remains on disk."
                     ));
-                    if ui.button("Yes").clicked() {
+                    if ui.button(crate::i18n::tr("Yes")).clicked() {
                         self.status = if unregister_offline_viewer(&viewers_dir(), &id, false) {
                             format!("Removed: {id}")
                         } else {
@@ -491,12 +496,16 @@ impl ViewerPanel {
                         let saved = selected_id(&self.manifest, &self.preferred);
                         self.refresh(&saved);
                     }
-                    if ui.button("No").clicked() {
+                    if ui.button(crate::i18n::tr("No")).clicked() {
                         self.confirm_remove = None;
                     }
                 });
             }
-            ui.label(egui::RichText::new(&self.status).size(9.0).color(muted(ui)));
+            ui.label(
+                egui::RichText::new(crate::i18n::trd(&self.status))
+                    .size(9.0)
+                    .color(muted(ui)),
+            );
         });
     }
 }

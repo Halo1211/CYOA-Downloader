@@ -276,13 +276,13 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
 pub fn validate_url(input: &str) -> Result<String, &'static str> {
     let t = input.trim();
     if t.is_empty() {
-        return Err("Enter a project URL.");
+        return Err(crate::i18n::tr("Enter a project URL."));
     }
     match url::Url::parse(t) {
         Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {
             Ok(t.to_owned())
         }
-        _ => Err("URL must start with http:// or https://"),
+        _ => Err(crate::i18n::tr("URL must start with http:// or https://")),
     }
 }
 
@@ -874,7 +874,10 @@ impl DownloaderApp {
             .spawn(move || {
                 // Dialog and file parsing both stay off the UI thread.
                 let picked = rfd::FileDialog::new()
-                    .add_filter("Batch list", &["txt", "csv", "xlsx", "xls"])
+                    .add_filter(
+                        crate::i18n::tr("Batch list"),
+                        &["txt", "csv", "xlsx", "xls"],
+                    )
                     .pick_file();
                 let result = picked.map(|path| match batch::import_batch_file(&path) {
                     Ok(items) if items.is_empty() => {

@@ -551,12 +551,28 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         }
     }
     for label in integrity.external {
+        let url = label.split_once(" → ").map_or(label.as_str(), |(_, u)| u);
         if optional_icon(&label) {
             notes.push(format!("optional external icon remains: {label}"))
+        } else if crate::website::page::is_archive_noise_url(url) {
+            // Analytics never run offline and are skipped on purpose.
+            notes.push(format!("analytics script left online-only: {label}"))
         } else {
             issues.push(format!("external dependency remains: {label}"))
         }
     }
+    // A missing site favicon only costs the tab icon.
+    missing_refs.retain(|(r, s)| {
+        let icon = r
+            .trim_start_matches(['.', '/'])
+            .eq_ignore_ascii_case("favicon.ico");
+        if icon {
+            notes.push(format!(
+                "site favicon not bundled: {r}  (referenced by {s})"
+            ));
+        }
+        !icon
+    });
     if missing_refs.is_empty() {
         lines.push(format!(
             "OK    all {checked} local asset reference(s) resolve"

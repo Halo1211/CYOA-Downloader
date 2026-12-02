@@ -209,9 +209,9 @@ impl AiPanel {
                 Err(format!("{name} must be between {lo} and {hi}."))
             }
         };
-        let max_calls = int_field(0, "Max AI calls per download", 0, 50)?;
-        let max_html = int_field(1, "Max HTML characters", 1000, 50_000)?;
-        let max_js = int_field(2, "Max JS characters", 1000, 50_000)?;
+        let max_calls = int_field(0, crate::i18n::tr("Max AI calls per download"), 0, 50)?;
+        let max_html = int_field(1, crate::i18n::tr("Max HTML characters"), 1000, 50_000)?;
+        let max_js = int_field(2, crate::i18n::tr("Max JS characters"), 1000, 50_000)?;
         let temperature = match self.limits[3].trim() {
             "" => Value::Null,
             t => {
@@ -402,20 +402,20 @@ impl AiPanel {
                 badge_label(ui, "AI", purple);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("AI Assist")
+                        egui::RichText::new(crate::i18n::tr("AI Assist"))
                             .family(egui::FontFamily::Name("bold".into()))
                             .size(13.0),
                     );
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(crate::i18n::tr(
                             "Optional recovery provider, model, mode, credentials, and endpoints.",
-                        )
+                        ))
                         .size(9.0)
                         .color(muted(ui)),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("Enabled").size(12.0));
+                    ui.label(egui::RichText::new(crate::i18n::tr("Enabled")).size(12.0));
                     if toggle(ui, &mut self.enabled, purple) {
                         self.updated = Some(AiSession {
                             enabled: self.enabled,
@@ -430,9 +430,13 @@ impl AiPanel {
                 field_label(
                     &mut cols[0],
                     "Provider",
-                    "Service that handles AI requests.",
+                    crate::i18n::tr("Service that handles AI requests."),
                 );
-                field_label(&mut cols[1], "Model", "Provider model identifier.");
+                field_label(
+                    &mut cols[1],
+                    "Model",
+                    crate::i18n::tr("Provider model identifier."),
+                );
                 let (w0, w1) = (cols[0].available_width(), cols[1].available_width());
                 egui::ComboBox::from_id_salt("ai-inline-provider")
                     .icon(crate::theme::combo_icon)
@@ -454,13 +458,13 @@ impl AiPanel {
             ui.columns(2, |cols| {
                 field_label(
                     &mut cols[0],
-                    "AI mode",
-                    "Controls when AI recovery may run.",
+                    crate::i18n::tr("AI mode"),
+                    crate::i18n::tr("Controls when AI recovery may run."),
                 );
                 field_label(
                     &mut cols[1],
-                    "Key storage",
-                    "Keyring is safest; session is temporary.",
+                    crate::i18n::tr("Key storage"),
+                    crate::i18n::tr("Keyring is safest; session is temporary."),
                 );
                 let (w0, w1) = (cols[0].available_width(), cols[1].available_width());
                 egui::ComboBox::from_id_salt("ai-inline-mode")
@@ -485,7 +489,7 @@ impl AiPanel {
             field_label(
                 ui,
                 "API key",
-                "Provider credential; Ollama does not need one.",
+                crate::i18n::tr("Provider credential; Ollama does not need one."),
             );
             let (enabled, hint) = match (self.provider, self.storage) {
                 ("ollama", _) => (false, "Ollama uses local API".to_owned()),
@@ -505,12 +509,12 @@ impl AiPanel {
                 field_label(
                     &mut cols[0],
                     "Ollama URL",
-                    "Address of the local Ollama server.",
+                    crate::i18n::tr("Address of the local Ollama server."),
                 );
                 field_label(
                     &mut cols[1],
                     "Custom base URL",
-                    "OpenAI-compatible custom endpoint.",
+                    crate::i18n::tr("OpenAI-compatible custom endpoint."),
                 );
                 let (w0, w1) = (cols[0].available_width(), cols[1].available_width());
                 cols[0].add(egui::TextEdit::singleline(&mut self.ollama_url).desired_width(w0));
@@ -522,10 +526,22 @@ impl AiPanel {
             });
             ui.columns(4, |cols| {
                 let labels = [
-                    ("Max calls", "AI calls allowed per download (0–50)."),
-                    ("Max HTML chars", "HTML sent to the model (1000–50000)."),
-                    ("Max JS chars", "JavaScript sent to the model (1000–50000)."),
-                    ("Temperature", "0–2; blank uses the provider default."),
+                    (
+                        crate::i18n::tr("Max calls"),
+                        crate::i18n::tr("AI calls allowed per download (0–50)."),
+                    ),
+                    (
+                        crate::i18n::tr("Max HTML chars"),
+                        crate::i18n::tr("HTML sent to the model (1000–50000)."),
+                    ),
+                    (
+                        crate::i18n::tr("Max JS chars"),
+                        crate::i18n::tr("JavaScript sent to the model (1000–50000)."),
+                    ),
+                    (
+                        "Temperature",
+                        crate::i18n::tr("0–2; blank uses the provider default."),
+                    ),
                 ];
                 for (i, (label, help)) in labels.into_iter().enumerate() {
                     field_label(&mut cols[i], label, help);
@@ -536,11 +552,11 @@ impl AiPanel {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(if self.status.is_empty() {
+                    egui::RichText::new(crate::i18n::trd(if self.status.is_empty() {
                         "Configure and save here—no additional Settings window is opened."
                     } else {
                         self.status.as_str()
-                    })
+                    }))
                     .size(9.0)
                     .color(muted(ui)),
                 );
@@ -552,12 +568,15 @@ impl AiPanel {
                         };
                     }
                     if ui
-                        .add_enabled(self.test.is_none(), egui::Button::new("Test"))
+                        .add_enabled(
+                            self.test.is_none(),
+                            egui::Button::new(crate::i18n::tr("Test")),
+                        )
                         .clicked()
                     {
                         self.test(ctx);
                     }
-                    if ui.button("Clear key").clicked() {
+                    if ui.button(crate::i18n::tr("Clear key")).clicked() {
                         self.clear_key();
                     }
                 });

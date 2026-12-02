@@ -56,10 +56,14 @@ fn lang_key() -> &'static str {
 
 fn footer_close(ui: &mut egui::Ui, p: &theme::Palette, label: &str, size: egui::Vec2) -> bool {
     ui.add(
-        egui::Button::new(RichText::new(label).size(13.0).color(p.fg))
-            .fill(p.surface2)
-            .corner_radius(6.0)
-            .min_size(size),
+        egui::Button::new(
+            RichText::new(crate::i18n::trd(label))
+                .size(13.0)
+                .color(p.fg),
+        )
+        .fill(p.surface2)
+        .corner_radius(6.0)
+        .min_size(size),
     )
     .clicked()
 }
@@ -289,7 +293,7 @@ impl DownloaderApp {
                             } else {
                                 aux.diag_status.clone()
                             };
-                            ui.label(RichText::new(status).size(11.0).color(p.muted));
+                            ui.label(RichText::new(crate::i18n::trd(&status)).size(11.0).color(p.muted));
                         });
                     });
                 });
@@ -308,7 +312,7 @@ impl DownloaderApp {
                         }
                         let ready = aux.diag_done && !running;
                         let plain = |text: &str, w: f32| {
-                            egui::Button::new(RichText::new(text).size(13.0).color(p.fg))
+                            egui::Button::new(RichText::new(crate::i18n::trd(text)).size(13.0).color(p.fg))
                                 .fill(p.surface2)
                                 .corner_radius(6.0)
                                 .min_size(egui::vec2(w, 32.0))
@@ -388,7 +392,7 @@ impl DownloaderApp {
                             ("fail", labels("Fails Only", "Gagal Saja")),
                         ] {
                             let on = aux.diag_filter == key;
-                            let b = egui::Button::new(RichText::new(label).size(13.0).color(if on { Color32::WHITE } else { p.muted }))
+                            let b = egui::Button::new(RichText::new(crate::i18n::trd(label)).size(13.0).color(if on { Color32::WHITE } else { p.muted }))
                                 .fill(if on { rgb(0x3b, 0x82, 0xf6) } else { p.surface2 })
                                 .corner_radius(6.0)
                                 .min_size(egui::vec2(130.0, 30.0));
@@ -674,7 +678,7 @@ fn help_row(ui: &mut egui::Ui, p: &theme::Palette, feat: &str, desc: &str, mono:
                         ui.label(bold_text(feat, 10.0).color(p.fg));
                     },
                 );
-                let text = RichText::new(desc)
+                let text = RichText::new(crate::i18n::trd(desc))
                     .size(if mono { 9.0 } else { 10.0 })
                     .color(p.muted);
                 let text = if mono { text.monospace() } else { text };
@@ -703,7 +707,7 @@ fn spreadsheet(ui: &mut egui::Ui, p: &theme::Palette, data: &Value) {
                 let t = if bold {
                     bold_text(text, 9.0)
                 } else {
-                    RichText::new(text).size(9.0).monospace()
+                    RichText::new(crate::i18n::trd(text)).size(9.0).monospace()
                 };
                 ui.add(egui::Label::new(t.color(fg)).wrap());
             });

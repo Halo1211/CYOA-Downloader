@@ -897,20 +897,20 @@
      "muted",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependencies",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "Help",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ]
      ]
     ],
@@ -944,23 +944,23 @@
      [
       [
        "GUI",
-       "python cyoa_downloader.py --gui, or run without arguments to open the GUI."
+       "cyoa-downloader.exe --gui, or run without arguments to open the GUI."
       ],
       [
        "Normal download",
-       "python cyoa_downloader.py <URL> -o <output_folder>"
+       "cyoa-downloader.exe <URL> -o <output_folder>"
       ],
       [
        "ICC Folder",
-       "python cyoa_downloader.py <URL> --icc-folder -o <output_folder>"
+       "cyoa-downloader.exe <URL> --icc-folder -o <output_folder>"
       ],
       [
        "ICC ZIP",
-       "python cyoa_downloader.py <URL> --icc -o <output_folder>"
+       "cyoa-downloader.exe <URL> --icc -o <output_folder>"
       ],
       [
        "Embedded JSON",
-       "python cyoa_downloader.py <URL> --embed -o <output_folder>"
+       "cyoa-downloader.exe <URL> -o <output_folder>  (embedded JSON is the default output)"
       ],
       [
        "ZIP / Both",
@@ -981,24 +981,24 @@
      "green",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependencies",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "CLI help",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ],
       [
        "Userscript info",
-       "python cyoa_downloader.py --userscript-info"
+       "cyoa-downloader.exe --userscript-info"
       ]
      ]
     ],
@@ -1008,15 +1008,15 @@
      [
       [
        "Export",
-       "python cyoa_downloader.py --export-settings settings_export.json"
+       "cyoa-downloader.exe --export-settings settings_export.json"
       ],
       [
        "Import",
-       "python cyoa_downloader.py --import-settings settings_export.json"
+       "cyoa-downloader.exe --import-settings settings_export.json"
       ],
       [
        "AI key cleanup",
-       "python cyoa_downloader.py --ai-clear-key"
+       "cyoa-downloader.exe --ai-clear-key"
       ],
       [
        "Policy",
@@ -1042,7 +1042,7 @@
       ],
       [
        "Cloudflare",
-       "Use --cf-bypass, --cf-mode, --flaresolverr-url, and --flaresolverr-test for Cloudflare-protected pages."
+       "Use --cf-bypass, --cloudflare, --flaresolverr-url, and --flaresolverr-test for Cloudflare-protected pages."
       ],
       [
        "Audio",
@@ -1055,6 +1055,10 @@
       [
        "itch.io",
        "Use --itch, --itch-test, and --itch-mirror-web for itch.io-specific downloads."
+      ],
+      [
+       "Wayback",
+       "Use --wayback (or Settings → Wayback fallback) to fetch files the site deleted (404/410) from the Internet Archive. Off by default."
       ]
      ]
     ]
@@ -1310,7 +1314,7 @@
      [
       [
        "What it checks",
-       "Python modules, external binaries, settings, output folder, cache, gallery-dl config, proxy, reports, DNS, and internet connectivity."
+       "Optional tools (yt-dlp, ffmpeg, gallery-dl, itch-dl, browser), settings, output folder, cache, gallery-dl config, proxy, reports, DNS, and internet connectivity."
       ],
       [
        "Colors",
@@ -2217,20 +2221,20 @@
      "muted",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependency",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "Help",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ]
      ]
     ],
@@ -2264,23 +2268,23 @@
      [
       [
        "GUI",
-       "python cyoa_downloader.py --gui, atau jalankan tanpa argumen untuk membuka GUI."
+       "cyoa-downloader.exe --gui, atau jalankan tanpa argumen untuk membuka GUI."
       ],
       [
        "Download normal",
-       "python cyoa_downloader.py <URL> -o <folder_output>"
+       "cyoa-downloader.exe <URL> -o <folder_output>"
       ],
       [
        "Folder ICC",
-       "python cyoa_downloader.py <URL> --icc-folder -o <folder_output>"
+       "cyoa-downloader.exe <URL> --icc-folder -o <folder_output>"
       ],
       [
        "ZIP ICC",
-       "python cyoa_downloader.py <URL> --icc -o <folder_output>"
+       "cyoa-downloader.exe <URL> --icc -o <folder_output>"
       ],
       [
        "Embedded JSON",
-       "python cyoa_downloader.py <URL> --embed -o <folder_output>"
+       "cyoa-downloader.exe <URL> -o <folder_output>  (embedded JSON adalah output bawaan)"
       ],
       [
        "ZIP / Both",
@@ -2301,24 +2305,24 @@
      "green",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependency",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "Help CLI",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ],
       [
        "Info userscript",
-       "python cyoa_downloader.py --userscript-info"
+       "cyoa-downloader.exe --userscript-info"
       ]
      ]
     ],
@@ -2328,15 +2332,15 @@
      [
       [
        "Ekspor",
-       "python cyoa_downloader.py --export-settings settings_export.json"
+       "cyoa-downloader.exe --export-settings settings_export.json"
       ],
       [
        "Impor",
-       "python cyoa_downloader.py --import-settings settings_export.json"
+       "cyoa-downloader.exe --import-settings settings_export.json"
       ],
       [
        "Bersihkan key AI",
-       "python cyoa_downloader.py --ai-clear-key"
+       "cyoa-downloader.exe --ai-clear-key"
       ],
       [
        "Kebijakan",
@@ -2349,8 +2353,20 @@
      "muted",
      [
       [
+       "DNS",
+       "Pakai --dns-protocol system|udp|tcp|doh|dot, --dns, --dns-port, --dns-timeout, --[no-]dns-fallback-system, dan --[no-]dns-ipv6."
+      ],
+      [
+       "Proxy",
+       "Pakai --proxy-mode, --proxy, --proxy-http, --proxy-https, dan --proxy-bypass."
+      ],
+      [
+       "Penjaga VPN",
+       "Pakai --vpn-policy require dan --vpn-interface NAMA (opsional) agar download berhenti saat tunnel yang diharapkan tidak ada."
+      ],
+      [
        "Cloudflare",
-       "Pakai --cf-bypass, --cf-mode, --flaresolverr-url, dan --flaresolverr-test untuk halaman Cloudflare."
+       "Pakai --cf-bypass, --cloudflare, --flaresolverr-url, dan --flaresolverr-test untuk halaman Cloudflare."
       ],
       [
        "Audio",
@@ -2363,6 +2379,10 @@
       [
        "itch.io",
        "Pakai --itch, --itch-test, dan --itch-mirror-web untuk download khusus itch.io."
+      ],
+      [
+       "Wayback",
+       "Pakai --wayback (atau Pengaturan → Fallback Wayback) untuk mengambil file yang dihapus situs (404/410) dari Internet Archive. Mati secara bawaan."
       ]
      ]
     ]
@@ -2618,7 +2638,7 @@
      [
       [
        "Yang dicek",
-       "Modul Python, binary eksternal, settings, folder output, cache, config gallery-dl, proxy, report, DNS, dan internet."
+       "Tool opsional (yt-dlp, ffmpeg, gallery-dl, itch-dl, browser), settings, folder output, cache, config gallery-dl, proxy, report, DNS, dan internet."
       ],
       [
        "Warna",
@@ -3743,20 +3763,20 @@
      "muted",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependencies",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "Help",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ]
      ]
     ],
@@ -3790,23 +3810,23 @@
      [
       [
        "GUI",
-       "python cyoa_downloader.py --gui, or run without arguments to open the GUI."
+       "cyoa-downloader.exe --gui, or run without arguments to open the GUI."
       ],
       [
        "Normal download",
-       "python cyoa_downloader.py <URL> -o <output_folder>"
+       "cyoa-downloader.exe <URL> -o <output_folder>"
       ],
       [
        "ICC Folder",
-       "python cyoa_downloader.py <URL> --icc-folder -o <output_folder>"
+       "cyoa-downloader.exe <URL> --icc-folder -o <output_folder>"
       ],
       [
        "ICC ZIP",
-       "python cyoa_downloader.py <URL> --icc -o <output_folder>"
+       "cyoa-downloader.exe <URL> --icc -o <output_folder>"
       ],
       [
        "Embedded JSON",
-       "python cyoa_downloader.py <URL> --embed -o <output_folder>"
+       "cyoa-downloader.exe <URL> -o <output_folder>  (embedded JSON is the default output)"
       ],
       [
        "ZIP / Both",
@@ -3827,24 +3847,24 @@
      "green",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependencies",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "CLI help",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ],
       [
        "Userscript info",
-       "python cyoa_downloader.py --userscript-info"
+       "cyoa-downloader.exe --userscript-info"
       ]
      ]
     ],
@@ -3854,15 +3874,15 @@
      [
       [
        "Export",
-       "python cyoa_downloader.py --export-settings settings_export.json"
+       "cyoa-downloader.exe --export-settings settings_export.json"
       ],
       [
        "Import",
-       "python cyoa_downloader.py --import-settings settings_export.json"
+       "cyoa-downloader.exe --import-settings settings_export.json"
       ],
       [
        "AI key cleanup",
-       "python cyoa_downloader.py --ai-clear-key"
+       "cyoa-downloader.exe --ai-clear-key"
       ],
       [
        "Policy",
@@ -3888,7 +3908,7 @@
       ],
       [
        "Cloudflare",
-       "Use --cf-bypass, --cf-mode, --flaresolverr-url, and --flaresolverr-test for Cloudflare-protected pages."
+       "Use --cf-bypass, --cloudflare, --flaresolverr-url, and --flaresolverr-test for Cloudflare-protected pages."
       ],
       [
        "Audio",
@@ -3901,6 +3921,10 @@
       [
        "itch.io",
        "Use --itch, --itch-test, and --itch-mirror-web for itch.io-specific downloads."
+      ],
+      [
+       "Wayback",
+       "Use --wayback (or Settings → Wayback fallback) to fetch files the site deleted (404/410) from the Internet Archive. Off by default."
       ]
      ]
     ]
@@ -4156,7 +4180,7 @@
      [
       [
        "What it checks",
-       "Python modules, external binaries, settings, output folder, cache, gallery-dl config, proxy, reports, DNS, and internet connectivity."
+       "Optional tools (yt-dlp, ffmpeg, gallery-dl, itch-dl, browser), settings, output folder, cache, gallery-dl config, proxy, reports, DNS, and internet connectivity."
       ],
       [
        "Colors",
@@ -5063,20 +5087,20 @@
      "muted",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependency",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "Help",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ]
      ]
     ],
@@ -5110,23 +5134,23 @@
      [
       [
        "GUI",
-       "python cyoa_downloader.py --gui, atau jalankan tanpa argumen untuk membuka GUI."
+       "cyoa-downloader.exe --gui, atau jalankan tanpa argumen untuk membuka GUI."
       ],
       [
        "Download normal",
-       "python cyoa_downloader.py <URL> -o <folder_output>"
+       "cyoa-downloader.exe <URL> -o <folder_output>"
       ],
       [
        "Folder ICC",
-       "python cyoa_downloader.py <URL> --icc-folder -o <folder_output>"
+       "cyoa-downloader.exe <URL> --icc-folder -o <folder_output>"
       ],
       [
        "ZIP ICC",
-       "python cyoa_downloader.py <URL> --icc -o <folder_output>"
+       "cyoa-downloader.exe <URL> --icc -o <folder_output>"
       ],
       [
        "Embedded JSON",
-       "python cyoa_downloader.py <URL> --embed -o <folder_output>"
+       "cyoa-downloader.exe <URL> -o <folder_output>  (embedded JSON adalah output bawaan)"
       ],
       [
        "ZIP / Both",
@@ -5147,24 +5171,24 @@
      "green",
      [
       [
-       "Compile",
-       "python -m py_compile cyoa_downloader.py"
+       "Version",
+       "cyoa-downloader.exe --version"
       ],
       [
        "Self-test",
-       "python cyoa_downloader.py --self-test"
+       "cyoa-downloader.exe --self-test"
       ],
       [
        "Dependency",
-       "python cyoa_downloader.py --dependency-check"
+       "cyoa-downloader.exe --dependency-check"
       ],
       [
        "Help CLI",
-       "python cyoa_downloader.py --help"
+       "cyoa-downloader.exe --help"
       ],
       [
        "Info userscript",
-       "python cyoa_downloader.py --userscript-info"
+       "cyoa-downloader.exe --userscript-info"
       ]
      ]
     ],
@@ -5174,15 +5198,15 @@
      [
       [
        "Ekspor",
-       "python cyoa_downloader.py --export-settings settings_export.json"
+       "cyoa-downloader.exe --export-settings settings_export.json"
       ],
       [
        "Impor",
-       "python cyoa_downloader.py --import-settings settings_export.json"
+       "cyoa-downloader.exe --import-settings settings_export.json"
       ],
       [
        "Bersihkan key AI",
-       "python cyoa_downloader.py --ai-clear-key"
+       "cyoa-downloader.exe --ai-clear-key"
       ],
       [
        "Kebijakan",
@@ -5195,8 +5219,20 @@
      "muted",
      [
       [
+       "DNS",
+       "Pakai --dns-protocol system|udp|tcp|doh|dot, --dns, --dns-port, --dns-timeout, --[no-]dns-fallback-system, dan --[no-]dns-ipv6."
+      ],
+      [
+       "Proxy",
+       "Pakai --proxy-mode, --proxy, --proxy-http, --proxy-https, dan --proxy-bypass."
+      ],
+      [
+       "Penjaga VPN",
+       "Pakai --vpn-policy require dan --vpn-interface NAMA (opsional) agar download berhenti saat tunnel yang diharapkan tidak ada."
+      ],
+      [
        "Cloudflare",
-       "Pakai --cf-bypass, --cf-mode, --flaresolverr-url, dan --flaresolverr-test untuk halaman Cloudflare."
+       "Pakai --cf-bypass, --cloudflare, --flaresolverr-url, dan --flaresolverr-test untuk halaman Cloudflare."
       ],
       [
        "Audio",
@@ -5209,6 +5245,10 @@
       [
        "itch.io",
        "Pakai --itch, --itch-test, dan --itch-mirror-web untuk download khusus itch.io."
+      ],
+      [
+       "Wayback",
+       "Pakai --wayback (atau Pengaturan → Fallback Wayback) untuk mengambil file yang dihapus situs (404/410) dari Internet Archive. Mati secara bawaan."
       ]
      ]
     ]
@@ -5464,7 +5504,7 @@
      [
       [
        "Yang dicek",
-       "Modul Python, binary eksternal, settings, folder output, cache, config gallery-dl, proxy, report, DNS, dan internet."
+       "Tool opsional (yt-dlp, ffmpeg, gallery-dl, itch-dl, browser), settings, folder output, cache, config gallery-dl, proxy, report, DNS, dan internet."
       ],
       [
        "Warna",

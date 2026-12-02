@@ -167,6 +167,12 @@ Expired Discord attachment URLs can be refreshed with a bot token supplied
 through **Settings / Maintenance**, `DISCORD_BOT_TOKEN`, or `--discord-token`.
 Read the [Discord attachment recovery guide](docs/DISCORD_ATTACHMENTS_GUIDE.md).
 
+Expired DeviantArt image links are refreshed automatically, and blocked
+Gelbooru servers or DNS-blocked hosts are retried through a working mirror or
+public DNS. Files a site has deleted (HTTP 404/410) can be fetched from the
+Internet Archive: turn on **Settings → Wayback fallback** or pass `--wayback`.
+It is off by default because each missing file costs an extra request.
+
 Active settings live in `~/.cyoa_downloader/settings.json`. Portable export
 removes secret fields, but active settings may contain credentials. Never
 commit settings, tokens, API keys, cookies, or downloaded content.

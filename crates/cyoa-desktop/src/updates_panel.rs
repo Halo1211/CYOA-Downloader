@@ -142,7 +142,7 @@ impl UpdatesPanel {
         }
     }
 
-    /// Python `open_history_panel` ("Batch Check Center", 900x620): header
+    /// Python `open_history_panel` (crate::i18n::tr("Batch Check Center"), 900x620): header
     /// with status, summary, progress, filters, Run Check / Queue Updated,
     /// paged cards (12 per page). The app-update check (Python
     /// `_check_updates_panel`) sits in the header as a compact Rust addition.
@@ -159,7 +159,7 @@ impl UpdatesPanel {
         let mut start_app = false;
         let mut start_history = false;
         let builder = egui::ViewportBuilder::default()
-            .with_title("Batch Check Center")
+            .with_title(crate::i18n::tr("Batch Check Center"))
             .with_inner_size([900.0, 620.0])
             .with_min_inner_size([760.0, 500.0]);
         let busy = self.busy();
@@ -182,13 +182,18 @@ impl UpdatesPanel {
                     )
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
-                            ui.label(theme::bold("Batch Check Center", 16.0).color(p.fg));
+                            ui.label(
+                                theme::bold(crate::i18n::tr("Batch Check Center"), 16.0)
+                                    .color(p.fg),
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if theme::flat(
                                         ui,
-                                        RichText::new("App update").size(12.0).color(p.fg),
+                                        RichText::new(crate::i18n::tr("App update"))
+                                            .size(12.0)
+                                            .color(p.fg),
                                         p.surface2,
                                         vec2(96.0, 26.0),
                                         !busy,
@@ -201,7 +206,7 @@ impl UpdatesPanel {
                                         && !info.url.is_empty()
                                         && theme::flat(
                                             ui,
-                                            RichText::new("Release page")
+                                            RichText::new(crate::i18n::tr("Release page"))
                                                 .size(12.0)
                                                 .color(Color32::WHITE),
                                             ctk_blue,
@@ -217,7 +222,11 @@ impl UpdatesPanel {
                                     } else {
                                         self.app_status.replace("\n\n", " · ")
                                     };
-                                    ui.label(RichText::new(status).size(12.0).color(p.muted));
+                                    ui.label(
+                                        RichText::new(crate::i18n::trd(&status))
+                                            .size(12.0)
+                                            .color(p.muted),
+                                    );
                                 },
                             );
                         });
@@ -234,7 +243,11 @@ impl UpdatesPanel {
                         } else {
                             self.history_status.clone()
                         };
-                        ui.label(RichText::new(line).size(13.0).color(p.fg));
+                        ui.label(
+                            RichText::new(crate::i18n::trd(&line))
+                                .size(13.0)
+                                .color(p.fg),
+                        );
                         ui.add_space(8.0);
                         let frac = if self.total > 0 {
                             self.done.load(Ordering::Relaxed) as f32 / self.total as f32
@@ -272,7 +285,9 @@ impl UpdatesPanel {
                                 let color = if on { Color32::WHITE } else { p.fg };
                                 if theme::flat(
                                     ui,
-                                    RichText::new(label).size(13.0).color(color),
+                                    RichText::new(crate::i18n::trd(label))
+                                        .size(13.0)
+                                        .color(color),
                                     fill,
                                     vec2(85.0, 28.0),
                                     true,
@@ -288,7 +303,7 @@ impl UpdatesPanel {
                                 |ui| {
                                     if theme::flat(
                                         ui,
-                                        RichText::new("Queue Updated")
+                                        RichText::new(crate::i18n::tr("Queue Updated"))
                                             .size(13.0)
                                             .color(Color32::WHITE),
                                         ctk_blue,
@@ -304,7 +319,7 @@ impl UpdatesPanel {
                                     if busy {
                                         if theme::flat(
                                             ui,
-                                            RichText::new("Cancel")
+                                            RichText::new(crate::i18n::tr("Cancel"))
                                                 .size(13.0)
                                                 .color(Color32::WHITE),
                                             Color32::from_rgb(0xb9, 0x1c, 0x1c),
@@ -317,7 +332,9 @@ impl UpdatesPanel {
                                         }
                                     } else if theme::flat(
                                         ui,
-                                        RichText::new("Run Check").size(13.0).color(Color32::WHITE),
+                                        RichText::new(crate::i18n::tr("Run Check"))
+                                            .size(13.0)
+                                            .color(Color32::WHITE),
                                         ctk_blue,
                                         vec2(112.0, 28.0),
                                         true,
@@ -355,9 +372,11 @@ impl UpdatesPanel {
                                             ui.vertical_centered(|ui| {
                                                 ui.add_space(30.0);
                                                 ui.label(
-                                                    RichText::new("Run the check to see results.")
-                                                        .size(13.0)
-                                                        .color(p.fg),
+                                                    RichText::new(crate::i18n::tr(
+                                                        "Run the check to see results.",
+                                                    ))
+                                                    .size(13.0)
+                                                    .color(p.fg),
                                                 );
                                             });
                                         }
@@ -417,9 +436,11 @@ impl UpdatesPanel {
                                                             .contains(&r.status.as_str())
                                                             && theme::flat(
                                                                 ui,
-                                                                RichText::new("Queue")
-                                                                    .size(12.0)
-                                                                    .color(Color32::WHITE),
+                                                                RichText::new(crate::i18n::tr(
+                                                                    "Queue",
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(Color32::WHITE),
                                                                 ctk_blue,
                                                                 vec2(68.0, 28.0),
                                                                 true,
@@ -462,7 +483,11 @@ impl UpdatesPanel {
                                 vec2(w, 28.0),
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
-                                    ui.label(RichText::new(label).size(13.0).color(p.muted));
+                                    ui.label(
+                                        RichText::new(crate::i18n::trd(&label))
+                                            .size(13.0)
+                                            .color(p.muted),
+                                    );
                                 },
                             );
                             if theme::flat(

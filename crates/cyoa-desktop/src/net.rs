@@ -181,11 +181,14 @@ impl ManagerPrefs {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.enabled, "Add finished downloads to CYOA Manager");
-            ui.label("Library DB:");
+            ui.checkbox(
+                &mut self.enabled,
+                crate::i18n::tr("Add finished downloads to CYOA Manager"),
+            );
+            ui.label(crate::i18n::tr("Library DB:"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.db_path)
-                    .hint_text("auto-detect library.sqlite3")
+                    .hint_text(crate::i18n::tr("auto-detect library.sqlite3"))
                     .desired_width(260.0),
             );
         });

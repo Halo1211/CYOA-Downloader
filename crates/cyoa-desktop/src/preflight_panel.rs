@@ -27,8 +27,13 @@ pub struct PreflightPanel {
 /// Python summary `✓ {ok}  ⚠ {warn}  ✗ {fail}  dari {n} URL`.
 pub fn summary(rows: &[(String, Preflight)], total: usize) -> String {
     let count = |k: usize| rows.iter().filter(|(_, r)| r.kind() == k).count();
+    let of = if crate::i18n::is_indonesian() {
+        "dari"
+    } else {
+        "of"
+    };
     format!(
-        "✓ {}  ⚠ {}  ✗ {}  dari {total} URL",
+        "✓ {}  ⚠ {}  ✗ {}  {of} {total} URL",
         count(0),
         count(1),
         count(2)
@@ -106,7 +111,7 @@ impl PreflightPanel {
                 }
                 Ok(Msg::Row(url, r)) => self.rows.push((url, r)),
                 Ok(Msg::Done) => {
-                    self.status = "Probe selesai.".into();
+                    self.status = crate::i18n::tr("Probe finished.").into();
                     self.progress = 1.0;
                     self.done = true;
                     self.rx = None;
@@ -127,7 +132,7 @@ impl PreflightPanel {
         let mut proceed = false;
         let mut open = true;
         let builder = egui::ViewportBuilder::default()
-            .with_title("Pre-flight Check")
+            .with_title(crate::i18n::tr("Pre-flight Check"))
             .with_inner_size([760.0, 480.0]);
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("queue_preview"),
@@ -150,14 +155,20 @@ impl PreflightPanel {
                             .inner_margin(egui::Margin::same(16)),
                     )
                     .show(ui, |ui| {
-                        ui.label(bold("Pre-flight Check", 14.0).color(p.fg));
+                        ui.label(bold(crate::i18n::tr("Pre-flight Check"), 14.0).color(p.fg));
                         ui.label(
-                            RichText::new("Probing URLs sebelum download dimulai…")
-                                .size(11.0)
-                                .color(p.muted),
+                            RichText::new(crate::i18n::tr(
+                                "Probing URLs before the download starts…",
+                            ))
+                            .size(11.0)
+                            .color(p.muted),
                         );
                         ui.add(egui::ProgressBar::new(self.progress).desired_height(5.0));
-                        ui.label(RichText::new(&self.status).size(10.0).color(p.muted));
+                        ui.label(
+                            RichText::new(crate::i18n::trd(&self.status))
+                                .size(10.0)
+                                .color(p.muted),
+                        );
                         let footer = 40.0;
                         ui.add_space(8.0);
                         let list_h = ui.available_height() - footer;
@@ -187,7 +198,11 @@ impl PreflightPanel {
                                                         ui.add_sized(
                                                             vec2(90.0, 16.0),
                                                             egui::Label::new(
-                                                                bold(r.label, 10.0).color(c),
+                                                                bold(
+                                                                    crate::i18n::trd(r.label),
+                                                                    10.0,
+                                                                )
+                                                                .color(c),
                                                             ),
                                                         );
                                                         let short: String =
@@ -224,7 +239,8 @@ impl PreflightPanel {
                         ui.horizontal(|ui| {
                             if theme::flat(
                                 ui,
-                                bold("▶ Proceed with Download", 11.0).color(Color32::WHITE),
+                                bold(crate::i18n::tr("▶ Proceed with Download"), 11.0)
+                                    .color(Color32::WHITE),
                                 p.accent,
                                 vec2(0.0, 28.0),
                                 self.done,
@@ -235,7 +251,7 @@ impl PreflightPanel {
                             }
                             if theme::flat(
                                 ui,
-                                RichText::new("Tutup").color(p.muted),
+                                RichText::new(crate::i18n::tr("Close")).color(p.muted),
                                 p.surface2,
                                 vec2(80.0, 28.0),
                                 true,

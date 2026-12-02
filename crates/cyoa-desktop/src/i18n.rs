@@ -16,15 +16,35 @@ pub fn is_indonesian() -> bool {
     INDONESIAN.load(Ordering::Relaxed)
 }
 
+#[path = "i18n_extra.rs"]
+mod extra;
+
+fn lookup(en: &str) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        // Hand-maintained pairs win over the generated Python table.
+        table::EN_ID
+            .iter()
+            .chain(extra::EN_ID_EXTRA.iter())
+            .copied()
+            .collect()
+    })
+    .get(en)
+    .copied()
+}
+
 /// Translate an English GUI string (identity in English mode).
 pub fn tr(en: &'static str) -> &'static str {
+    trd(en)
+}
+
+/// [`tr`] for text that is not a literal (table rows, helper arguments).
+pub fn trd(en: &str) -> &str {
     if !is_indonesian() {
         return en;
     }
-    table::EN_ID
-        .iter()
-        .find(|(e, _)| *e == en)
-        .map_or(en, |(_, id)| *id)
+    lookup(en).unwrap_or(en)
 }
 
 #[cfg(test)]

@@ -74,7 +74,7 @@ pub fn failure_text(groups: &[Vec<ResultRow>; 3]) -> String {
     let mut sections = Vec::new();
     for (rows, heading) in [
         (&groups[1], "FAILED CYOA"),
-        (&groups[2], "FAILED ASSETS / IMAGES"),
+        (&groups[2], crate::i18n::tr("FAILED ASSETS / IMAGES")),
     ] {
         if !rows.is_empty() {
             let lines: Vec<String> = rows
@@ -114,7 +114,7 @@ impl ReportsPanel {
     pub fn ui(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let builder = egui::ViewportBuilder::default()
-            .with_title("Reports Center")
+            .with_title(crate::i18n::tr("Reports Center"))
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([820.0, 520.0]);
         ctx.show_viewport_immediate(
@@ -136,7 +136,7 @@ impl ReportsPanel {
                     )
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
-                            ui.label(bold("📋 Reports Center", 16.0).color(p.fg));
+                            ui.label(bold(crate::i18n::tr("📋 Reports Center"), 16.0).color(p.fg));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -166,7 +166,8 @@ impl ReportsPanel {
                                         ),
                                     ] {
                                         let b = egui::Button::new(
-                                            bold(text, 10.0).color(Color32::WHITE),
+                                            bold(crate::i18n::trd(&text), 10.0)
+                                                .color(Color32::WHITE),
                                         )
                                         .fill(color)
                                         .corner_radius(CornerRadius::same(8))
@@ -197,7 +198,9 @@ impl ReportsPanel {
                                 };
                                 if theme::flat(
                                     ui,
-                                    RichText::new(*label).size(13.0).color(color),
+                                    RichText::new(crate::i18n::trd(label))
+                                        .size(13.0)
+                                        .color(color),
                                     fill,
                                     vec2(90.0, 30.0),
                                     true,
@@ -213,7 +216,7 @@ impl ReportsPanel {
                                 |ui| {
                                     if theme::flat(
                                         ui,
-                                        RichText::new("Export CSV")
+                                        RichText::new(crate::i18n::tr("Export CSV"))
                                             .size(13.0)
                                             .color(Color32::WHITE),
                                         Color32::from_rgb(0x0f, 0x76, 0x6e),
@@ -226,7 +229,7 @@ impl ReportsPanel {
                                     }
                                     if theme::flat(
                                         ui,
-                                        RichText::new("Copy Failed")
+                                        RichText::new(crate::i18n::tr("Copy Failed"))
                                             .size(13.0)
                                             .color(Color32::WHITE),
                                         ctk_blue,
@@ -241,7 +244,7 @@ impl ReportsPanel {
                             );
                         });
                         ui.add_space(8.0);
-                        ui.label(RichText::new(&self.status).color(p.muted));
+                        ui.label(RichText::new(crate::i18n::trd(&self.status)).color(p.muted));
                         let shown: Vec<ResultRow> = match self.filter {
                             0 => self.rows.clone(),
                             i => self.groups[i - 1].clone(),
@@ -264,8 +267,10 @@ impl ReportsPanel {
                                     .show(ui, |ui| {
                                         if shown.is_empty() {
                                             ui.label(
-                                                RichText::new("No rows in this filter.")
-                                                    .color(p.muted),
+                                                RichText::new(crate::i18n::tr(
+                                                    "No rows in this filter.",
+                                                ))
+                                                .color(p.muted),
                                             );
                                         }
                                         for r in &shown[start..end] {
@@ -297,7 +302,11 @@ impl ReportsPanel {
                                 vec2(w, 28.0),
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
-                                    ui.label(RichText::new(label).size(13.0).color(p.muted));
+                                    ui.label(
+                                        RichText::new(crate::i18n::trd(&label))
+                                            .size(13.0)
+                                            .color(p.muted),
+                                    );
                                 },
                             );
                             if theme::flat(
@@ -341,7 +350,7 @@ impl ReportsPanel {
             Err(e) => {
                 rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
-                    .set_title("Reports")
+                    .set_title(crate::i18n::tr("Reports"))
                     .set_description(&e)
                     .show();
                 "Export failed".into()
@@ -399,7 +408,7 @@ fn result_card(ui: &mut egui::Ui, p: &theme::Palette, r: &ResultRow) {
                         if asset { "ASSET" } else { "CYOA" },
                         r.mode.replace('_', " ")
                     );
-                    ui.label(bold(title, 12.0).color(p.fg));
+                    ui.label(bold(crate::i18n::trd(&title), 12.0).color(p.fg));
                     ui.add_space(6.0);
                     let detail = if ok || r.error.is_empty() {
                         r.url.clone()

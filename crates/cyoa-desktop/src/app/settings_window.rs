@@ -54,7 +54,7 @@ impl DownloaderApp {
         }
         let id = egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT);
         let builder = egui::ViewportBuilder::default()
-            .with_title("Settings / Maintenance")
+            .with_title(crate::i18n::tr("Settings / Maintenance"))
             .with_inner_size([1080.0, 760.0])
             .with_min_inner_size([820.0, 580.0]);
         let mut close = false;
@@ -77,17 +77,17 @@ impl DownloaderApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Settings / Maintenance").family(egui::FontFamily::Name("bold".into())).size(18.0).color(p.fg));
+                            ui.label(RichText::new(crate::i18n::tr("Settings / Maintenance")).family(egui::FontFamily::Name("bold".into())).size(18.0).color(p.fg));
                             ui.label(
                                 RichText::new(
-                                    "Download behavior, integrations, and maintenance in one place.",
+                                    crate::i18n::tr("Download behavior, integrations, and maintenance in one place."),
                                 )
                                 .size(10.0)
                                 .color(muted(ui)),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("CONFIGURATION").family(egui::FontFamily::Name("bold".into())).size(9.0).color(p.accent));
+                            ui.label(RichText::new(crate::i18n::tr("CONFIGURATION")).family(egui::FontFamily::Name("bold".into())).size(9.0).color(p.accent));
                         });
                     });
                 });
@@ -98,15 +98,15 @@ impl DownloaderApp {
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         let status = if self.dash.status.is_empty() {
-                            "Changes are saved when you press Save or toggle a switch."
+                            crate::i18n::tr("Changes are saved when you press Save or toggle a switch.")
                         } else {
-                            self.dash.status.as_str()
+                            crate::i18n::trd(self.dash.status.as_str())
                         };
                         ui.label(RichText::new(status).size(9.0).color(muted(ui)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Close").color(p.fg))
+                                    egui::Button::new(RichText::new(crate::i18n::tr("Close")).color(p.fg))
                                         .fill(p.surface2)
                                         .min_size(egui::vec2(88.0, 28.0)),
                                 )
@@ -128,11 +128,11 @@ impl DownloaderApp {
                     bottom: 14,
                 }))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("FIND A SETTING").family(egui::FontFamily::Name("bold".into())).size(9.0).color(p.accent));
+                    ui.label(RichText::new(crate::i18n::tr("FIND A SETTING")).family(egui::FontFamily::Name("bold".into())).size(9.0).color(p.accent));
                     ui.add_space(4.0);
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.dash.search)
-                            .hint_text("Search settings")
+                            .hint_text(crate::i18n::tr("Search settings"))
                             .desired_width(ui.available_width())
                             .margin(Margin::symmetric(8, 7)),
                     );
@@ -151,7 +151,7 @@ impl DownloaderApp {
                         }
                     }
                     ui.add_space(14.0);
-                    ui.label(RichText::new("CATEGORIES").family(egui::FontFamily::Name("bold".into())).size(9.0).color(muted(ui)));
+                    ui.label(RichText::new(crate::i18n::tr("CATEGORIES")).family(egui::FontFamily::Name("bold".into())).size(9.0).color(muted(ui)));
                     ui.add_space(6.0);
                     for (i, (name, badge, _)) in PAGES.iter().enumerate() {
                         let selected = self.dash.page == i;
@@ -175,7 +175,7 @@ impl DownloaderApp {
                         ui.add_space(2.0);
                     }
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        let guide = egui::Button::new(RichText::new("?   Open Guide").size(11.0).color(muted(ui)))
+                        let guide = egui::Button::new(RichText::new(crate::i18n::tr("?   Open Guide")).size(11.0).color(muted(ui)))
                             .fill(egui::Color32::TRANSPARENT)
                             .stroke(egui::Stroke::NONE)
                             .min_size(egui::vec2(ui.available_width(), 36.0));
@@ -226,7 +226,7 @@ impl DownloaderApp {
                                         "LIB",
                                         crate::settings_dashboard::rgb(0x6d, 0x28, 0xd9),
                                         "CYOA Manager",
-                                        "Add finished downloads to the CYOA Manager library.",
+                                        crate::i18n::tr("Add finished downloads to the CYOA Manager library."),
                                         |ui| self.manager.ui(ui),
                                     );
                                 }

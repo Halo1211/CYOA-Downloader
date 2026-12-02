@@ -458,7 +458,7 @@ pub fn apply_theme_mode(ctx: &egui::Context, mode: &str) {
 
 /// Bold text in Segoe UI Bold (falls back to the default face).
 pub fn bold(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text)
+    egui::RichText::new(crate::i18n::trd(&text.into()).to_owned())
         .family(egui::FontFamily::Name("bold".into()))
         .size(size)
 }
@@ -643,9 +643,11 @@ pub fn checkbox(
     enabled: bool,
 ) -> egui::Response {
     let font = egui::FontId::proportional(11.0);
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), font, if enabled { p.fg } else { p.muted });
+    let galley = ui.painter().layout_no_wrap(
+        crate::i18n::trd(label).to_owned(),
+        font,
+        if enabled { p.fg } else { p.muted },
+    );
     let size = egui::vec2(18.0 + 6.0 + galley.size().x, 20.0);
     let (rect, mut resp) = ui.allocate_exact_size(
         size,
