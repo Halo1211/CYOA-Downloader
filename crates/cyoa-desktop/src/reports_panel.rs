@@ -74,7 +74,7 @@ pub fn failure_text(groups: &[Vec<ResultRow>; 3]) -> String {
     let mut sections = Vec::new();
     for (rows, heading) in [
         (&groups[1], "FAILED CYOA"),
-        (&groups[2], crate::i18n::tr("FAILED ASSETS / IMAGES")),
+        (&groups[2], "FAILED ASSETS / IMAGES"),
     ] {
         if !rows.is_empty() {
             let lines: Vec<String> = rows

@@ -303,6 +303,24 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         lines.extend([String::new(), "FAIL  folder is empty".into()]);
         return (false, lines.join("\n"));
     }
+    // Logs and reports alone are not a package (e.g. a failed run).
+    let package_file = all.iter().any(|p| {
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        !REPORTS.contains(&name.as_str())
+            && name != "cyoa_downloader.log"
+            && name != "backup_report.json"
+    });
+    if !package_file {
+        lines.extend([
+            String::new(),
+            "FAIL  no CYOA files found (only logs and reports)".into(),
+        ]);
+        return (false, lines.join("\n"));
+    }
     let zeros: Vec<_> = all
         .iter()
         .filter(|p| {
@@ -321,6 +339,10 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         "zero-byte asset: ",
         "more zero-byte files",
     );
+    if crate::output::is_incomplete(&root) {
+        issues
+            .push("download did not finish (interrupted); download it again to complete it".into());
+    }
     let mut project = None;
     let pj = root.join("project.json");
     // A linked project.json was already flagged by the walk: never read it.

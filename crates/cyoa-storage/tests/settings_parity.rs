@@ -54,7 +54,14 @@ fn fixture_case(index: usize) {
     );
     assert_eq!(
         format_settings_json(&normalized).expect("format"),
-        case["formatted"].as_str().expect("formatted string"),
+        // Python exported these with 1.1.6; files record the running app.
+        case["formatted"]
+            .as_str()
+            .expect("formatted string")
+            .replace(
+                r#""app_version": "1.1.6""#,
+                &format!(r#""app_version": "{}""#, cyoa_core::app_version())
+            ),
         "case {index}: exact Python formatted bytes"
     );
 

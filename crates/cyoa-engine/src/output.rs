@@ -489,9 +489,24 @@ pub fn zip_package_cancellable(
     }
 }
 
+/// Written into a website folder while it downloads and removed when the
+/// download finishes; a folder that still has it was interrupted.
+pub const INCOMPLETE_MARKER: &str = ".cyoa_download_incomplete";
+
+/// Whether `folder` holds an interrupted download (see [`INCOMPLETE_MARKER`]).
+pub fn is_incomplete(folder: &Path) -> bool {
+    !cyoa_core::paths::is_link_or_junction(folder) && folder.join(INCOMPLETE_MARKER).is_file()
+}
+
 /// `iccplus._unique_folder`: `base`, else `base_1`, `base_2`, ...
+/// An interrupted download of the same name is reused instead of leaving a
+/// half-finished copy next to a new `_N` folder.
 pub fn unique_folder(base: &Path) -> PathBuf {
     if fs::symlink_metadata(base).is_err() {
+        return base.to_path_buf();
+    }
+    if is_incomplete(base) {
+        tracing::info!("Restarting an interrupted download in {}", base.display());
         return base.to_path_buf();
     }
     let mut counter = 1u32;
@@ -524,6 +539,11 @@ pub fn prepare_clean_output_folder(folder: &Path) -> io::Result<()> {
             ),
         ));
     }
+    if target.is_dir() && is_incomplete(&target) {
+        // Our own half-finished output: start it over instead of keeping a
+        // backup of something that never worked.
+        fs::remove_dir_all(&target)?;
+    }
     if target.is_dir() && fs::read_dir(&target)?.next().is_some() {
         let stamp = crate::reports::local_timestamp()
             .replace(['-', ':'], "")
@@ -542,7 +562,11 @@ pub fn prepare_clean_output_folder(folder: &Path) -> io::Result<()> {
             format!("Output path is a file: {}", target.display()),
         ));
     }
-    fs::create_dir_all(&target)
+    fs::create_dir_all(&target)?;
+    fs::write(
+        target.join(INCOMPLETE_MARKER),
+        "This download did not finish. Download it again to complete it.\n",
+    )
 }
 
 /// `package._finalize_site_folder`: in ZIP mode write `<file_name>_site.zip`
@@ -565,6 +589,10 @@ pub fn finalize_site_folder_cancellable(
     directory: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<PathBuf>, OutputError> {
+    match fs::remove_file(site_folder.join(INCOMPLETE_MARKER)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     if !zip_output {
         tracing::info!("ICC folder kept: {}", site_folder.display());
         return Ok(None);
@@ -737,7 +765,13 @@ mod tests {
         // Non-empty folder is preserved aside, never deleted.
         fs::write(base.join("keep.txt"), "x").unwrap();
         prepare_clean_output_folder(&base).unwrap();
-        assert!(base.is_dir() && fs::read_dir(&base).unwrap().next().is_none());
+        // A fresh folder holds only the in-progress marker.
+        let names: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [INCOMPLETE_MARKER]);
         let moved: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
             .flatten()
@@ -757,6 +791,9 @@ mod tests {
             None
         );
         assert!(base.is_dir());
+        // Finishing clears the in-progress marker.
+        assert!(!is_incomplete(&base));
+        fs::write(base.join(INCOMPLETE_MARKER), "x").unwrap();
         let zip = finalize_site_folder(&base, "game", true, tmp.path())
             .unwrap()
             .unwrap();
@@ -764,6 +801,25 @@ mod tests {
         assert!(!base.exists());
         let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         assert!(archive.by_name("index.html").is_ok());
+        assert!(archive.by_name(INCOMPLETE_MARKER).is_err());
+    }
+
+    #[test]
+    fn interrupted_download_is_reused_and_restarted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("game");
+        prepare_clean_output_folder(&base).unwrap();
+        fs::write(base.join("half.png"), "x").unwrap();
+        // Interrupted: the same folder is chosen again, not game_1 ...
+        assert!(is_incomplete(&base));
+        assert_eq!(unique_folder(&base), base);
+        // ... and restarted clean, without a pre_v46 backup of the debris.
+        prepare_clean_output_folder(&base).unwrap();
+        assert!(!base.join("half.png").exists());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        // A finished folder is never reused.
+        finalize_site_folder(&base, "game", false, tmp.path()).unwrap();
+        assert_eq!(unique_folder(&base), tmp.path().join("game_1"));
     }
 
     fn fixture() -> serde_json::Value {

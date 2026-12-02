@@ -6,14 +6,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[path = "i18n_table.rs"]
 mod table;
 
+#[cfg(not(test))]
 static INDONESIAN: AtomicBool = AtomicBool::new(false);
 
+// Tests run in parallel: a test switching the language must not change the
+// text another test's thread sees.
+#[cfg(test)]
+thread_local! {
+    static INDONESIAN: AtomicBool = const { AtomicBool::new(false) };
+}
+
 pub fn set_language(lang: &str) {
-    INDONESIAN.store(lang.trim().eq_ignore_ascii_case("id"), Ordering::Relaxed);
+    let id = lang.trim().eq_ignore_ascii_case("id");
+    #[cfg(not(test))]
+    INDONESIAN.store(id, Ordering::Relaxed);
+    #[cfg(test)]
+    INDONESIAN.with(|f| f.store(id, Ordering::Relaxed));
 }
 
 pub fn is_indonesian() -> bool {
-    INDONESIAN.load(Ordering::Relaxed)
+    #[cfg(not(test))]
+    return INDONESIAN.load(Ordering::Relaxed);
+    #[cfg(test)]
+    INDONESIAN.with(|f| f.load(Ordering::Relaxed))
 }
 
 #[path = "i18n_extra.rs"]

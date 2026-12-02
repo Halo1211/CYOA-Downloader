@@ -32,6 +32,11 @@ pub enum SettingsError {
 // Python 1.1.6 schema, in insertion order. Metadata describes the reference
 // format verbatim, not the Rust credential policy.
 const DEFAULTS: &str = r##"{"cyoa_mgr_enabled":null,"cyoa_mgr_db_path":"","ai_api_key":"","ai_enabled":false,"ai_provider":"anthropic","ai_model":"claude-sonnet-4-6","ai_mode":"auto_fallback","ai_key_storage":"session","ai_api_key_anthropic":"","ai_api_key_openai":"","ai_api_key_gemini":"","ai_api_key_deepseek":"","ai_api_key_qwen":"","ai_api_key_groq":"","ai_api_key_openrouter":"","ai_api_key_custom":"","ai_custom_base_url":"","ai_temperature":null,"ollama_url":"http://localhost:11434","ai_max_calls_per_download":3,"ai_max_html_chars":8000,"ai_max_js_chars":14000,"ai_confirm_large_payload":true,"language":"en","theme_mode":"System","theme_accent_color":"#3b82f6","image_cache_max_mb":2048,"http2_enabled":false,"proxy_mode":"inherit_env","proxy":"","proxy_http":"","proxy_https":"","proxy_no_proxy":"localhost,127.0.0.1,::1","dns":"","dns_protocol":"system","dns_port":0,"dns_timeout":5,"dns_fallback_system":true,"dns_ipv6":true,"bebasdns_variant":"","vpn_policy":"system","vpn_interface":"","gallery_dl_mode":"off","discord_bot_token":"","auto_detect_output":"folder","offline_viewer_json_enabled":false,"offline_viewer_website_enabled":false,"offline_viewer_preferred_id":"auto","ytdlp_cookies":"","cloudflare_mode":"auto","cloudflare_priority":"flaresolverr_first","flaresolverr_url":"http://localhost:8191/v1","flaresolverr_session_policy":"reuse-domain","flaresolverr_timeout":60,"flaresolverr_wait_after":3,"flaresolverr_proxy_mode":"inherit","deep_scan_enabled":true,"selenium_enabled":true,"serve_enabled":true,"cheat_enabled":true,"archive_strategy":"auto","archive_max_pages":300,"archive_max_depth":30,"archive_capture_interactions":false,"archive_interaction_policy":"safe","archive_runtime_max_pages":12,"archive_settle_time_ms":1800,"archive_max_scroll_steps":100,"archive_max_interactions":20,"archive_no_progress_rounds":2,"itch_enabled":false,"itch_api_key":"","itch_key_storage":"session"}"##;
+/// Settings the Rust app added after the Python key list was frozen. They
+/// are not written as defaults (keeping settings.json byte-compatible) but
+/// import accepts them, type-checked against these values.
+const APP_DEFAULTS: &str = r#"{"cyoap_vue_first":false,"discord_refresh_enabled":true,"gallery_dl_config":"","gallery_dl_path":"","itch_mirror_web":false,"itch_only":false,"itch_parallel":1,"serve_auto_after_download":false,"serve_clear_on_start":false,"serve_open_browser":true,"serve_port":0,"serve_tools_enabled":true,"theme_custom":{},"ui_scale":1.0,"wayback_fallback_enabled":false}"#;
+
 const METADATA: &str = r#"{"format":"CYOA Downloader settings (flat compatibility format)","schema_version":4,"app_version":"1.1.6","edit_note":"Edit values, not key names. Invalid values fall back to safe defaults.","section_note":"Keys beginning with _section_ are visual headings and are ignored when loading.","guide":"GUI: Help / Guide \u003e JavaScript Archive; docs/JAVASCRIPT_ARCHIVE_GUIDE.md","quick_help":{"discord_bot_token":"Saved directly in this file. Keep settings.json private.","archive_strategy":"auto is recommended for modern JavaScript websites.","archive_max_pages":"Maximum option routes downloaded for one story.","dns_protocol":"system, udp, tcp, doh (HTTPS), or dot (TLS)","vpn_policy":"system follows OS routing; require blocks downloads unless a VPN-like interface is active","proxy_mode":"inherit_env, manual, or disabled","offline_viewer_json_enabled":"Opt-in: create a playable viewer beside JSON-only downloads","offline_viewer_website_enabled":"Opt-in: modernize full ICC website downloads for file:// use","offline_viewer_preferred_id":"auto is recommended; otherwise stores one registered viewer id"},"archive_modes":{"classic":"Original single-page behavior","smart":"Classic plus bounded same-story route crawling","browser":"Smart plus assets observed while JavaScript runs","auto":"Default: fingerprint the site and choose Classic, Smart, Browser, or a structured adapter"},"archive_limits":{"archive_max_pages":"1..5000","archive_max_depth":"0..100","recommended_large_story":{"archive_max_pages":800,"archive_max_depth":30}},"archive_capture_interactions":"Legacy compatibility setting. Safe interaction behavior is controlled by archive_interaction_policy.","archive_interaction_policy":{"off":"Never click runtime controls","safe":"Allowlisted non-form controls only; mutation requests and navigation are blocked"},"secret_note":"Discord Bot Token and plain API-key fields are visible here. Keep this file private."}"#;
 
 const GROUPS: &[(&str, &str, &[&str])] = &[
@@ -348,10 +353,13 @@ pub fn normalize_loaded_settings(data: &Settings, migrate: bool) -> Settings {
 pub fn ordered_settings_payload(settings: &Settings) -> Settings {
     let defs = defaults();
     let mut payload = Settings::new();
-    payload.insert(
-        "_meta".into(),
-        serde_json::from_str(METADATA).unwrap_or(Value::Null),
-    );
+    let mut meta: Value = serde_json::from_str(METADATA).unwrap_or(Value::Null);
+    if let Some(m) = meta.as_object_mut() {
+        // The file records the app that wrote it, not the release the
+        // metadata text was first exported from.
+        m.insert("app_version".into(), cyoa_core::app_version().into());
+    }
+    payload.insert("_meta".into(), meta);
     for (index, &(slug, title, keys)) in GROUPS.iter().enumerate() {
         payload.insert(format!("_section_{:02}_{slug}", index + 1), title.into());
         for &key in keys {
@@ -709,6 +717,7 @@ pub fn import_settings_file(store: &mut SettingsStore, path: &Path) -> (bool, St
         }
     };
     let defs = defaults();
+    let app_defs: Settings = serde_json::from_str(APP_DEFAULTS).unwrap_or_default();
     let mut accepted = Settings::new();
     let (mut secret, mut unknown, mut mismatch, mut redacted) = (0, 0, 0, 0);
     for (k, v) in &incoming {
@@ -723,7 +732,7 @@ pub fn import_settings_file(store: &mut SettingsStore, path: &Path) -> (bool, St
             secret += 1;
             continue;
         }
-        let Some(default) = defs.get(k) else {
+        let Some(default) = defs.get(k).or_else(|| app_defs.get(k)) else {
             unknown += 1;
             continue;
         };
@@ -733,6 +742,8 @@ pub fn import_settings_file(store: &mut SettingsStore, path: &Path) -> (bool, St
                 v.as_number().is_some_and(|n| n.is_i64() || n.is_u64())
             }
             Value::String(_) => v.is_string(),
+            Value::Number(_) => v.is_number(),
+            Value::Object(_) => v.is_object(),
             _ => true,
         };
         if !ok {
