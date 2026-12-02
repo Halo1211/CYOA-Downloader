@@ -462,17 +462,106 @@ fn absolute(p: &std::path::Path) -> PathBuf {
         .unwrap_or(p)
 }
 
+/// Network configuration from CLI flags over saved settings: proxy, custom
+/// DNS, VPN guard, and the network settings the flags change.
+struct CliNetwork {
+    proxy: cyoa_net::proxy::ProxyConfig,
+    dns: Option<std::sync::Arc<cyoa_net::dns_resolve::CustomResolver>>,
+    vpn: Option<std::sync::Arc<cyoa_net::vpn::VpnGuard>>,
+    updates: Vec<(&'static str, serde_json::Value)>,
+}
+
+fn cli_network(
+    args: &Args,
+    saved: &cyoa_storage::settings::Settings,
+) -> Result<CliNetwork, String> {
+    let lookup = |key: &str| saved.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let proxy_cfg = match cyoa_net::proxy::resolve_cli(
+        &cyoa_net::proxy::ProxyArgs {
+            mode: args.proxy_mode.as_deref(),
+            proxy: args.proxy.as_deref(),
+            http: args.proxy_http.as_deref(),
+            https: args.proxy_https.as_deref(),
+            bypass: args.proxy_bypass.as_deref(),
+        },
+        &lookup,
+    ) {
+        Ok(cfg) => cfg,
+        Err(error) => return Err(error.to_string()),
+    };
+    let saved_bool = |key: &str| saved.get(key).and_then(|v| v.as_bool());
+    let saved_int = |key: &str| saved.get(key).and_then(|v| v.as_i64());
+    let dns_cfg = match cyoa_net::dns::resolve_cli(
+        &cyoa_net::dns::DnsArgs {
+            server: args.dns.as_deref(),
+            protocol: args.dns_protocol.as_deref(),
+            port: args.dns_port,
+            timeout: args.dns_timeout,
+            fallback_system: if args.no_dns_fallback_system {
+                Some(false)
+            } else if args.dns_fallback_system {
+                Some(true)
+            } else {
+                None
+            },
+            ipv6: if args.no_dns_ipv6 {
+                Some(false)
+            } else if args.dns_ipv6 {
+                Some(true)
+            } else {
+                None
+            },
+            bebasdns: args.bebasdns.as_deref(),
+        },
+        &lookup,
+        &saved_bool,
+        &saved_int,
+    ) {
+        Ok(cfg) => cfg,
+        Err(error) => return Err(format!("Invalid network configuration: {error}")),
+    };
+    let net_updates = network_setting_updates(args, proxy_cfg.mode.as_str(), &dns_cfg);
+    let dns = (dns_cfg.protocol != "system" && !dns_cfg.server.is_empty()).then(|| {
+        std::sync::Arc::new(cyoa_net::dns_resolve::CustomResolver::new(
+            dns_cfg,
+            Some(proxy_cfg.clone()),
+        ))
+    });
+
+    let vpn_cfg = match cyoa_net::vpn::VpnConfig::new(
+        &args
+            .vpn_policy
+            .clone()
+            .or_else(|| lookup("vpn_policy"))
+            .unwrap_or_else(|| "system".to_owned()),
+        &args
+            .vpn_interface
+            .clone()
+            .or_else(|| lookup("vpn_interface"))
+            .unwrap_or_default(),
+    ) {
+        Ok(cfg) => cfg,
+        Err(error) => return Err(format!("Invalid network configuration: {error}")),
+    };
+    let vpn = (vpn_cfg.policy == cyoa_net::vpn::VpnPolicy::Require)
+        .then(|| std::sync::Arc::new(cyoa_net::vpn::VpnGuard::new(vpn_cfg)));
+    Ok(CliNetwork {
+        proxy: proxy_cfg,
+        dns,
+        vpn,
+        updates: net_updates,
+    })
+}
+
 /// cli.py `--modernize-library` (F-037 V4).
 async fn modernize_library(
+    args: &Args,
     library: &std::path::Path,
     collection: Option<&std::path::Path>,
     output: Option<&std::path::Path>,
 ) -> ExitCode {
-    let Some(collection) = collection else {
-        return parser_error("--viewer-collection is required with --modernize-library");
-    };
     let library = absolute(library);
-    let collection = absolute(collection);
+    let collection = collection.map(absolute);
     let output = output.map_or_else(|| library.join("_edited"), absolute);
     if !library.is_dir() {
         return parser_error(&format!(
@@ -480,12 +569,38 @@ async fn modernize_library(
             library.display()
         ));
     }
-    if !collection.is_dir() {
+    if let Some(collection) = &collection
+        && !collection.is_dir()
+    {
         return parser_error(&format!(
             "Viewer collection folder not found: {}",
             collection.display()
         ));
     }
+    // Without --viewer-collection the registered offline viewers are the
+    // templates, like the GUI's "Registered offline viewers" choice.
+    let templates = match &collection {
+        Some(dir) => cyoa_engine::modernizer::resolve_viewer_templates(dir),
+        None => cyoa_engine::modernizer::resolve_registered_viewer_templates(
+            &cyoa_integrations::offline_viewers::viewers_dir(),
+        ),
+    };
+    if templates.is_empty() {
+        return parser_error(if collection.is_some() {
+            "No viewer templates found in the viewer collection folder."
+        } else {
+            "No registered offline viewers can be used as templates; pass --viewer-collection FOLDER."
+        });
+    }
+    // Asset fetches honour the proxy, DNS and VPN guard like downloads do.
+    let saved = cyoa_storage::settings::SettingsStore::new(cyoa_storage::settings::default_path())
+        .load()
+        .cloned()
+        .unwrap_or_else(|_| cyoa_storage::settings::defaults());
+    let net = match cli_network(args, &saved) {
+        Ok(net) => net,
+        Err(error) => return parser_error(&error),
+    };
     if output.exists() && std::fs::read_dir(&output).map_or(true, |mut d| d.next().is_some()) {
         return parser_error(&format!(
             "Modernize output must be empty or absent: {}",
@@ -494,9 +609,9 @@ async fn modernize_library(
     }
     let fetcher = cyoa_engine::offline_viewer::NetworkAssetFetcher::new(
         "",
-        cyoa_net::proxy::ProxyConfig::default(),
-        None,
-        None,
+        net.proxy,
+        net.dns,
+        net.vpn,
         false,
         tokio_util::sync::CancellationToken::new(),
     );
@@ -507,12 +622,13 @@ async fn modernize_library(
             Some(f) => f,
             None => &no_net,
         };
-        cyoa_engine::modernizer::modernize_collection(
+        cyoa_engine::modernizer::modernize_collection_with_templates(
             &library,
             &out,
-            &collection,
+            &templates,
             &mut |pos, total, name| console_print(&format!("[{pos}/{total}] {name}")),
             fetcher,
+            &|| false,
         )
     })
     .await;
@@ -916,6 +1032,7 @@ async fn main() -> ExitCode {
     // cli.py 422-458: --modernize-library runs right after parsing.
     if let Some(library) = args.modernize_library.clone() {
         return modernize_library(
+            &args,
             &library,
             args.viewer_collection.as_deref(),
             args.modernize_output.as_deref(),
@@ -1164,84 +1281,18 @@ async fn main() -> ExitCode {
     } else {
         saved_bool("http2_enabled", false)
     };
-    let proxy_cfg = match cyoa_net::proxy::resolve_cli(
-        &cyoa_net::proxy::ProxyArgs {
-            mode: args.proxy_mode.as_deref(),
-            proxy: args.proxy.as_deref(),
-            http: args.proxy_http.as_deref(),
-            https: args.proxy_https.as_deref(),
-            bypass: args.proxy_bypass.as_deref(),
-        },
-        &lookup,
-    ) {
-        Ok(cfg) => cfg,
+    let CliNetwork {
+        proxy: proxy_cfg,
+        dns,
+        vpn,
+        updates: net_updates,
+    } = match cli_network(&args, &saved) {
+        Ok(net) => net,
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::from(2);
         }
     };
-    let saved_bool = |key: &str| saved.get(key).and_then(|v| v.as_bool());
-    let saved_int = |key: &str| saved.get(key).and_then(|v| v.as_i64());
-    let dns_cfg = match cyoa_net::dns::resolve_cli(
-        &cyoa_net::dns::DnsArgs {
-            server: args.dns.as_deref(),
-            protocol: args.dns_protocol.as_deref(),
-            port: args.dns_port,
-            timeout: args.dns_timeout,
-            fallback_system: if args.no_dns_fallback_system {
-                Some(false)
-            } else if args.dns_fallback_system {
-                Some(true)
-            } else {
-                None
-            },
-            ipv6: if args.no_dns_ipv6 {
-                Some(false)
-            } else if args.dns_ipv6 {
-                Some(true)
-            } else {
-                None
-            },
-            bebasdns: args.bebasdns.as_deref(),
-        },
-        &lookup,
-        &saved_bool,
-        &saved_int,
-    ) {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            eprintln!("error: Invalid network configuration: {error}");
-            return ExitCode::from(2);
-        }
-    };
-    let net_updates = network_setting_updates(&args, proxy_cfg.mode.as_str(), &dns_cfg);
-    let dns = (dns_cfg.protocol != "system" && !dns_cfg.server.is_empty()).then(|| {
-        std::sync::Arc::new(cyoa_net::dns_resolve::CustomResolver::new(
-            dns_cfg,
-            Some(proxy_cfg.clone()),
-        ))
-    });
-
-    let vpn_cfg = match cyoa_net::vpn::VpnConfig::new(
-        &args
-            .vpn_policy
-            .clone()
-            .or_else(|| lookup("vpn_policy"))
-            .unwrap_or_else(|| "system".to_owned()),
-        &args
-            .vpn_interface
-            .clone()
-            .or_else(|| lookup("vpn_interface"))
-            .unwrap_or_default(),
-    ) {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            eprintln!("error: Invalid network configuration: {error}");
-            return ExitCode::from(2);
-        }
-    };
-    let vpn = (vpn_cfg.policy == cyoa_net::vpn::VpnPolicy::Require)
-        .then(|| std::sync::Arc::new(cyoa_net::vpn::VpnGuard::new(vpn_cfg)));
     if !net_updates.is_empty() && store_loaded {
         let values = store.values_mut();
         for (key, value) in net_updates {
