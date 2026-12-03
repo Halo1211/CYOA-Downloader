@@ -440,6 +440,13 @@ fn reserve_output_folder(base: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// An HTML document (error page or SPA shell) rather than a media file.
+fn looks_like_html(body: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with("<head")
+}
+
 async fn fetch_dist(
     client: &FetchClient,
     base: &str,
@@ -555,12 +562,16 @@ pub async fn try_download_cyoap_vue_site(
                 continue;
             }
         };
+        // An HTML error page served with 200 is not a node: the viewer
+        // would fail on it, so report it instead of saving it.
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            res.failed(&node_url, "json", "not a JSON node (error page?)");
+            continue;
+        };
         let node_local = project_local(&node_url)?;
         write_text_mode(&node_local, &text)?;
         res.success(output_folder, &node_url, &node_local, "json");
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            scan_cyoap_assets(&v, &mut images, &mut media);
-        }
+        scan_cyoap_assets(&v, &mut images, &mut media);
     }
 
     let suffix_re = regex::Regex::new(r"(?i)(\.(?:avif|gif|jpe?g|png|svg|webp))\d+$").ok();
@@ -603,6 +614,11 @@ pub async fn try_download_cyoap_vue_site(
                             else {
                                 continue;
                             };
+                            // A SPA shell answering 200 for every path is not
+                            // the asset; try the next candidate.
+                            if looks_like_html(&response.body) {
+                                continue;
+                            }
                             let p = project_local(&remote)?;
                             write_raw(&p, &response.body)?;
                             return Ok(Outcome::Saved(remote, p));
@@ -622,6 +638,9 @@ pub async fn try_download_cyoap_vue_site(
                                 else {
                                     continue;
                                 };
+                                if looks_like_html(&response.body) {
+                                    continue;
+                                }
                                 write_raw(&p, &response.body)?;
                                 return Ok(Outcome::Corrected(fixed, Some((remote, p))));
                             }

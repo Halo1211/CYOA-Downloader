@@ -313,6 +313,9 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         !REPORTS.contains(&name.as_str())
             && name != "cyoa_downloader.log"
             && name != "backup_report.json"
+            // A checksum sidecar alone (manifest of an empty folder) is
+            // not content either.
+            && name != MANIFEST_NAME.to_lowercase()
     });
     if !package_file {
         lines.extend([
@@ -600,13 +603,13 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
             ));
             return false;
         }
-        let lost = !clean.is_empty()
+        // The reference resolved against its page's folder, so a 404 for
+        // `chapter-a/cover.webp` cannot excuse `cover.webp` in chapter B.
+        let full = package_join(s, r);
+        let lost = !full.is_empty()
             && gone.iter().any(|g| {
-                g == clean
-                    || g.split(['?', '#'])
-                        .next()
-                        .unwrap_or(g)
-                        .ends_with(&format!("/{clean}"))
+                let g = g.split(['?', '#']).next().unwrap_or(g).replace('\\', "/");
+                g.trim_start_matches(['.', '/']) == full || g.ends_with(&format!("/{full}"))
             });
         if lost {
             notes.push(format!(
@@ -665,9 +668,69 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
 }
 
 /// URLs and paths the download reports recorded as HTTP 404/410.
+/// `rel` (as written in `source`) as a package path: `a/b.html` + `../c.png`
+/// is `c.png`. Empty when it climbs out of the package.
+fn package_join(source: &str, rel: &str) -> String {
+    let rel = rel
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rel)
+        .replace('\\', "/");
+    if rel.starts_with('/') {
+        return join_parts("", &rel);
+    }
+    let src = source.replace('\\', "/");
+    let dir = src.rsplit_once('/').map_or("", |(d, _)| d);
+    join_parts(dir, &rel)
+}
+
+fn join_parts(dir: &str, rel: &str) -> String {
+    let mut out: Vec<&str> = dir
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.pop().is_none() {
+                    return String::new();
+                }
+            }
+            p => out.push(p),
+        }
+    }
+    out.join("/")
+}
+
+/// A report file inside the package: a regular file (not a link), read up
+/// to a bound.
+fn read_report(root: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let p = root.join(name);
+    let meta = std::fs::symlink_metadata(&p).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(&p)
+        .ok()?
+        .take(16 * 1024 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
+/// `Err  : HTTP 404` (exactly that status, not a 404 inside a file name).
+fn gone_status(err: &str) -> bool {
+    let code = err.trim().strip_prefix("HTTP ").unwrap_or("");
+    let code: String = code.chars().take_while(char::is_ascii_digit).collect();
+    code == "404" || code == "410"
+}
+
 fn gone_at_source(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(b) = std::fs::read(root.join("failed_assets.txt")) {
+    if let Some(b) = read_report(root, "failed_assets.txt") {
         let text = String::from_utf8_lossy(&b);
         let (mut path, mut url) = (String::new(), String::new());
         for line in text.lines() {
@@ -677,14 +740,14 @@ fn gone_at_source(root: &Path) -> Vec<String> {
             } else if let Some(v) = t.strip_prefix("URL  :") {
                 url = v.trim().to_owned();
             } else if let Some(v) = t.strip_prefix("Err  :")
-                && (v.contains("404") || v.contains("410"))
+                && gone_status(v)
             {
                 out.push(std::mem::take(&mut url));
                 out.push(std::mem::take(&mut path));
             }
         }
     }
-    if let Ok(b) = std::fs::read(root.join("backup_report.txt")) {
+    if let Some(b) = read_report(root, "backup_report.txt") {
         for line in String::from_utf8_lossy(&b).lines() {
             if let Some(rest) = line.trim().strip_prefix("✗ ")
                 && (rest.contains("(HTTP 404") || rest.contains("(HTTP 410"))
@@ -701,6 +764,20 @@ fn gone_at_source(root: &Path) -> Vec<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::chunks_exact_to_as_chunks)]
 mod tests {
+    #[test]
+    fn gone_matching_is_exact() {
+        assert!(gone_status(" HTTP 404"));
+        assert!(gone_status("HTTP 410 Gone"));
+        assert!(!gone_status("HTTP 400 for cover-404.webp"));
+        assert_eq!(
+            package_join("chapter-b/index.html", "cover.webp"),
+            "chapter-b/cover.webp"
+        );
+        assert_eq!(package_join("a/b/index.html", "../c.png"), "a/c.png");
+        assert_eq!(package_join("index.html", "../x.png"), "");
+        assert_eq!(package_join("a\\index.html", "/img/x.png?v=1"), "img/x.png");
+    }
+
     use super::*;
 
     fn decode_hex(s: &str) -> Vec<u8> {

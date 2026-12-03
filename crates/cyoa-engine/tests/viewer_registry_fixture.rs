@@ -168,6 +168,7 @@ fn registration_matches_python() {
     }
     let mut want_files = f["files"].as_object().unwrap().clone();
     want_files.remove("viewers.json.lock"); // Python's inter-process lock file
+    files.remove("viewers.json.lock"); // ours too, now
     if files != want_files {
         bad.push(format!("files:\n rust {files:?}\n py   {want_files:?}"));
     }

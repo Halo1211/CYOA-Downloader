@@ -292,6 +292,11 @@ impl PluginRegistry {
             return Err("reply too large".into());
         }
         let text = String::from_utf8_lossy(&bytes);
+        // The whole reply first (a pretty-printed object spans lines), then
+        // the last line (a reply after log output).
+        if let Ok(v) = serde_json::from_str(text.trim()) {
+            return Ok(v);
+        }
         let line = text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
         serde_json::from_str(line).map_err(|e| format!("invalid reply: {e}"))
     }

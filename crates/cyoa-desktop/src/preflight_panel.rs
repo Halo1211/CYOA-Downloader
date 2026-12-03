@@ -16,7 +16,8 @@ enum Msg {
 pub struct PreflightPanel {
     pub open: bool,
     total: usize,
-    status: String,
+    status: Option<(usize, String)>,
+    pub job_ids: std::collections::HashSet<crate::worker::JobId>,
     progress: f32,
     rows: Vec<(String, Preflight)>,
     done: bool,
@@ -41,7 +42,12 @@ pub fn summary(rows: &[(String, Preflight)], total: usize) -> String {
 }
 
 impl PreflightPanel {
-    pub fn start(urls: Vec<String>, net: crate::net::NetRuntime, ctx: &egui::Context) -> Self {
+    pub fn start(
+        jobs: Vec<(crate::worker::JobId, String)>,
+        net: crate::net::NetRuntime,
+        ctx: &egui::Context,
+    ) -> Self {
+        let (job_ids, urls): (_, Vec<_>) = jobs.into_iter().unzip();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = CancellationToken::new();
         let (c, repaint, total) = (cancel.clone(), ctx.clone(), urls.len());
@@ -53,7 +59,8 @@ impl PreflightPanel {
                     .enable_all()
                     .build()
                 else {
-                    let _ = tx.send(Msg::Done);
+                    drop(tx);
+                    repaint.request_repaint();
                     return;
                 };
                 let client = cyoa_net::client::FetchClient::new(cyoa_net::client::ClientConfig {
@@ -91,7 +98,8 @@ impl PreflightPanel {
         Self {
             open: true,
             total,
-            status: String::new(),
+            status: None,
+            job_ids,
             progress: 0.0,
             rows: Vec::new(),
             done: false,
@@ -106,12 +114,12 @@ impl PreflightPanel {
             match rx.try_recv() {
                 Ok(Msg::Probing(i, url)) => {
                     let short: String = url.chars().take(50).collect();
-                    self.status = format!("[{}/{}] Probing: {short}…", i + 1, self.total);
+                    self.status = Some((i + 1, short));
                     self.progress = (i + 1) as f32 / self.total.max(1) as f32;
                 }
                 Ok(Msg::Row(url, r)) => self.rows.push((url, r)),
                 Ok(Msg::Done) => {
-                    self.status = crate::i18n::tr("Probe finished.").into();
+                    self.status = None;
                     self.progress = 1.0;
                     self.done = true;
                     self.rx = None;
@@ -123,6 +131,20 @@ impl PreflightPanel {
                     return;
                 }
             }
+        }
+    }
+
+    fn status_text(&self) -> String {
+        use crate::i18n::tr;
+        if self.done {
+            tr("Probe finished.").into()
+        } else if self.rx.is_none() {
+            tr("Probe stopped unexpectedly.").into()
+        } else if let Some((index, url)) = &self.status {
+            let label = tr("Probing");
+            format!("[{index}/{}] {label}: {url}…", self.total)
+        } else {
+            String::new()
         }
     }
 
@@ -164,11 +186,7 @@ impl PreflightPanel {
                             .color(p.muted),
                         );
                         ui.add(egui::ProgressBar::new(self.progress).desired_height(5.0));
-                        ui.label(
-                            RichText::new(crate::i18n::trd(&self.status))
-                                .size(10.0)
-                                .color(p.muted),
-                        );
+                        ui.label(RichText::new(self.status_text()).size(10.0).color(p.muted));
                         let footer = 40.0;
                         ui.add_space(8.0);
                         let list_h = ui.available_height() - footer;

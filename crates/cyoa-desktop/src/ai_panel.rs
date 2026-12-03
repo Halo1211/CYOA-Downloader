@@ -19,14 +19,47 @@ use serde_json::Value;
 #[derive(Clone, Default)]
 pub struct AiSession {
     pub enabled: bool,
-    pub key: String,
+    credential: Option<SessionKey>,
+}
+
+#[derive(Clone)]
+struct SessionKey {
+    provider: &'static str,
+    endpoint: String,
+    key: String,
+}
+
+impl SessionKey {
+    fn matches(&self, provider: &str, endpoint: &str) -> bool {
+        self.provider == provider
+            && (provider != "custom" || self.endpoint == endpoint.trim().trim_end_matches('/'))
+    }
+}
+
+impl AiSession {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            credential: None,
+        }
+    }
+
+    fn key_for(&self, provider: &str, endpoint: &str) -> &str {
+        self.credential
+            .as_ref()
+            .filter(|key| key.matches(provider, endpoint))
+            .map_or("", |key| &key.key)
+    }
 }
 
 impl std::fmt::Debug for AiSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AiSession")
             .field("enabled", &self.enabled)
-            .field("key", &ai::mask_secret(&self.key))
+            .field(
+                "key",
+                &self.credential.as_ref().map(|c| ai::mask_secret(&c.key)),
+            )
             .finish()
     }
 }
@@ -68,7 +101,7 @@ pub fn run_config(
             keyring: &keyring,
         },
         "",
-        &session.key,
+        session.key_for(provider, &text("ai_custom_base_url")),
         &text("ai_key_storage"),
         provider,
     )
@@ -103,7 +136,7 @@ pub struct AiPanel {
     test: Option<Receiver<String>>,
     /// Session key of the last saved provider: toggling AI Assist must not
     /// publish an unsaved draft key for another provider.
-    saved_session_key: String,
+    saved_session_key: Option<SessionKey>,
 }
 
 impl AiPanel {
@@ -123,7 +156,9 @@ impl AiPanel {
             mode: ai::normalize_mode(&text("ai_mode")),
             storage,
             key: if matches!(storage, "session" | "plain") {
-                session.key.clone()
+                session
+                    .key_for(provider, &text("ai_custom_base_url"))
+                    .to_owned()
             } else {
                 String::new()
             },
@@ -145,7 +180,7 @@ impl AiPanel {
             }),
             status: String::new(),
             updated: None,
-            saved_session_key: session.key.clone(),
+            saved_session_key: session.credential.clone(),
             test: None,
             settings_path,
         };
@@ -265,7 +300,7 @@ impl AiPanel {
             map.insert("ai_mode".into(), mode.into());
             map.insert("ai_key_storage".into(), storage.into());
             map.insert("ollama_url".into(), ollama.into());
-            map.insert("ai_custom_base_url".into(), custom.into());
+            map.insert("ai_custom_base_url".into(), custom.clone().into());
             map.insert("ai_max_calls_per_download".into(), max_calls.into());
             map.insert("ai_max_html_chars".into(), max_html.into());
             map.insert("ai_max_js_chars".into(), max_js.into());
@@ -290,10 +325,14 @@ impl AiPanel {
             _ => String::new(),
         };
         self.model = model;
-        self.saved_session_key = session_key.clone();
+        self.saved_session_key = (!session_key.is_empty()).then_some(SessionKey {
+            provider: prov,
+            endpoint: custom,
+            key: session_key,
+        });
         self.updated = Some(AiSession {
             enabled,
-            key: session_key,
+            credential: self.saved_session_key.clone(),
         });
         self.refresh_status();
         Ok(())
@@ -316,10 +355,16 @@ impl AiPanel {
             result = Err(e.to_string());
         }
         self.key.clear();
-        self.saved_session_key.clear();
+        if self
+            .saved_session_key
+            .as_ref()
+            .is_some_and(|key| key.matches(prov, &self.custom_base))
+        {
+            self.saved_session_key = None;
+        }
         self.updated = Some(AiSession {
             enabled: self.enabled,
-            key: String::new(),
+            credential: self.saved_session_key.clone(),
         });
         self.refresh_status();
         self.status = match result {
@@ -329,7 +374,7 @@ impl AiPanel {
     }
 
     /// Python `_test`: save, then one tiny call on a helper thread.
-    fn test(&mut self, ctx: &egui::Context) {
+    fn test(&mut self, ctx: &egui::Context, net: &crate::net::NetSettings) {
         if let Err(e) = self.save() {
             self.status = format!("Failed to save: {e}");
             return;
@@ -339,7 +384,7 @@ impl AiPanel {
             Some(&self.settings_path),
             &AiSession {
                 enabled: true,
-                key: session.key,
+                credential: session.credential,
             },
         ) else {
             self.status = "AI mode is off.".into();
@@ -352,12 +397,12 @@ impl AiPanel {
         self.status = "Testing provider connection…".into();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
-        let settings = self.settings();
+        let net = net.clone();
         let model = self.model.clone();
         let spawned = std::thread::Builder::new()
             .name("ai-provider-test".into())
             .spawn(move || {
-                let msg = match test_provider(&cfg, &settings, &model) {
+                let msg = match test_provider(&cfg, &net, &model) {
                     Ok(true) => "Provider test succeeded.".to_owned(),
                     Ok(false) => {
                         "Provider test failed. Check key, model, endpoint, and network.".to_owned()
@@ -388,7 +433,12 @@ impl AiPanel {
 
     /// Python `_settings_inline_ai`: the AI Assist card on the Integrations
     /// page (no separate window).
-    pub fn inline(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub fn inline(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        net: &crate::net::NetSettings,
+    ) {
         use crate::settings_dashboard::{
             accent_button, badge_label, field_label, frame, muted, rgb, toggle,
         };
@@ -419,7 +469,7 @@ impl AiPanel {
                     if toggle(ui, &mut self.enabled, purple) {
                         self.updated = Some(AiSession {
                             enabled: self.enabled,
-                            key: self.saved_session_key.clone(),
+                            credential: self.saved_session_key.clone(),
                         });
                     }
                 });
@@ -518,11 +568,20 @@ impl AiPanel {
                 );
                 let (w0, w1) = (cols[0].available_width(), cols[1].available_width());
                 cols[0].add(egui::TextEdit::singleline(&mut self.ollama_url).desired_width(w0));
-                cols[1].add(
-                    egui::TextEdit::singleline(&mut self.custom_base)
-                        .hint_text("https://endpoint.example/v1")
-                        .desired_width(w1),
-                );
+                if cols[1]
+                    .add(
+                        egui::TextEdit::singleline(&mut self.custom_base)
+                            .hint_text("https://endpoint.example/v1")
+                            .desired_width(w1),
+                    )
+                    .changed()
+                    && self.provider == "custom"
+                    && self.saved_session_key.as_ref().is_some_and(|key| {
+                        self.key == key.key && !key.matches("custom", &self.custom_base)
+                    })
+                {
+                    self.key.clear();
+                }
             });
             ui.columns(4, |cols| {
                 let labels = [
@@ -574,7 +633,7 @@ impl AiPanel {
                         )
                         .clicked()
                     {
-                        self.test(ctx);
+                        self.test(ctx, net);
                     }
                     if ui.button(crate::i18n::tr("Clear key")).clicked() {
                         self.clear_key();
@@ -592,18 +651,18 @@ impl AiPanel {
 /// runtime (helper thread only).
 fn test_provider(
     cfg: &cyoa_engine::ai_run::AiRunConfig,
-    settings: &cyoa_storage::settings::Settings,
+    net: &crate::net::NetSettings,
     model: &str,
 ) -> Result<bool, String> {
-    let lookup = |k: &str| settings.get(k).and_then(Value::as_str).map(str::to_owned);
-    let proxy = cyoa_net::proxy::resolve_cli(&cyoa_net::proxy::ProxyArgs::default(), &lookup)
-        .map_err(|e| e.to_string())?;
+    let net = net.build()?;
     let client = cyoa_net::client::FetchClient::new(cyoa_net::client::ClientConfig {
         policy: cyoa_net::policy::DestinationPolicy {
             origin: None,
             allow_internal: true,
         },
-        proxy,
+        proxy: net.proxy,
+        dns: net.dns,
+        vpn: net.vpn,
         ..Default::default()
     })
     .map_err(|e| e.to_string())?;
@@ -623,7 +682,10 @@ fn test_provider(
     };
     Ok(rt
         .block_on(cyoa_integrations::ai_calls::ai_call(
-            &client, settings, &call, &cancel,
+            &client,
+            &cfg.settings,
+            &call,
+            &cancel,
         ))
         .is_some())
 }
@@ -632,6 +694,32 @@ fn test_provider(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_key_is_bound_to_custom_endpoint() {
+        let session = AiSession {
+            enabled: true,
+            credential: Some(SessionKey {
+                provider: "custom",
+                endpoint: "https://example.com/v1".into(),
+                key: "secret".into(),
+            }),
+        };
+        assert_eq!(
+            session.key_for("custom", " https://example.com/v1/ "),
+            "secret"
+        );
+        assert!(
+            session
+                .key_for("custom", "https://example.com/v2")
+                .is_empty()
+        );
+        assert!(
+            session
+                .key_for("openai", "https://example.com/v1")
+                .is_empty()
+        );
+    }
 
     #[test]
     fn run_config_respects_toggle_and_mode() {
@@ -644,7 +732,11 @@ mod tests {
         .unwrap();
         let on = AiSession {
             enabled: true,
-            key: " sk-1 ".into(),
+            credential: Some(SessionKey {
+                provider: "openai",
+                endpoint: String::new(),
+                key: " sk-1 ".into(),
+            }),
         };
         let cfg = run_config(Some(&path), &on).unwrap();
         assert_eq!(
@@ -652,6 +744,12 @@ mod tests {
             ("sk-1", "openai")
         );
         assert_eq!(cfg.mode, "diagnostics");
+        std::fs::write(
+            &path,
+            r#"{"ai_provider":"custom","ai_custom_base_url":"https://other.example","ai_key_storage":"session"}"#,
+        )
+        .unwrap();
+        assert!(run_config(Some(&path), &on).unwrap().api_key.is_empty());
         assert!(run_config(Some(&path), &AiSession::default()).is_none());
         std::fs::write(&path, r#"{"ai_mode":"off"}"#).unwrap();
         assert!(run_config(Some(&path), &on).is_none());

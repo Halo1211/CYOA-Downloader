@@ -410,7 +410,14 @@ pub async fn send(
     };
     if status != 200 {
         let text = String::from_utf8_lossy(&bytes);
-        let head: String = text.chars().take(300).collect();
+        let mut head: String = text.chars().take(300).collect();
+        // A proxy or custom endpoint may echo the credentials back.
+        for (_, v) in &request.headers {
+            let secret = v.trim_start_matches("Bearer ").trim();
+            if secret.len() >= 8 {
+                head = head.replace(secret, "[redacted]");
+            }
+        }
         tracing::debug!(
             "[{label}] {} API {status}: {head}",
             provider_title(request.provider)

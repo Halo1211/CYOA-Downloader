@@ -264,6 +264,21 @@ pub fn import_batch_file(path: &Path) -> Result<Vec<BatchItem>, BatchError> {
         // `urls.list`, `batch` (no extension): read as a URL list, or as
         // CSV when that finds nothing.
         _ => {
+            // A CSV header (`url,filename,...`) means CSV: the text parser
+            // would take whole rows as URLs and lose filename and mode.
+            let header = text
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let cells: Vec<&str> = header
+                .split([',', ';', '\t'])
+                .map(|c| c.trim().trim_matches('"'))
+                .collect();
+            if cells.len() > 1 && cells.contains(&"url") {
+                return Ok(parse_csv(&text));
+            }
             let items = parse_txt(&text);
             Ok(if items.is_empty() {
                 parse_csv(&text)
@@ -379,9 +394,19 @@ pub fn parse_remote_list(url: &str, text: &str) -> Vec<BatchItem> {
     let path = url::Url::parse(url)
         .map(|u| u.path().to_owned())
         .unwrap_or_default();
-    let is_txt = Path::new(&path)
+    let ext = Path::new(&path)
         .extension()
-        .is_some_and(|e| e.to_string_lossy().to_lowercase() == "txt");
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    // An extensionless share link serving `URL | filename | mode` rows is a
+    // TXT list too; read as CSV, the whole row would become the URL.
+    let is_txt = ext == "txt"
+        || (ext != "csv"
+            && text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .is_some_and(|l| l.contains('|')));
     let mut rows: Vec<Vec<String>> = Vec::new();
     if is_txt {
         for raw in text.lines() {
@@ -480,7 +505,9 @@ pub async fn import_batch_source(
     if !is_probable_url(source) {
         return Vec::new();
     }
-    let url = if source.contains("docs.google.com/spreadsheets") {
+    let url = if url::Url::parse(source).is_ok_and(|u| {
+        u.host_str() == Some("docs.google.com") && u.path().starts_with("/spreadsheets/")
+    }) {
         google_sheet_csv_export_url(source)
     } else {
         source.to_owned()
@@ -543,6 +570,25 @@ pub async fn import_batch_source(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn extensionless_csv_keeps_columns() {
+        let dir = std::env::temp_dir().join(format!("cyoa-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("queue");
+        std::fs::write(
+            &p,
+            "url,filename,mode
+https://example.test/game,MyGame,zip
+",
+        )
+        .unwrap();
+        let items = import_batch_file(&p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://example.test/game");
+        assert_eq!(items[0].filename, "MyGame");
+    }
+
     use super::*;
 
     #[test]

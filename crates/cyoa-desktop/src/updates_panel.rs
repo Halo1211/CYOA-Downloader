@@ -118,12 +118,20 @@ impl UpdatesPanel {
                 let v = cyoa_core::app_version();
                 match r {
                     Ok(Some(info)) => {
-                        self.app_status =
-                            format!("Update available: v{} (current v{v})", info.version);
+                        self.app_status = crate::i18n::pick(
+                            format!("Update available: v{} (current v{v})", info.version),
+                            format!("Update tersedia: v{} (sekarang v{v})", info.version),
+                        );
                         self.app_info = Some(info);
                     }
                     Ok(None) => {
-                        self.app_status = format!("CYOA Downloader v{v}\n\nAlready up to date ✅")
+                        // A release found earlier (now withdrawn) must not
+                        // keep its Release page button.
+                        self.app_info = None;
+                        self.app_status = crate::i18n::pick(
+                            format!("CYOA Downloader v{v}\n\nAlready up to date ✅"),
+                            format!("CYOA Downloader v{v}\n\nSudah versi terbaru ✅"),
+                        );
                     }
                     Err(e) => self.app_status = format!("CYOA Downloader v{v}\n\n{e}"),
                 }

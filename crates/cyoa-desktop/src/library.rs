@@ -182,7 +182,13 @@ impl LibraryPanel {
                 self.status = "Preparing local viewer…".into();
                 self.preparing = Some(rx);
             }
-            Err(e) => self.status = format!("Could not start Serve preparation: {e}"),
+            Err(e) => {
+                self.status = if crate::i18n::is_indonesian() {
+                    format!("Gagal memulai persiapan Serve: {e}")
+                } else {
+                    format!("Could not start Serve preparation: {e}")
+                }
+            }
         }
     }
 
@@ -193,7 +199,7 @@ impl LibraryPanel {
         net: impl FnOnce() -> Result<crate::net::NetRuntime, String>,
     ) -> Option<LibraryAction> {
         let mut action = self.poll();
-        let mut open = self.open;
+        let open = self.open;
         let mut serve_clicked = false;
         let mut close = false;
         let title = format!("CYOA Manager Library — {}", self.projects.len());
@@ -416,6 +422,11 @@ impl LibraryPanel {
                     });
             },
         );
+        self.open = open && !close;
+        if !self.open {
+            self.cancel.cancel();
+            return None;
+        }
         if serve_clicked {
             if !self.serve_enabled {
                 self.status = "Enable Serve in settings first.".into();
@@ -425,13 +436,6 @@ impl LibraryPanel {
                     Err(e) => self.status = e,
                 }
             }
-        }
-        if close {
-            open = false;
-        }
-        self.open = open;
-        if !self.open {
-            self.cancel.cancel();
         }
         action
     }

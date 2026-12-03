@@ -3,9 +3,8 @@
 //! `unregister_offline_viewer`). Verified against
 //! `fixtures/viewer_registry.json`.
 //!
-//! Differences: RAR members are listed with the system `tar` (decision R1);
-//! the manifest is not guarded by an inter-process lock (single writer: the
-//! GUI thread that calls this); folder packing skips symlinks/junctions.
+//! Differences: RAR members are listed with the system tar (decision R1),
+//! and folder packing skips symlinks/junctions.
 
 // Nested `if`s mirror the Python control flow.
 #![allow(clippy::collapsible_if)]
@@ -322,9 +321,7 @@ pub fn register_offline_viewer(
         fs::create_dir_all(viewers_dir).map_err(|e| e.to_string())?;
         // Serialized with removal, and the manifest is read before the
         // archive is replaced, so a rejected registration changes nothing.
-        let _registry = MANIFEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _registry = lock_registry(viewers_dir).map_err(|e| e.to_string())?;
         let mut manifest = load_manifest_for_update(viewers_dir)
             .ok_or_else(|| "viewer registry (viewers.json) is unreadable".to_owned())?;
         let same = std::path::absolute(&dest).ok() == Some(source_path.clone());
@@ -402,15 +399,26 @@ fn uuid_like() -> String {
     )
 }
 
-/// Python `unregister_offline_viewer`.
-/// Serializes viewers.json read-modify-write: a registration and a removal
-/// running at once must not save from the same snapshot.
-static MANIFEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Keep the lock on a sidecar because saving replaces viewers.json itself.
+fn lock_registry(viewers_dir: &Path) -> std::io::Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(viewers_dir.join("viewers.json.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
 
+/// Python unregister_offline_viewer.
 pub fn unregister_offline_viewer(viewers_dir: &Path, viewer_id: &str, delete_zip: bool) -> bool {
-    let _registry = MANIFEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _registry = match lock_registry(viewers_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::error!("Could not lock the viewer registry: {e}");
+            return false;
+        }
+    };
     let Some(mut manifest) = load_manifest_for_update(viewers_dir) else {
         tracing::error!("Viewer registry (viewers.json) is unreadable");
         return false;

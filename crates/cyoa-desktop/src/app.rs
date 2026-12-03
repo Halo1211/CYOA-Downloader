@@ -186,6 +186,56 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    fn desktop_values(&self) -> cyoa_storage::settings::Settings {
+        [
+            ("desktop_output_dir", self.output_dir.as_str().into()),
+            ("desktop_mode", serde_json::json!(self.mode)),
+            ("desktop_threads", self.threads.into()),
+            ("desktop_wait_time", self.wait_time.into()),
+            ("desktop_bandwidth_kbps", self.bandwidth_kbps.into()),
+            ("desktop_fonts", self.fonts.into()),
+            ("desktop_analyse_fonts", self.analyse_fonts.into()),
+            ("desktop_ytdlp", self.ytdlp.into()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+    }
+
+    fn overlay_desktop(&mut self, values: &cyoa_storage::settings::Settings) {
+        use serde_json::Value;
+        if let Some(dir) = values.get("desktop_output_dir").and_then(Value::as_str) {
+            self.output_dir = dir.to_owned();
+        }
+        if let Some(mode) = values
+            .get("desktop_mode")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        {
+            self.mode = mode;
+        }
+        if let Some(threads) = values.get("desktop_threads").and_then(Value::as_u64) {
+            self.threads = threads.clamp(1, 64) as usize;
+        }
+        if let Some(wait) = values.get("desktop_wait_time").and_then(Value::as_u64) {
+            self.wait_time = wait.min(3600);
+        }
+        if let Some(limit) = values.get("desktop_bandwidth_kbps").and_then(Value::as_f64) {
+            self.bandwidth_kbps = limit.clamp(0.0, 1_000_000.0);
+        }
+        for (key, field) in [
+            ("desktop_fonts", &mut self.fonts),
+            ("desktop_analyse_fonts", &mut self.analyse_fonts),
+            ("desktop_ytdlp", &mut self.ytdlp),
+            ("http2_enabled", &mut self.http2),
+        ] {
+            if let Some(value) = values.get(key).and_then(Value::as_bool) {
+                *field = value;
+            }
+        }
+    }
+}
+
 /// Settings-dashboard switches that change a run (Python applies them to
 /// the session immediately): deep scan, selenium, gallery-dl, itch.io and
 /// the yt-dlp cookie file.
@@ -276,13 +326,13 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
 pub fn validate_url(input: &str) -> Result<String, &'static str> {
     let t = input.trim();
     if t.is_empty() {
-        return Err(crate::i18n::tr("Enter a project URL."));
+        return Err("Enter a project URL.");
     }
     match url::Url::parse(t) {
         Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {
             Ok(t.to_owned())
         }
-        _ => Err(crate::i18n::tr("URL must start with http:// or https://")),
+        _ => Err("URL must start with http:// or https://"),
     }
 }
 
@@ -361,6 +411,7 @@ pub struct DownloaderApp {
     /// CYOA Manager toggle, persisted only in settings.json like Python.
     manager: crate::net::ManagerPrefs,
     manager_synced: crate::net::ManagerPrefs,
+    desktop_synced: cyoa_storage::settings::Settings,
     /// Last website folder output (Python `_set_last_preview_folder`).
     last_preview: Option<PathBuf>,
     /// Running local preview server (Serve).
@@ -403,9 +454,10 @@ pub struct DownloaderApp {
     /// Python `_paused` (queue paused between jobs).
     paused: bool,
     /// Background Retry Assets result.
-    retry_rx: Option<std::sync::mpsc::Receiver<String>>,
+    retry_rx: Option<std::sync::mpsc::Receiver<layout::RetryResult>>,
+    website_retry_active: bool,
     /// Failed assets reported by finished/running jobs (Reports Center).
-    asset_failures: Vec<crate::reports_panel::ResultRow>,
+    asset_failures: Vec<(JobId, crate::reports_panel::ResultRow)>,
     /// Parent token of the Retry Assets/Images/Audio operations.
     retry_cancel: tokio_util::sync::CancellationToken,
     /// Retry worker threads, joined (bounded) on exit so their yt-dlp /
@@ -506,14 +558,11 @@ impl DownloaderApp {
                 .to_owned();
         let cf_mode =
             cyoa_net::cloudflare::normalize_cloudflare_mode(&saved_str("cloudflare_mode", "auto"));
-        // settings.json wins for HTTP/2 too (the CLI's `--http2` saves there).
-        if let Some(v) = cyoa_storage::settings::SettingsStore::new(&shared_path)
-            .load()
-            .ok()
-            .and_then(|s| s.get("http2_enabled").and_then(serde_json::Value::as_bool))
-        {
-            settings.http2 = v;
+        // settings.json wins for portable preferences once they have been saved.
+        if let Ok(values) = cyoa_storage::settings::SettingsStore::new(&shared_path).load() {
+            settings.overlay_desktop(values);
         }
+        let desktop_synced = settings.desktop_values();
         let ai_enabled = cyoa_storage::settings::SettingsStore::new(&shared_path)
             .load()
             .ok()
@@ -541,6 +590,7 @@ impl DownloaderApp {
             net_cache: None,
             shared,
             manager_synced: manager.clone(),
+            desktop_synced,
             last_preview: None,
             preview: None,
             library: None,
@@ -551,10 +601,7 @@ impl DownloaderApp {
             aux: aux_windows::AuxState::default(),
             mgr_center: manager_center::ManagerCenter::default(),
             e2e: E2eState::default(),
-            ai_session: crate::ai_panel::AiSession {
-                enabled: ai_enabled,
-                key: String::new(),
-            },
+            ai_session: crate::ai_panel::AiSession::new(ai_enabled),
             updates: None,
             fn_input: String::new(),
             show_settings: false,
@@ -570,6 +617,7 @@ impl DownloaderApp {
             logo_light: None,
             paused: false,
             retry_rx: None,
+            website_retry_active: false,
             asset_failures: Vec::new(),
             retry_cancel: tokio_util::sync::CancellationToken::new(),
             retry_threads: Vec::new(),
@@ -588,15 +636,36 @@ impl DownloaderApp {
 
     fn drain_events(&mut self) {
         let Some(worker) = &self.worker else { return };
+        use std::sync::mpsc::TryRecvError;
         let mut events = Vec::new();
+        let mut disconnected = false;
         while events.len() < MAX_EVENTS_PER_FRAME {
             match worker.try_recv() {
-                Some(e) => events.push(e),
-                None => break,
+                Ok(e) => events.push(e),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
         }
         for ev in events {
             self.apply(ev);
+        }
+        if disconnected {
+            self.worker = None;
+            let jobs: Vec<_> = self
+                .jobs
+                .iter()
+                .filter(|job| matches!(job.status, Status::Queued | Status::Running { .. }))
+                .map(|job| job.id)
+                .collect();
+            for job in jobs {
+                self.apply(Event::Finished {
+                    job,
+                    result: JobResult::Failed("Download worker stopped unexpectedly.".into()),
+                });
+            }
         }
     }
 
@@ -630,46 +699,39 @@ impl DownloaderApp {
             }
             Event::Finished { job, result } => {
                 let pending = self.progress_failures.remove(&job).unwrap_or_default();
-                if !matches!(result, JobResult::Done(_)) && !pending.is_empty() {
-                    let mode = self
-                        .job_mut(job)
-                        .and_then(|j| j.mode.as_ref().ok().copied())
-                        .map(|m| crate::theme::mode_entry(m).key.to_owned())
-                        .unwrap_or_default();
-                    for name in pending {
-                        if self.asset_failures.len() >= 100_000 {
-                            break;
-                        }
-                        self.asset_failures.push(crate::reports_panel::ResultRow {
-                            result_type: "asset".into(),
-                            status: "FAIL".into(),
-                            url: name,
-                            mode: mode.clone(),
-                            filename: String::new(),
-                            error: "download failed (job did not finish)".into(),
-                        });
-                    }
-                }
-                if let JobResult::Done(s) = &result {
-                    let mode = self
-                        .job_mut(job)
-                        .and_then(|j| j.mode.as_ref().ok().copied())
-                        .map(|m| crate::theme::mode_entry(m).key.to_owned())
-                        .unwrap_or_default();
-                    for (url, error) in &s.failures {
-                        if self.asset_failures.len() >= 100_000 {
-                            break;
-                        }
-                        self.asset_failures.push(crate::reports_panel::ResultRow {
-                            result_type: "asset".into(),
-                            status: "FAIL".into(),
-                            url: url.clone(),
-                            mode: mode.clone(),
-                            filename: String::new(),
-                            error: error.clone(),
-                        });
-                    }
-                }
+                let mode = self
+                    .job_mut(job)
+                    .and_then(|j| j.mode.as_ref().ok().copied())
+                    .map(|m| crate::theme::mode_entry(m).key.to_owned())
+                    .unwrap_or_default();
+                let failures = match &result {
+                    JobResult::Done(summary) => summary.failures.clone(),
+                    _ => pending
+                        .into_iter()
+                        .map(|name| (name, "download failed (job did not finish)".to_owned()))
+                        .collect(),
+                };
+                let mut seen = std::collections::HashSet::new();
+                let capacity = 100_000usize.saturating_sub(self.asset_failures.len());
+                self.asset_failures.extend(
+                    failures
+                        .iter()
+                        .filter(|(url, _)| seen.insert(url))
+                        .take(capacity)
+                        .map(|(url, error)| {
+                            (
+                                job,
+                                crate::reports_panel::ResultRow {
+                                    result_type: "asset".into(),
+                                    status: "FAIL".into(),
+                                    url: url.clone(),
+                                    mode: mode.clone(),
+                                    filename: String::new(),
+                                    error: error.clone(),
+                                },
+                            )
+                        }),
+                );
                 // Folder website outputs become the Serve target.
                 if let JobResult::Done(s) = &result
                     && let Some(dir) = s.written.iter().map(PathBuf::from).find(|p| p.is_dir())
@@ -745,9 +807,19 @@ impl DownloaderApp {
 
     /// Python "▶ Download All": hand every pending row to the worker.
     fn download_all(&mut self) {
-        let pending: Vec<usize> = (0..self.jobs.len())
-            .filter(|&i| self.jobs[i].status == Status::Pending)
-            .collect();
+        self.download_pending(None);
+    }
+
+    fn download_pending(&mut self, checked: Option<&std::collections::HashSet<JobId>>) {
+        if self.website_retry_active {
+            self.log.push(
+                crate::i18n::tr("Wait for Retry Assets to finish before starting downloads.")
+                    .into(),
+            );
+            return;
+        }
+        let pending = self.pending_indices(checked);
+
         if pending.is_empty() {
             self.log
                 .push("Queue is empty — add a URL first.".to_owned());
@@ -759,8 +831,22 @@ impl DownloaderApp {
                 (j.id, j.url.clone(), j.filename.clone(), j.mode.clone())
             };
             let status = self.start_job(id, url, filename, mode);
+            if status == Status::Queued {
+                self.asset_failures.retain(|(job, _)| *job != id);
+            }
             self.jobs[i].status = status;
         }
+    }
+
+    fn pending_indices(&self, checked: Option<&std::collections::HashSet<JobId>>) -> Vec<usize> {
+        self.jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| {
+                job.status == Status::Pending && checked.is_none_or(|ids| ids.contains(&job.id))
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     fn start_job(
@@ -1032,7 +1118,7 @@ impl eframe::App for DownloaderApp {
                 && let Ok(net) = self.net_runtime()
             {
                 self.preflight = Some(crate::preflight_panel::PreflightPanel::start(
-                    vec!["http://127.0.0.1:9/game/".to_owned()],
+                    vec![(0, "http://127.0.0.1:9/game/".to_owned())],
                     net,
                     ui.ctx(),
                 ));
@@ -1046,6 +1132,7 @@ impl eframe::App for DownloaderApp {
             };
             shots.tick(ui.ctx(), target);
         }
+        self.poll_settings_transfer(ui.ctx());
         self.drain_events();
         self.poll_list_import();
         self.poll_retry();
@@ -1113,7 +1200,7 @@ impl eframe::App for DownloaderApp {
         }
         if let Some(mut panel) = self.preflight.take() {
             if panel.ui(ui.ctx()) {
-                self.download_all();
+                self.download_pending(Some(&panel.job_ids));
             }
             if panel.open {
                 self.preflight = Some(panel);
@@ -1134,6 +1221,19 @@ impl eframe::App for DownloaderApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        let current = self.settings.desktop_values();
+        let mut changed = current.clone();
+        changed.retain(|key, value| self.desktop_synced.get(key) != Some(value));
+        if !changed.is_empty()
+            && let Some((path, _)) = &self.shared
+        {
+            match crate::net::update_shared(path, |map| map.extend(changed)) {
+                Ok(()) => self.desktop_synced = current,
+                Err(e) => self
+                    .log
+                    .push(format!("Could not save {}: {e}", path.display())),
+            }
+        }
         if let Some((path, _)) = &self.shared
             && self.manager != self.manager_synced
         {
@@ -1148,7 +1248,7 @@ impl eframe::App for DownloaderApp {
         if let Some((path, synced)) = &mut self.shared
             && *synced != self.settings.net
         {
-            match self.settings.net.save_shared(path) {
+            match self.settings.net.save_shared(path, synced) {
                 Ok(()) => *synced = self.settings.net.clone(),
                 Err(e) => self
                     .log
@@ -1226,6 +1326,7 @@ mod tests {
             shared: None,
             manager: crate::net::ManagerPrefs::default(),
             manager_synced: crate::net::ManagerPrefs::default(),
+            desktop_synced: Default::default(),
             last_preview: None,
             preview: None,
             library: None,
@@ -1252,6 +1353,7 @@ mod tests {
             logo_light: None,
             paused: false,
             retry_rx: None,
+            website_retry_active: false,
             asset_failures: Vec::new(),
             retry_cancel: tokio_util::sync::CancellationToken::new(),
             retry_threads: Vec::new(),

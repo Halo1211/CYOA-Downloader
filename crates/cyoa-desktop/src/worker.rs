@@ -145,20 +145,14 @@ impl WorkerHandle {
         let (ev_tx, ev_rx) = sync_channel(EVENT_CAPACITY);
         let control = Arc::new(Control::default());
         let worker_control = control.clone();
+        // Return initialization failures before the handle can accept work.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
         let thread = std::thread::Builder::new()
             .name("cyoa-worker".into())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(3)
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        eprintln!("worker runtime failed: {e}");
-                        return;
-                    }
-                };
                 let link = Link {
                     events: ev_tx,
                     waker,
@@ -218,8 +212,8 @@ impl WorkerHandle {
         self.control.changed.notify_one();
     }
 
-    pub fn try_recv(&self) -> Option<Event> {
-        self.events.try_recv().ok()
+    pub fn try_recv(&self) -> Result<Event, std::sync::mpsc::TryRecvError> {
+        self.events.try_recv()
     }
 
     /// Signal shutdown (non-blocking). Running work observes cancellation.
@@ -584,7 +578,7 @@ mod tests {
     fn wait_finished(w: &WorkerHandle, job: JobId, within: Duration) -> Option<JobResult> {
         let end = Instant::now() + within;
         while Instant::now() < end {
-            while let Some(ev) = w.try_recv() {
+            while let Ok(ev) = w.try_recv() {
                 if let Event::Finished { job: j, result } = ev
                     && j == job
                 {
@@ -652,7 +646,7 @@ mod tests {
         let mut finished = std::collections::HashSet::new();
         let end = Instant::now() + Duration::from_secs(5);
         while finished.len() < 5 && Instant::now() < end {
-            while let Some(ev) = w.try_recv() {
+            while let Ok(ev) = w.try_recv() {
                 if let Event::Finished { job, .. } = ev {
                     finished.insert(job);
                 }
@@ -675,7 +669,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(300));
         let mut started = Vec::new();
-        while let Some(ev) = w.try_recv() {
+        while let Ok(ev) = w.try_recv() {
             if let Event::Started { job } = ev {
                 started.push(job);
             }
@@ -684,7 +678,7 @@ mod tests {
         w.set_paused(false);
         let end = Instant::now() + Duration::from_secs(5);
         while started.is_empty() && Instant::now() < end {
-            while let Some(ev) = w.try_recv() {
+            while let Ok(ev) = w.try_recv() {
                 if let Event::Started { job } = ev {
                     started.push(job);
                 }
@@ -758,7 +752,7 @@ mod tests {
         let mut result = None;
         let end = Instant::now() + Duration::from_secs(60);
         while result.is_none() && Instant::now() < end {
-            while let Some(ev) = w.try_recv() {
+            while let Ok(ev) = w.try_recv() {
                 match ev {
                     Event::Progress { job: 7, .. } => saw_progress = true,
                     Event::Finished { job: 7, result: r } => result = Some(r),

@@ -502,6 +502,51 @@ async fn fetch_linked_original(ctx: &FetchCtx, original: &str) -> Option<(Bytes,
 
 /// Fetch a direct HTTP asset with bounded retries, cancellation, cache, and SSRF screening.
 pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
+    let first = fetch_one_direct(ctx, asset_path).await;
+    if first.data.is_some() || ctx.cancel.is_cancelled() {
+        return first;
+    }
+    // An image-search proxy link (DuckDuckGo `iu/?u=`, Google `imgres`) that
+    // failed in any way (gone, HTML page, blocked) still names the original.
+    let wrapper = crate::fetch_plan::resolve_asset_url(asset_path, &ctx.base_url);
+    let Some(original) = proxied_image_original(&wrapper) else {
+        return first;
+    };
+    if crate::fetch_plan::ssrf_block_cross_origin(&original, &ctx.base_url, false, |host| {
+        host_is_internal(host) || (ctx.resolver)(host).iter().copied().any(ip_is_internal)
+    }) {
+        return first;
+    }
+    let Some((data, linked_mime)) = fetch_linked_original(ctx, &original).await else {
+        return first;
+    };
+    let mime = if linked_mime.is_empty() {
+        guess_mime_from_url(&original)
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        linked_mime
+    };
+    // Only an image (or one whose URL says image) replaces the proxy link.
+    let is_image = mime.starts_with("image/")
+        || (mime.is_empty() || mime == "application/octet-stream")
+            && guess_mime_from_url(&original).is_some_and(|m| m.starts_with("image/"));
+    if !is_image {
+        return first;
+    }
+    let mime = if mime.starts_with("image/") {
+        mime
+    } else {
+        guess_mime_from_url(&original)
+            .unwrap_or("image/jpeg")
+            .to_owned()
+    };
+    tracing::info!("  [Image proxy] Downloaded the original: {original}");
+    let payload = spool(ctx, data).await;
+    outcome(asset_path, Some(payload), &mime, &original, "")
+}
+
+async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
     let mut asset_url = crate::fetch_plan::resolve_asset_url(asset_path, &ctx.base_url);
     let mut discord_refresh_tried = false;
     let mut deviantart_refresh_tried = false;
@@ -712,6 +757,12 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             // go straight to the browser fallback below.
             Err(error @ cyoa_net::client::FetchError::CloudflareChallenge) => {
                 last_error = error.to_string();
+                // A pending browser-cookie retry (after an auth failure) may
+                // still get through; jump to it instead of giving up.
+                if authentication_failed && !cookie_session_tried && attempt_limit > 2 {
+                    next_attempt = next_attempt.max(2);
+                    continue;
+                }
                 break;
             }
             Err(error) => {
@@ -870,8 +921,19 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .map(|value| value.split(';').next().unwrap_or_default().trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
+            // `type/subtype` token characters only: the MIME ends up inside
+            // a JSON `data:` string, so a quoted or malformed value is
+            // replaced by the URL's guess.
+            .filter(|value| {
+                value.split_once('/').is_some_and(|(t, s)| {
+                    !t.is_empty()
+                        && !s.is_empty()
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/+-.".contains(&b))
+                })
+            })
+            .map(str::to_ascii_lowercase)
             .or_else(|| guess_mime_from_url(&asset_url).map(str::to_owned))
             .unwrap_or_else(|| "application/octet-stream".to_owned());
         // A MediaWiki `File:` HTML page is read in memory (bounded by
@@ -984,26 +1046,6 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
         );
         let payload = spool(ctx, data).await;
         return outcome(asset_path, Some(payload), &mime, &asset_url, "");
-    }
-    // An image-search proxy link (DuckDuckGo `iu/?u=`, Google `imgres`)
-    // that no longer answers still names the original image.
-    if !ctx.cancel.is_cancelled()
-        && let Some(original) = proxied_image_original(&asset_url)
-        && !crate::fetch_plan::ssrf_block_cross_origin(&original, &ctx.base_url, false, |host| {
-            host_is_internal(host) || (ctx.resolver)(host).iter().copied().any(ip_is_internal)
-        })
-        && let Some((data, linked_mime)) = fetch_linked_original(ctx, &original).await
-    {
-        tracing::info!("  [Image proxy] Downloaded the original: {original}");
-        let mime = if linked_mime.is_empty() {
-            guess_mime_from_url(&original)
-                .unwrap_or("application/octet-stream")
-                .to_owned()
-        } else {
-            linked_mime
-        };
-        let payload = spool(ctx, data).await;
-        return outcome(asset_path, Some(payload), &mime, &original, "");
     }
     tracing::error!("All retries failed: {asset_url}");
     outcome(asset_path, None, "", &asset_url, last_error)

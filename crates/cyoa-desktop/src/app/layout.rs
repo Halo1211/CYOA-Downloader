@@ -49,15 +49,28 @@ const CF_MODES: &[(&str, &str)] = &[
     ("FlareSolverr", "flaresolverr"),
 ];
 
+pub(crate) enum RetryResult {
+    Assets(Result<cyoa_engine::website_recovery::WebsiteRecoverySummary, String>),
+    Audio(Result<(usize, usize), String>),
+    Images(String),
+}
+
 fn status_text(job: &Job) -> String {
+    use crate::i18n::{pick, tr};
     match &job.status {
-        Status::Pending => "Pending".to_owned(),
-        Status::Queued => "Queued".to_owned(),
-        Status::Running { done, total } => format!("Running {done}/{total}"),
-        Status::Done { failed_assets: 0 } => "Done".to_owned(),
-        Status::Done { failed_assets } => format!("Done ({failed_assets} failed)"),
-        Status::Failed(e) => format!("Failed: {e}"),
-        Status::Cancelled => "Cancelled".to_owned(),
+        Status::Pending => tr("Pending").to_owned(),
+        Status::Queued => tr("Queued").to_owned(),
+        Status::Running { done, total } => pick(
+            format!("Running {done}/{total}"),
+            format!("Berjalan {done}/{total}"),
+        ),
+        Status::Done { failed_assets: 0 } => tr("Done").to_owned(),
+        Status::Done { failed_assets } => pick(
+            format!("Done ({failed_assets} failed)"),
+            format!("Selesai ({failed_assets} gagal)"),
+        ),
+        Status::Failed(e) => pick(format!("Failed: {e}"), format!("Gagal: {e}")),
+        Status::Cancelled => tr("Cancelled").to_owned(),
     }
 }
 
@@ -388,7 +401,7 @@ impl DownloaderApp {
         if let Some(e) = self.url_error {
             ui.horizontal(|ui| {
                 ui.add_space(72.0);
-                ui.colored_label(p.danger_fg, e);
+                ui.colored_label(p.danger_fg, tr(e));
             });
         }
         // Row 1: numerics, proxy, DNS.
@@ -811,7 +824,7 @@ impl DownloaderApp {
                 bold(tr("▶  Download All"), 11.0).color(Color32::WHITE),
                 p.accent,
                 vec2(126.0, h),
-                true,
+                !self.website_retry_active,
             )
             .clicked()
             {
@@ -907,7 +920,11 @@ impl DownloaderApp {
             })
             .clicked()
             {
-                // No website downloaded this session: let the user pick one.
+                // No website downloaded this session (or it was moved or
+                // deleted since): let the user pick one.
+                if self.last_preview.as_ref().is_some_and(|p| !p.is_dir()) {
+                    self.last_preview = None;
+                }
                 if self.last_preview.is_none() {
                     let start = std::path::PathBuf::from(&self.settings.output_dir);
                     if let Some(dir) = rfd::FileDialog::new().set_directory(start).pick_folder() {
@@ -929,7 +946,11 @@ impl DownloaderApp {
             .clicked()
                 && let Err(e) = open_path(std::path::Path::new(&self.settings.output_dir))
             {
-                self.log.push(format!("Could not open folder: {e}"));
+                self.log.push(if crate::i18n::is_indonesian() {
+                    format!("Gagal membuka folder: {e}")
+                } else {
+                    format!("Could not open folder: {e}")
+                });
             }
         });
         ui.add_space(10.0);
@@ -1027,13 +1048,13 @@ impl DownloaderApp {
     fn progress_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = run_stats(&self.jobs);
         let running = self.running_job().is_some();
-        let state = if self.paused {
+        let state = crate::i18n::tr(if self.paused {
             "PAUSED"
         } else if running {
             "RUNNING"
         } else {
             "IDLE"
-        };
+        });
         ui.horizontal(|ui| {
             ui.label(
                 bold(
@@ -1278,6 +1299,14 @@ impl DownloaderApp {
     /// Python `_retry_failed`: website recovery when the output folder has
     /// work, else re-run failed queue rows, else the "nothing found" notice.
     fn retry_assets(&mut self, ctx: &egui::Context) {
+        if self.retry_rx.is_some()
+            || self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.status, Status::Queued | Status::Running { .. }))
+        {
+            return;
+        }
         // Child of the app-wide retry token: Cancel and shutdown stop it.
         let retry_cancel = self.retry_cancel.child_token();
         let outdir = std::path::PathBuf::from(&self.settings.output_dir);
@@ -1285,7 +1314,10 @@ impl DownloaderApp {
             let net = match self.net_runtime() {
                 Ok(n) => n,
                 Err(e) => {
-                    self.log.push(format!("Retry Assets gagal: {e}"));
+                    self.log.push(crate::i18n::pick(
+                        format!("Retry Assets failed: {e}"),
+                        format!("Retry Assets gagal: {e}"),
+                    ));
                     return;
                 }
             };
@@ -1298,7 +1330,7 @@ impl DownloaderApp {
             let spawned = std::thread::Builder::new()
                 .name("retry-assets".into())
                 .spawn(move || {
-                    let message = (|| -> Result<String, String> {
+                    let result = (|| {
                         let rt = tokio::runtime::Builder::new_multi_thread()
                             .worker_threads(2)
                             .enable_all()
@@ -1324,20 +1356,18 @@ impl DownloaderApp {
                             &cancel,
                         )?;
                         rt.shutdown_timeout(std::time::Duration::from_secs(1));
-                        Ok(format!(
-                            "Retry Assets selesai: {}/{} aset pulih, {} route option baru.",
-                            s.recovered_assets, s.discovered_assets, s.new_routes
-                        ))
-                    })()
-                    .unwrap_or_else(|e| format!("Retry Assets gagal: {e}"));
-                    tracing::info!("[Retry Assets] {message}");
-                    let _ = tx.send(message);
+                        Ok(s)
+                    })();
+                    let _ = tx.send(RetryResult::Assets(result));
                     ctx.request_repaint();
                 });
             if let Ok(handle) = spawned {
                 self.retry_threads.retain(|h| !h.is_finished());
                 self.retry_threads.push(handle);
                 self.retry_rx = Some(rx);
+                self.website_retry_active = true;
+            } else if let Err(e) = spawned {
+                self.log.push(format!("Could not start Retry Assets: {e}"));
             }
             return;
         }
@@ -1365,9 +1395,15 @@ impl DownloaderApp {
         for &i in &failed {
             self.jobs[i].status = Status::Pending;
         }
-        let line = format!(
-            "[Retry] {} item gagal di-reset — memulai ulang download",
-            failed.len()
+        let line = crate::i18n::pick(
+            format!(
+                "[Retry] {} failed item(s) reset — restarting the download",
+                failed.len()
+            ),
+            format!(
+                "[Retry] {} item gagal di-reset — memulai ulang download",
+                failed.len()
+            ),
         );
         tracing::info!("{line}");
         self.log.push(line);
@@ -1429,10 +1465,17 @@ impl DownloaderApp {
                 });
             return;
         }
-        let line = format!(
-            "[Retry Images] {} gambar gagal, {} project JSON ditemukan.",
-            urls.len(),
-            json_files.len()
+        let line = crate::i18n::pick(
+            format!(
+                "[Retry Images] {} failed image(s), {} project JSON file(s) found.",
+                urls.len(),
+                json_files.len()
+            ),
+            format!(
+                "[Retry Images] {} gambar gagal, {} project JSON ditemukan.",
+                urls.len(),
+                json_files.len()
+            ),
         );
         tracing::info!("{line}");
         self.log.push(line);
@@ -1475,13 +1518,16 @@ impl DownloaderApp {
                     ));
                     rt.shutdown_timeout(std::time::Duration::from_secs(1));
                     Ok(if n > 0 {
-                        format!("[Retry Images] Done — {n} gambar berhasil di-embed.")
+                        crate::i18n::pick(
+                            format!("[Retry Images] Done — {n} image(s) embedded."),
+                            format!("[Retry Images] Selesai — {n} gambar berhasil di-embed."),
+                        )
                     } else {
                         "[Retry Images] No images were successfully downloaded.".to_owned()
                     })
                 })()
                 .unwrap_or_else(|e| format!("[Retry Images] {e}"));
-                let _ = tx.send(message);
+                let _ = tx.send(RetryResult::Images(message));
                 ctx.request_repaint();
             });
         if let Ok(handle) = spawned {
@@ -1506,6 +1552,7 @@ impl DownloaderApp {
             self.log.push("No YouTube URLs to retry.".to_owned());
             return;
         }
+        let net = self.settings.net.clone();
         let total = entries
             .iter()
             .map(|(u, _)| u.as_str())
@@ -1530,19 +1577,29 @@ impl DownloaderApp {
         let spawned = std::thread::Builder::new()
             .name("retry-audio".into())
             .spawn(move || {
-                let groups = cyoa_engine::audio_retry::group_entries(&out, &entries);
-                let cfg = cyoa_engine::audio::AudioConfig {
-                    enabled: true,
-                    explicit_cookies: cookies,
-                    browser_cookies: true,
-                };
-                let (ok, _) = cyoa_engine::audio_retry::retry_audio_groups(
-                    &groups,
-                    &cfg,
-                    &cyoa_engine::audio::YtDlpExe::default(),
-                    &retry_cancel,
-                );
-                let _ = tx.send(format!("Retry YT audio selesai: {ok}/{total} berhasil"));
+                let result = (|| {
+                    let ytdlp = cyoa_engine::audio::YtDlpExe {
+                        vpn: net.build()?.vpn,
+                        ..Default::default()
+                    };
+                    if !ytdlp.vpn_satisfied() {
+                        return Err("Required VPN interface is not active.".into());
+                    }
+                    let groups = cyoa_engine::audio_retry::group_entries(&out, &entries);
+                    let cfg = cyoa_engine::audio::AudioConfig {
+                        enabled: true,
+                        explicit_cookies: cookies,
+                        browser_cookies: true,
+                    };
+                    let (ok, _) = cyoa_engine::audio_retry::retry_audio_groups(
+                        &groups,
+                        &cfg,
+                        &ytdlp,
+                        &retry_cancel,
+                    );
+                    Ok((ok, total))
+                })();
+                let _ = tx.send(RetryResult::Audio(result));
                 ctx.request_repaint();
             });
         if let Ok(handle) = spawned {
@@ -1554,7 +1611,8 @@ impl DownloaderApp {
 
     /// Python `_preview_queue`.
     fn open_preflight(&mut self, ctx: &egui::Context) {
-        if self.jobs.is_empty() {
+        let pending = self.pending_indices(None);
+        if pending.is_empty() {
             let _ = std::thread::Builder::new()
                 .name("preflight-info".into())
                 .spawn(|| {
@@ -1568,7 +1626,13 @@ impl DownloaderApp {
         }
         match self.net_runtime() {
             Ok(net) => {
-                let urls = self.jobs.iter().map(|j| j.url.clone()).collect();
+                let urls = pending
+                    .into_iter()
+                    .map(|index| {
+                        let job = &self.jobs[index];
+                        (job.id, job.url.clone())
+                    })
+                    .collect();
                 self.preflight = Some(crate::preflight_panel::PreflightPanel::start(
                     urls, net, ctx,
                 ));
@@ -1604,7 +1668,7 @@ impl DownloaderApp {
                 })
             })
             .collect();
-        rows.extend(self.asset_failures.iter().cloned());
+        rows.extend(self.asset_failures.iter().map(|(_, row)| row.clone()));
         if rows.is_empty() {
             let _ = std::thread::Builder::new()
                 .name("reports-info".into())
@@ -1619,17 +1683,90 @@ impl DownloaderApp {
         self.reports = Some(crate::reports_panel::ReportsPanel::new(rows));
     }
 
-    /// Finish a background Retry Assets run.
-    pub(super) fn poll_retry(&mut self) {
-        let Some(rx) = &self.retry_rx else { return };
-        match rx.try_recv() {
-            Ok(message) => {
-                self.retry_rx = None;
-                self.log.push(message);
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.retry_rx = None,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    fn reconcile_recovered_assets(
+        &mut self,
+        summary: &cyoa_engine::website_recovery::WebsiteRecoverySummary,
+    ) {
+        if summary.recovered_by_folder.is_empty() {
+            return;
         }
+        let recovered: std::collections::HashMap<_, _> = self
+            .jobs
+            .iter()
+            .filter_map(|job| {
+                let urls = job
+                    .written
+                    .iter()
+                    .filter_map(|path| path.canonicalize().ok())
+                    .find_map(|path| summary.recovered_by_folder.get(&path))?;
+                Some((job.id, urls))
+            })
+            .collect();
+        let mut removed = std::collections::HashMap::<_, usize>::new();
+        self.asset_failures.retain(|(job, row)| {
+            let resolved = recovered
+                .get(job)
+                .is_some_and(|urls| urls.contains(&row.url));
+            if resolved {
+                *removed.entry(*job).or_default() += 1;
+            }
+            !resolved
+        });
+        for job in &mut self.jobs {
+            if let Status::Done { failed_assets } = &mut job.status
+                && let Some(count) = removed.get(&job.id)
+            {
+                *failed_assets = failed_assets.saturating_sub(*count);
+            }
+        }
+    }
+
+    /// Collect a retry result on the UI thread.
+    pub(super) fn poll_retry(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.retry_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.retry_rx = None;
+                self.website_retry_active = false;
+                self.log.push(tr("Retry stopped unexpectedly.").into());
+                return;
+            }
+        };
+        self.retry_rx = None;
+        self.website_retry_active = false;
+        let message = match result {
+            RetryResult::Assets(Ok(summary)) => {
+                self.reconcile_recovered_assets(&summary);
+                let status = tr(if summary.cancelled {
+                    "Retry Assets cancelled"
+                } else {
+                    "Retry Assets done"
+                });
+                let recovered = summary.recovered_assets;
+                let total = summary.discovered_assets;
+                let routes = summary.new_routes;
+                crate::i18n::pick(
+                    format!(
+                        "{status}: {recovered}/{total} asset(s) recovered, {routes} new route option(s)."
+                    ),
+                    format!("{status}: {recovered}/{total} aset pulih, {routes} opsi rute baru."),
+                )
+            }
+            RetryResult::Assets(Err(e)) => format!("{}: {e}", tr("Retry Assets failed")),
+            RetryResult::Audio(Ok((ok, total))) => crate::i18n::pick(
+                format!("Retry YT audio done: {ok}/{total} succeeded"),
+                format!("Percobaan ulang audio YT selesai: {ok}/{total} berhasil"),
+            ),
+            RetryResult::Audio(Err(e)) => {
+                format!("{}: {}", tr("Retry Audio failed"), crate::i18n::trd(&e))
+            }
+            RetryResult::Images(message) => message,
+        };
+        tracing::info!("{message}");
+        self.log.push(message);
     }
 
     pub(super) fn open_library(&mut self, ctx: &egui::Context) {

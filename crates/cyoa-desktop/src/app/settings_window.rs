@@ -33,6 +33,38 @@ const PAGE_TEXT: &[(&str, &str)] = &[
 pub(crate) const SETTINGS_VIEWPORT: &str = "settings_maintenance";
 
 impl DownloaderApp {
+    pub(super) fn poll_settings_transfer(&mut self, ctx: &egui::Context) {
+        let Some(input) = self.dash.poll_settings_import() else {
+            return;
+        };
+        let Some((path, baseline)) = &mut self.shared else {
+            return;
+        };
+        // Apply on the UI thread so autosave cannot interleave with the import.
+        let mut store = cyoa_storage::settings::SettingsStore::new(&*path);
+        let (ok, status) = cyoa_storage::settings::import_settings_file(&mut store, &input);
+        if ok {
+            let values = store.values();
+            self.settings.net.overlay_python(values);
+            *baseline = self.settings.net.clone();
+            self.net_cache = None;
+            self.settings.overlay_desktop(values);
+            self.desktop_synced = self.settings.desktop_values();
+            self.manager = crate::net::ManagerPrefs::from_python(values);
+            self.manager_synced = self.manager.clone();
+            self.ai_session.enabled = values
+                .get("ai_enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            self.ai_panel = None;
+            self.dash.invalidate_network_draft();
+            if self.show_settings {
+                self.dash.reload(path, ctx);
+            }
+        }
+        self.dash.status = status;
+    }
+
     pub(super) fn settings_viewport(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             self.dash.closed();
@@ -59,6 +91,7 @@ impl DownloaderApp {
             .with_min_inner_size([820.0, 580.0]);
         let mut close = false;
         let mut new_pref = None;
+        let mut transfer = None;
         ctx.show_viewport_immediate(id, builder, |ui, _class| {
             let vctx = ui.ctx().clone();
             if vctx.input(|i| i.viewport().close_requested()) {
@@ -147,7 +180,11 @@ impl DownloaderApp {
                                 self.dash.page = 0;
                                 self.dash.status.clear();
                             }
-                            None => self.dash.status = format!("No setting matched ‘{query}’."),
+                            None => self.dash.status = if crate::i18n::is_indonesian() {
+                                format!("Tidak ada pengaturan yang cocok dengan ‘{query}’.")
+                            } else {
+                                format!("No setting matched ‘{query}’.")
+                            },
                         }
                     }
                     ui.add_space(14.0);
@@ -215,12 +252,12 @@ impl DownloaderApp {
                                 1 => self.dash.network_card(ui, &mut self.settings.net),
                                 2 => {
                                     if let Some(ai) = &mut self.ai_panel {
-                                        ai.inline(ui, &vctx);
+                                        ai.inline(ui, &vctx, &self.settings.net);
                                         if let Some(s) = ai.updated.take() {
                                             self.ai_session = s;
                                         }
                                     }
-                                    self.dash.integration_cards(ui, &path, &vctx);
+                                    self.dash.integration_cards(ui, &path, &vctx, &self.settings.net);
                                     crate::settings_dashboard::boxed(
                                         ui,
                                         "LIB",
@@ -235,11 +272,18 @@ impl DownloaderApp {
                                         v.inline(ui, &vctx);
                                     }
                                 }
-                                _ => self.dash.maintenance_cards(ui, &path, &vctx, &self.settings.net),
+                                _ => transfer = self.dash.maintenance_cards(ui, &path, &vctx, &self.settings.net),
                             }
                         });
                 });
         });
+        if let Some(export) = transfer {
+            let mut values = self.settings.desktop_values();
+            self.settings.net.write_python(&mut values);
+            self.manager.write_python(&mut values);
+            values.insert("http2_enabled".into(), self.settings.http2.into());
+            self.dash.start_file_job(&path, export, ctx, values);
+        }
         if let Some(v) = new_pref {
             self.auto_pref = v.to_owned();
             self.save_shared_key("auto_detect_output", v.into());

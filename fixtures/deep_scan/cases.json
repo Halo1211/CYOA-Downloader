@@ -75,7 +75,6 @@
   {
     "json": "{\"custom\": \"https://cdn.x/pic.svg\", \"custom2\": \"https://cdn.x/song.flac\", \"c3\": \"https://cdn.x/page.html\", \"rel\": \"images/hero.png?x=1\", \"rel2\": \"audio/theme.m4a\", \"rel3\": \"#a/b.png\", \"rel4\": \"javascript:x/y.png\", \"prose\": \"see images/a.png https://cdn.x/real.png\"}",
     "images": [
-      "https://cdn.x/page.html",
       "https://cdn.x/pic.svg",
       "https://cdn.x/real.png",
       "https://cdn.x/song.flac",

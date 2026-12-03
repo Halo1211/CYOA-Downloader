@@ -283,7 +283,17 @@ fn handle(
         .filter(|(k, _)| k.trim().eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.trim())
         .collect();
-    let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    // `Range: bytes=a-b` (media seeking); several ranges are served whole.
+    let range_header: Option<String> = lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("range"))
+        .map(|(_, v)| v.trim().to_owned());
+    let mut allowed = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    // Browsers leave the default port out of `Host`.
+    if port == 80 {
+        allowed.extend(["127.0.0.1".to_owned(), "localhost".to_owned()]);
+    }
     if hosts.len() != 1 || !allowed.iter().any(|a| a.eq_ignore_ascii_case(hosts[0])) {
         return respond(stream, 400, "Bad Request", "text/plain", b"", false, &[]);
     }
@@ -349,7 +359,7 @@ fn handle(
     };
     // Control characters (header injection via the redirect) and drive or
     // stream syntax (`C:`, `a:b`) are never valid in a preview path.
-    if decoded.chars().any(|c| c.is_control() || c == ':')
+    if decoded.chars().any(|c| c.is_ascii_control() || c == ':')
         || decoded.contains('\\')
         || decoded.split('/').any(|s| s == "." || s == "..")
     {
@@ -418,6 +428,11 @@ fn handle(
         Err(_) => return not_found(stream, head),
     };
     if metadata.is_dir() {
+        // A linked directory outside the root must look like any missing
+        // path, not answer with a redirect.
+        if !path.canonicalize().is_ok_and(|c| c.starts_with(root)) {
+            return not_found(stream, head);
+        }
         if !trailing {
             // Python SimpleHTTPRequestHandler: the raw (still encoded) path.
             let query = target.find('?').map(|i| &target[i..]).unwrap_or("");
@@ -464,9 +479,38 @@ fn handle(
             Err(_) => return not_found(stream, head),
         }
     }
-    write_headers(&mut stream, 200, "OK", mime, len, headers)?;
+    let mut range_extra: Vec<(&str, String)> = Vec::new();
+    let (status, reason, start, count) = match range_header.as_deref().map(|r| parse_range(r, len))
+    {
+        Some(Some(Ok((a, b)))) => {
+            range_extra.push(("Content-Range", format!("bytes {a}-{b}/{len}")));
+            (206, "Partial Content", a, b - a + 1)
+        }
+        Some(Some(Err(()))) => {
+            let unsatisfied = format!("bytes */{len}");
+            return respond(
+                stream,
+                416,
+                "Range Not Satisfiable",
+                "text/plain",
+                b"",
+                head,
+                &[("Content-Range", unsatisfied.as_str())],
+            );
+        }
+        _ => (200, "OK", 0, len),
+    };
+    let mut all_headers: Vec<(&str, &str)> = headers.to_vec();
+    all_headers.push(("Accept-Ranges", "bytes"));
+    for (k, v) in &range_extra {
+        all_headers.push((k, v.as_str()));
+    }
+    write_headers(&mut stream, status, reason, mime, count, &all_headers)?;
     if !head {
-        let mut file = file.take(len);
+        if start > 0 {
+            file.seek(io::SeekFrom::Start(start))?;
+        }
+        let mut file = file.take(count);
         let mut chunk = [0u8; 64 * 1024];
         loop {
             match file.read(&mut chunk) {
@@ -489,6 +533,36 @@ fn handle(
 }
 
 const HTML_INJECTION_CAP: u64 = 32 * 1024 * 1024;
+
+/// One `bytes=` range against a file of `len` bytes: `None` when the header
+/// is absent, malformed or lists several ranges (the whole file is sent),
+/// `Some(Err)` when it cannot be satisfied (416), else the inclusive span.
+fn parse_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = value.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        // Suffix: the last `b` bytes.
+        let n: u64 = b.parse().ok()?;
+        if n == 0 || len == 0 {
+            return Some(Err(()));
+        }
+        return Some(Ok((len.saturating_sub(n), len - 1)));
+    }
+    let start: u64 = a.parse().ok()?;
+    let end: u64 = if b.is_empty() {
+        len.saturating_sub(1)
+    } else {
+        b.parse().ok()?
+    };
+    if start >= len || end < start {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.min(len - 1))))
+}
 
 fn open_preview_file(path: PathBuf, root: &Path) -> io::Result<(File, PathBuf)> {
     let canonical = path.canonicalize()?;
@@ -660,7 +734,7 @@ fn content_type(path: &Path) -> &'static str {
     {
         "html" | "htm" => "text/html",
         "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
+        "js" | "mjs" | "cjs" => "text/javascript",
         "json" => "application/json",
         "txt" => "text/plain",
         "png" => "image/png",
@@ -856,6 +930,17 @@ fn write_headers(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_ranges() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(parse_range("bytes=900-", 1000), Some(Ok((900, 999))));
+        assert_eq!(parse_range("bytes=-100", 1000), Some(Ok((900, 999))));
+        assert_eq!(parse_range("bytes=0-5000", 1000), Some(Ok((0, 999))));
+        assert_eq!(parse_range("bytes=1000-", 1000), Some(Err(())));
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+    }
 
     #[test]
     fn tools_not_injected_inside_script_string() {

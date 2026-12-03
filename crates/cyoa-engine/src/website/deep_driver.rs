@@ -443,6 +443,37 @@ impl State {
         out
     }
 
+    /// A 404 for a path guessed from script text that cannot be a file of
+    /// its own: a glued suffix (`-corrupted.webp`), or a cache-busted
+    /// `nodes/list.json?time=` whose file was saved one folder deeper
+    /// (`dist/nodes/list.json`).
+    fn guess_is_noise(&self, url: &str, rel: &str, base: &str) -> bool {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if name.starts_with(['-', '_']) {
+            return true;
+        }
+        if !url.contains('?') {
+            return false;
+        }
+        // `"…?time=" + Date.now()` cut at the concatenation: the request URL
+        // is assembled at runtime, so this exact string is never fetched.
+        if url.ends_with('=') {
+            return true;
+        }
+        let base = format!("{}/", base.trim_end_matches('/'));
+        let plain = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_owned();
+        let Some(rel) = plain(url).strip_prefix(base.as_str()).map(str::to_owned) else {
+            return false;
+        };
+        let tail = format!("/{rel}");
+        self.downloaded.keys().any(|k| {
+            plain(k)
+                .strip_prefix(base.as_str())
+                .and_then(|kr| kr.strip_suffix(tail.as_str()).map(str::to_owned))
+                .is_some_and(|seg| !seg.is_empty() && !seg.contains('/'))
+        })
+    }
+
     fn record_failure(&mut self, url: &str, rel: &str, error: &str) {
         if !self.failed_keys.insert((url.to_owned(), error.to_owned())) {
             return;
@@ -626,7 +657,7 @@ impl DeepScan<'_> {
                 &format!("{}/", self.base_url.trim_end_matches('/')),
                 &inferred,
             ));
-            if !st.known.contains(&c) && !st.disk_files.contains(&inferred) {
+            if !st.known.contains(&c) && !st.disk_files.contains(inferred.trim_start_matches('/')) {
                 st.candidate_sources
                     .entry(c.clone())
                     .or_default()
@@ -927,6 +958,11 @@ impl DeepScan<'_> {
                         continue;
                     }
                     let rel = deep_scan_url_to_local(&f.url, self.base_url, None);
+                    if matches!(f.status, 404 | 410)
+                        && st.guess_is_noise(&f.url, &rel, self.base_url)
+                    {
+                        continue;
+                    }
                     st.record_failure(&f.url, &rel, &http_error(f.status));
                 }
             }

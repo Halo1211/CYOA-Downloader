@@ -288,19 +288,16 @@ impl DownloaderApp {
             }
             "save_db" => {
                 let val = self.mgr_center.db_text.trim().to_owned();
-                if !val.is_empty() {
-                    self.manager.db_path = val.clone();
-                }
-                let ok = !val.is_empty() && Path::new(&val).exists();
-                mc_status(
-                    &mut self.mgr_center,
-                    if ok {
-                        "DB path saved.".into()
-                    } else {
-                        "DB path saved, but file was not found.".into()
-                    },
-                    Some(ok),
-                );
+                self.manager.db_path = val.clone();
+                let resolved = resolve_db(&val);
+                let ok = resolved.is_some();
+                let message = match (val.is_empty(), resolved) {
+                    (true, Some(path)) => format!("Auto-detected library DB: {}", path.display()),
+                    (true, None) => "Auto-detect enabled. No library database found.".into(),
+                    (false, Some(path)) => format!("Library DB saved: {}", path.display()),
+                    (false, None) => "DB path saved, but file was not found.".into(),
+                };
+                mc_status(&mut self.mgr_center, message, Some(ok));
             }
             "browse" => *browse_library = true,
             "manual" => {
@@ -489,7 +486,13 @@ impl DownloaderApp {
                 }
                 mc_status(
                     &mut self.mgr_center,
-                    format!("Export done: {added} added, {skipped} existing, {failed} failed."),
+                    if crate::i18n::is_indonesian() {
+                        format!(
+                            "Ekspor selesai: {added} ditambahkan, {skipped} sudah ada, {failed} gagal."
+                        )
+                    } else {
+                        format!("Export done: {added} added, {skipped} existing, {failed} failed.")
+                    },
                     Some(failed == 0),
                 );
             }

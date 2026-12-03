@@ -49,6 +49,11 @@ fn lookup(en: &str) -> Option<&'static str> {
     .copied()
 }
 
+/// The English or Indonesian variant of a message built at runtime.
+pub fn pick<T>(en: T, id: T) -> T {
+    if is_indonesian() { id } else { en }
+}
+
 /// Translate an English GUI string (identity in English mode).
 pub fn tr(en: &'static str) -> &'static str {
     trd(en)

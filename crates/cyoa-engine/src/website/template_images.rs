@@ -125,7 +125,9 @@ impl TemplateImageIndex {
         }
     }
 
-    /// Site-relative paths; empty unless a template and matching values exist.
+    /// Paths relative to the page, or origin-absolute (`/images/a.webp`)
+    /// when the template starts at the site root; empty unless a template
+    /// and matching values exist.
     pub fn paths(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut all: Vec<(String, &String, &BTreeSet<String>)> = self
@@ -140,14 +142,34 @@ impl TemplateImageIndex {
             }
         }
         for (prefix, sfx, names) in all {
+            // `${state}.webp` at the site root pairs every short string
+            // (`"corrupted"`, `"-corrupted"`) with the extension: a template
+            // without a folder or file prefix is too loose to guess from.
+            if prefix
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .is_empty()
+            {
+                continue;
+            }
             for name in names {
                 for v in self.values.get(name).into_iter().flatten() {
                     // A value that already names a file is not a stem.
                     if v.rsplit('/').next().is_some_and(|s| s.contains('.')) {
                         continue;
                     }
+                    // A glued suffix (`"-corrupted"`) is part of a name, not one.
+                    if v.starts_with(['-', '_', ' ']) {
+                        continue;
+                    }
                     let p = format!("{}{v}{sfx}", prefix.trim_start_matches("./"));
-                    out.insert(p.trim_start_matches('/').to_string());
+                    // `/images/` names the origin root, not the page folder.
+                    let p = if p.starts_with('/') {
+                        format!("/{}", p.trim_start_matches('/'))
+                    } else {
+                        p
+                    };
+                    out.insert(p);
                     if out.len() >= MAX_PATHS {
                         return out;
                     }
@@ -160,6 +182,13 @@ impl TemplateImageIndex {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn root_template_stays_origin_absolute() {
+        let mut idx = TemplateImageIndex::default();
+        idx.add_source(r#"img.src = `/images/${face}.webp`; var a = { face: "A" };"#);
+        assert!(idx.paths().contains("/images/A.webp"), "{:?}", idx.paths());
+    }
+
     use super::*;
 
     #[test]

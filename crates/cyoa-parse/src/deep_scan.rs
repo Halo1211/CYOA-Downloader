@@ -68,7 +68,9 @@ static EMBEDDED_YT_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 static MD_IMG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)!\[[^\]]*\]\(([^)]+\.(?:png|jpg|jpeg|webp|gif|svg|avif))\)").ok()
+    // A cache-busting query is allowed: `![c](img/cover.png?v=2)`.
+    Regex::new(r"(?i)!\[[^\]]*\]\(([^)\s]+\.(?:png|jpg|jpeg|webp|gif|svg|avif)(?:[?#][^)\s]*)?)\)")
+        .ok()
 });
 static CSS_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(

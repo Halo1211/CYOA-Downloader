@@ -364,6 +364,12 @@ pub fn detect_html_runtime_family(html: &str) -> (String, String) {
     }
     (String::new(), String::new())
 }
+/// The registered viewer's archive is still on disk (it may have been moved
+/// or deleted after registration).
+fn archive_present(dir: &Path, meta: &Map<String, Value>) -> bool {
+    let name = safe_viewer_archive_name(&Value::String(field(meta, "zip_filename")));
+    !name.is_empty() && dir.join(name).is_file()
+}
 fn zip_names(dir: &Path, meta: &Map<String, Value>) -> Option<Vec<String>> {
     let name = safe_viewer_archive_name(&Value::String(field(meta, "zip_filename")));
     if !name.to_lowercase().ends_with(".zip") {
@@ -532,7 +538,7 @@ pub fn get_viewer_recommendations(dir: &Path) -> Vec<Value> {
     VIEWER_FAMILY_GUIDANCE.iter().map(|(family,en,id,use_en,use_id,required)| {
         let mut rows: Vec<_> = manifest.iter().filter_map(|(vid,value)| {
             let meta = value.as_object()?;
-            (archive_runtime_family(dir,meta)==*family && !(*family=="icc_plus2" && archive_viewer_variant(dir,meta)=="online")).then_some((vid,meta))
+            (archive_present(dir,meta) && archive_runtime_family(dir,meta)==*family && !(*family=="icc_plus2" && archive_viewer_variant(dir,meta)=="online")).then_some((vid,meta))
         }).collect();
         rows.sort_by_key(|(_,meta)| std::cmp::Reverse(viewer_quality(meta)));
         let selected=rows.first();
@@ -662,6 +668,9 @@ pub fn get_viewer_for_site(
     let mut scored = Vec::new();
     for (id, v) in &manifest {
         let m = v.as_object()?;
+        if !archive_present(dir, m) {
+            continue;
+        }
         let vt = field(m, "viewer_type");
         let family = archive_runtime_family(dir, m);
         if family == "icc_plus2" && archive_viewer_variant(dir, m) == "online" {

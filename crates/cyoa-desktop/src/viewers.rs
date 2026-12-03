@@ -314,7 +314,7 @@ impl ViewerPanel {
                 let ready = rec.get("available").and_then(Value::as_bool).unwrap_or(false);
                 let required = rec.get("required").and_then(Value::as_bool).unwrap_or(false);
                 let (badge, bg, fg) = if ready {
-                    ("READY", rgb(0x14, 0x53, 0x2d), rgb(0xbb, 0xf7, 0xd0))
+                    (crate::i18n::tr("READY"), rgb(0x14, 0x53, 0x2d), rgb(0xbb, 0xf7, 0xd0))
                 } else if required {
                     (crate::i18n::tr("MISSING · REQUIRED"), rgb(0x7f, 0x1d, 0x1d), rgb(0xfe, 0xca, 0xca))
                 } else {

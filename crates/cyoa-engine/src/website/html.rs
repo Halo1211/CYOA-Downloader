@@ -144,8 +144,18 @@ fn parse_num(digits: &str, radix: u32) -> u64 {
     })
 }
 
-/// Python `html.unescape` (HTML5 rules, used for attribute values).
+/// Python `html.unescape` (HTML5 rules for text).
 pub fn unescape(s: &str) -> String {
+    unescape_mode(s, false)
+}
+
+/// HTML5 attribute-value rules: a named reference without `;` followed by
+/// `=` or an alphanumeric stays literal (`a.png?x=1&copy=2` keeps `&copy`).
+pub fn unescape_attr(s: &str) -> String {
+    unescape_mode(s, true)
+}
+
+fn unescape_mode(s: &str, attr: bool) -> String {
     static CHARREF: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\x0c <&#;]{1,32};?)").ok()
     });
@@ -184,6 +194,9 @@ pub fn unescape(s: &str) -> String {
         for x in (2..idx.len()).rev() {
             let (head, tail) = g.split_at(idx[x]);
             if let Some(v) = HTML5_ENTITIES.get(head) {
+                if attr && tail.starts_with(|c: char| c == '=' || c.is_ascii_alphanumeric()) {
+                    return format!("&{g}");
+                }
                 return format!("{v}{tail}");
             }
         }
@@ -717,7 +730,7 @@ impl Tokenizer<'_> {
             if let Some(v) = value.as_mut()
                 && !v.is_empty()
             {
-                *v = unescape(v);
+                *v = unescape_attr(v);
             }
             attrs.push((name.to_lowercase(), value));
             k = m.get(0).map_or(endpos, |x| x.end());

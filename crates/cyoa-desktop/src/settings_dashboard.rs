@@ -281,6 +281,11 @@ fn gallery_dl_default_config() -> PathBuf {
 }
 
 type Job = Receiver<String>;
+
+enum SettingsTransfer {
+    Status(String),
+    Import(std::path::PathBuf),
+}
 type CacheJob = Receiver<(String, Option<cyoa_storage::cache::ImageCacheStats>)>;
 
 /// Dashboard state kept while the Settings window is open.
@@ -346,7 +351,7 @@ pub struct SettingsDashboard {
     cache_status: String,
     cache_job: Option<CacheJob>,
     confirm_clear: bool,
-    file_job: Option<Job>,
+    file_job: Option<Receiver<SettingsTransfer>>,
     cf_mode: String,
     cf_priority: String,
     cf_session: String,
@@ -362,6 +367,7 @@ pub struct SettingsDashboard {
     pub open_updates: bool,
     auto_status: String,
     net_draft: Option<crate::net::NetSettings>,
+    net_baseline: crate::net::NetSettings,
     net_port: String,
     net_timeout: String,
     net_preset: String,
@@ -430,6 +436,7 @@ impl Default for SettingsDashboard {
             open_updates: false,
             auto_status: String::new(),
             net_draft: None,
+            net_baseline: crate::net::NetSettings::default(),
             net_port: "0".into(),
             net_timeout: "5".into(),
             net_preset: String::new(),
@@ -551,7 +558,12 @@ impl SettingsDashboard {
         self.cf_url = cf.flaresolverr_url.clone();
         self.cf_timeout = cf.timeout_s.to_string();
         self.cf_wait = cf.wait_after_s.to_string();
-        self.refresh_cache(ctx);
+        let limit = st
+            .get("image_cache_max_mb")
+            .and_then(Value::as_u64)
+            .unwrap_or(2048);
+        self.cache_limit = py_g(limit as f64 / 1024.0);
+        self.refresh_cache(ctx, limit);
         self.loaded = true;
     }
 
@@ -570,7 +582,6 @@ impl SettingsDashboard {
     fn poll(&mut self) {
         for (job, slot) in [
             (&mut self.discord_job, &mut self.discord_status),
-            (&mut self.file_job, &mut self.status),
             (&mut self.cf_job, &mut self.cf_status),
             (&mut self.verify_job, &mut self.verify_report),
             (&mut self.modern_job, &mut self.modern_status),
@@ -598,7 +609,6 @@ impl SettingsDashboard {
                             stats.entries,
                             stats.size_bytes / (1024 * 1024)
                         );
-                        self.cache_limit = py_g(stats.limit_mb as f64 / 1024.0);
                     }
                     self.cache_job = None;
                 }
@@ -611,16 +621,10 @@ impl SettingsDashboard {
         }
     }
 
-    fn refresh_cache(&mut self, ctx: &egui::Context) {
+    fn refresh_cache(&mut self, ctx: &egui::Context, limit: u64) {
         self.start_cache_job(ctx, "", move || {
             let root = cyoa_storage::cache::ImageCache::default_root()
                 .ok_or_else(|| "Image cache unavailable".to_owned())?;
-            let limit =
-                cyoa_storage::settings::SettingsStore::new(cyoa_storage::settings::default_path())
-                    .load()
-                    .ok()
-                    .and_then(|s| s.get("image_cache_max_mb").and_then(Value::as_u64))
-                    .unwrap_or(2048);
             let cache = cyoa_storage::cache::ImageCache::open(&root, limit)
                 .map_err(|error| error.to_string())?;
             Ok((String::new(), cache.stats()))
@@ -1224,6 +1228,7 @@ impl SettingsDashboard {
     /// Validate offline). Edits a draft; "Save & apply" writes it to `net`.
     pub fn network_card(&mut self, ui: &mut egui::Ui, net: &mut crate::net::NetSettings) {
         let draft = self.net_draft.get_or_insert_with(|| {
+            self.net_baseline = net.clone();
             self.net_port = net.dns_port.to_string();
             self.net_timeout = net.dns_timeout.to_string();
             self.net_preset = crate::app::dns_preset_label(&net.dns);
@@ -1414,19 +1419,17 @@ impl SettingsDashboard {
             self.net_status = "Error: invalid literal for int() with base 10".into();
             return;
         };
-        let mut next = draft;
-        next.dns_port = port;
-        next.dns_timeout = timeout;
-        for v in [
-            &mut next.proxy,
-            &mut next.proxy_http,
-            &mut next.proxy_https,
-            &mut next.proxy_no_proxy,
-            &mut next.dns,
-            &mut next.vpn_interface,
-        ] {
-            *v = v.trim().to_owned();
+        let mut draft = draft;
+        draft.dns_port = port;
+        draft.dns_timeout = timeout;
+        let mut changes = draft.changes_since(&self.net_baseline);
+        for value in changes.values_mut() {
+            if let Some(text) = value.as_str() {
+                *value = text.trim().into();
+            }
         }
+        let mut next = net.clone();
+        next.overlay_python(&changes);
         if let Err(e) = next.build_check() {
             self.net_status = format!("Error: {e}");
             return;
@@ -1435,9 +1438,8 @@ impl SettingsDashboard {
         // new downloads (and gets persisted).
         if !validate {
             *net = next.clone();
+            self.net_draft = None;
         }
-        self.net_draft = Some(next.clone());
-        self.net_preset = crate::app::dns_preset_label(&next.dns);
         let saved = "Saved and applied to new requests.".to_owned();
         self.net_status = if validate {
             let guard = cyoa_net::vpn::VpnConfig::new(&next.vpn_policy, &next.vpn_interface)
@@ -1488,7 +1490,13 @@ impl SettingsDashboard {
 
     // ── Integrations page ──────────────────────────────────────────────
 
-    pub fn integration_cards(&mut self, ui: &mut egui::Ui, path: &Path, ctx: &egui::Context) {
+    pub fn integration_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        ctx: &egui::Context,
+        net: &crate::net::NetSettings,
+    ) {
         self.poll();
         self.cloudflare_card(ui, path, ctx);
         boxed(
@@ -1615,7 +1623,7 @@ impl SettingsDashboard {
                         )
                         .clicked()
                     {
-                        self.test_discord(ctx);
+                        self.test_discord(ctx, net);
                     }
                 });
                 if ui
@@ -1848,7 +1856,7 @@ impl SettingsDashboard {
         }
     }
 
-    fn test_discord(&mut self, ctx: &egui::Context) {
+    fn test_discord(&mut self, ctx: &egui::Context, net: &crate::net::NetSettings) {
         let token = match self.discord.trim() {
             "" => cyoa_engine::discord::resolve_bot_token(None).unwrap_or_default(),
             t => t.to_owned(),
@@ -1860,10 +1868,11 @@ impl SettingsDashboard {
         self.discord_status = "Testing…".into();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
+        let net = net.clone();
         let spawned = std::thread::Builder::new()
             .name("discord-test".into())
             .spawn(move || {
-                let _ = tx.send(validate_discord_token(&token));
+                let _ = tx.send(validate_discord_token(&token, &net));
                 ctx.request_repaint();
             });
         if spawned.is_ok() {
@@ -2409,7 +2418,7 @@ impl SettingsDashboard {
         path: &Path,
         ctx: &egui::Context,
         net: &crate::net::NetSettings,
-    ) {
+    ) -> Option<bool> {
         self.poll();
         let blue = rgb(0x25, 0x63, 0xeb);
         let green = rgb(0x06, 0x5f, 0x46);
@@ -2477,12 +2486,6 @@ impl SettingsDashboard {
                 .err()
                 .map_or_else(String::new, |e| format!("Open settings folder: {e}"));
         }
-        if clicks[2] {
-            self.start_file_job(path, true, ctx);
-        }
-        if clicks[3] {
-            self.start_file_job(path, false, ctx);
-        }
         boxed(
             ui,
             "IMG",
@@ -2501,7 +2504,12 @@ impl SettingsDashboard {
                 ui.horizontal(|ui| {
                     ui.label(crate::i18n::tr("Maximum size (GB)"));
                     ui.add(egui::TextEdit::singleline(&mut self.cache_limit).desired_width(80.0));
-                    if accent_button(ui, crate::i18n::tr("Save limit"), blue) {
+                    if ui
+                        .add_enabled_ui(self.cache_job.is_none(), |ui| {
+                            accent_button(ui, crate::i18n::tr("Save limit"), blue)
+                        })
+                        .inner
+                    {
                         self.save_cache_limit(path, ctx);
                     }
                     if ui.button(crate::i18n::tr("Show folder")).clicked()
@@ -2511,9 +2519,13 @@ impl SettingsDashboard {
                         let _ = open_with_os(&root);
                     }
                     if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(crate::i18n::tr("Clear cache")).color(p.danger_fg),
-                        ))
+                        .add_enabled(
+                            self.cache_job.is_none(),
+                            egui::Button::new(
+                                egui::RichText::new(crate::i18n::tr("Clear cache"))
+                                    .color(p.danger_fg),
+                            ),
+                        )
                         .clicked()
                     {
                         self.confirm_clear = true;
@@ -2527,7 +2539,13 @@ impl SettingsDashboard {
                                 "Remove cached images? Completed downloads are not touched.",
                             ),
                         );
-                        if ui.button(crate::i18n::tr("Yes")).clicked() {
+                        if ui
+                            .add_enabled(
+                                self.cache_job.is_none(),
+                                egui::Button::new(crate::i18n::tr("Yes")),
+                            )
+                            .clicked()
+                        {
                             self.confirm_clear = false;
                             self.clear_cache(ctx);
                         }
@@ -2543,9 +2561,19 @@ impl SettingsDashboard {
                 );
             },
         );
+        if clicks[2] {
+            Some(true)
+        } else if clicks[3] {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     fn save_cache_limit(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.cache_job.is_some() {
+            return;
+        }
         let Some(mb) = cache_limit_mb(&self.cache_limit) else {
             self.cache_status = "Enter a positive GB value.".into();
             return;
@@ -2554,6 +2582,7 @@ impl SettingsDashboard {
             m.insert("image_cache_max_mb".into(), mb.into());
         }) {
             Ok(()) => {
+                self.cache_limit = py_g(mb as f64 / 1024.0);
                 self.start_cache_job(
                     ctx,
                     crate::i18n::tr("Saving limit and trimming cache…"),
@@ -2593,7 +2622,13 @@ impl SettingsDashboard {
 
     /// Export/Import dialogs on a helper thread (Python messageboxes become
     /// the status line).
-    fn start_file_job(&mut self, path: &Path, export: bool, ctx: &egui::Context) {
+    pub fn start_file_job(
+        &mut self,
+        path: &Path,
+        export: bool,
+        ctx: &egui::Context,
+        overrides: cyoa_storage::settings::Settings,
+    ) {
         // One settings import/export at a time: two imports would read the
         // same snapshot, overwrite each other and lose the first result.
         if self.file_job.is_some() {
@@ -2613,24 +2648,21 @@ impl SettingsDashboard {
                         .set_file_name("cyoa_settings_export.json")
                         .add_filter("JSON", &["json"])
                         .save_file()
-                        .map(|p| cyoa_storage::settings::export_settings_file(&mut store, &p).1)
+                        .map(|p| {
+                            SettingsTransfer::Status(
+                                cyoa_storage::settings::export_settings_file_with(
+                                    &mut store, &p, overrides,
+                                )
+                                .1,
+                            )
+                        })
                 } else {
                     rfd::FileDialog::new()
                         .set_title(crate::i18n::tr("Import Settings"))
                         .add_filter("JSON", &["json"])
                         .add_filter(crate::i18n::tr("All files"), &["*"])
                         .pick_file()
-                        .map(|p| {
-                            let (ok, msg) =
-                                cyoa_storage::settings::import_settings_file(&mut store, &p);
-                            if ok {
-                                format!(
-                                    "{msg} Some changes may require reopening panels or restarting the app to take full effect."
-                                )
-                            } else {
-                                msg
-                            }
-                        })
+                        .map(SettingsTransfer::Import)
                 };
                 if let Some(msg) = msg {
                     let _ = tx.send(msg);
@@ -2639,7 +2671,34 @@ impl SettingsDashboard {
             });
         if spawned.is_ok() {
             self.file_job = Some(rx);
+        } else {
+            self.status = "Could not open the settings file dialog.".into();
         }
+    }
+
+    pub fn poll_settings_import(&mut self) -> Option<std::path::PathBuf> {
+        let rx = self.file_job.as_ref()?;
+        match rx.try_recv() {
+            Ok(SettingsTransfer::Import(path)) => {
+                self.file_job = None;
+                Some(path)
+            }
+            Ok(SettingsTransfer::Status(message)) => {
+                self.status = message;
+                self.file_job = None;
+                None
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.file_job = None;
+                None
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+
+    pub fn invalidate_network_draft(&mut self) {
+        self.net_draft = None;
+        self.net_status.clear();
     }
 }
 
@@ -2903,10 +2962,16 @@ fn open_gallery_dl_config(path: &Path) -> std::io::Result<()> {
 }
 
 /// Python `DiscordAttachmentClient(token).validate_token()` (`/users/@me`).
-fn validate_discord_token(token: &str) -> String {
+fn validate_discord_token(token: &str, net: &crate::net::NetSettings) -> String {
     let run = || -> Result<String, String> {
-        let client = cyoa_net::client::FetchClient::new(cyoa_net::client::ClientConfig::default())
-            .map_err(|e| e.to_string())?;
+        let net = net.build()?;
+        let client = cyoa_net::client::FetchClient::new(cyoa_net::client::ClientConfig {
+            proxy: net.proxy,
+            dns: net.dns,
+            vpn: net.vpn,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -136,22 +136,35 @@ impl DiscordRefresher {
     /// original URL; concurrent callers wait for one API call).
     pub async fn refresh(&self, original: &str, cancel: &CancellationToken) -> String {
         use std::sync::atomic::Ordering;
-        if !is_discord_attachment_url(original) || self.rejected.load(Ordering::Relaxed) {
+        if !is_discord_attachment_url(original) {
             return String::new();
         }
         let cell = match self.refreshed.lock() {
             Ok(mut memo) => memo.entry(original.to_owned()).or_default().clone(),
             Err(_) => return String::new(),
         };
+        // A link refreshed before the token was rejected is still reused.
+        if let Some(done) = cell.get() {
+            return done.clone();
+        }
+        if self.rejected.load(Ordering::Relaxed) {
+            return String::new();
+        }
         cell.get_or_init(|| async {
             match self.refresh_urls(&[original.to_owned()], cancel).await {
                 Ok(map) => map.get(original).cloned().unwrap_or_default(),
                 Err(e) => {
-                    if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                    // Only the API's own auth status counts, not text that
+                    // happens to appear in another error's body.
+                    let status = ["HTTP 401", "HTTP 403"].into_iter().find(|s| {
+                        let head = format!("Discord API {s}");
+                        e == head || e.starts_with(&format!("{head}:"))
+                    });
+                    if let Some(status) = status {
                         if !self.rejected.swap(true, Ordering::Relaxed) {
                             tracing::warn!(
-                                "Discord bot token was rejected ({}); expired Discord links are                                  skipped for this run. Set a new token in Settings → Discord.",
-                                if e.contains("HTTP 401") { "HTTP 401" } else { "HTTP 403" }
+                                "Discord bot token was rejected ({status}); expired Discord links \
+                                 are skipped for this run. Set a new token in Settings → Discord."
                             );
                         }
                     } else {

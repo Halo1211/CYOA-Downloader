@@ -1130,7 +1130,8 @@ fn offline_viewer_stage(
             m
         }
     };
-    let sources: Vec<(String, PathBuf)> = ["images", "audio"]
+    // Fonts too: a project localized with `--fonts` points at `fonts/...`.
+    let sources: Vec<(String, PathBuf)> = ["images", "audio", "fonts"]
         .iter()
         .map(|n| ((*n).to_owned(), pkg.join(n)))
         .filter(|(_, p)| p.is_dir())

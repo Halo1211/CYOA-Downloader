@@ -134,9 +134,19 @@ impl NetSettings {
         Ok(())
     }
 
-    /// Persist to the shared `settings.json`, keeping every other key.
-    pub fn save_shared(&self, path: &std::path::Path) -> Result<(), String> {
-        update_shared(path, |map| self.write_python(map))
+    /// Network keys changed since the draft or persisted baseline was loaded.
+    pub fn changes_since(&self, baseline: &Self) -> serde_json::Map<String, serde_json::Value> {
+        let mut original = serde_json::Map::new();
+        let mut changed = serde_json::Map::new();
+        baseline.write_python(&mut original);
+        self.write_python(&mut changed);
+        changed.retain(|key, value| original.get(key) != Some(value));
+        changed
+    }
+
+    /// Persist only changed fields, preserving other edits on disk.
+    pub fn save_shared(&self, path: &std::path::Path, baseline: &Self) -> Result<(), String> {
+        update_shared(path, |map| map.extend(self.changes_since(baseline)))
     }
 }
 
@@ -309,19 +319,25 @@ mod tests {
     fn save_shared_keeps_other_keys() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.json");
-        std::fs::write(&path, r#"{"language": "id", "dns": "old"}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"language": "id", "dns": "old", "vpn_policy": "require"}"#,
+        )
+        .unwrap();
         let net = NetSettings {
             dns: "9.9.9.9".into(),
             ..NetSettings::default()
         };
-        net.save_shared(&path).unwrap();
+        net.save_shared(&path, &NetSettings::default()).unwrap();
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["language"], "id");
         assert_eq!(saved["dns"], "9.9.9.9");
         let mut loaded = NetSettings::default();
         loaded.load_shared(&path).unwrap();
-        assert_eq!(loaded, net);
+        // The edited field is saved; the unedited one on disk survives.
+        assert_eq!(loaded.dns, "9.9.9.9");
+        assert_eq!(loaded.vpn_policy, "require");
     }
 
     #[test]

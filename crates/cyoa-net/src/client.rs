@@ -675,8 +675,19 @@ impl FetchClient {
         // Auto: escalate only after a challenge was actually detected. A host
         // whose challenge no fallback solved is not retried: each attempt can
         // take minutes, and a page may link dozens of its files.
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        if mode == "auto" && challenge_seen && unsolved_hosts().contains(&host) {
+        // Keyed by origin and solver settings: another FlareSolverr URL or
+        // priority is a fresh chance.
+        let host = match url.host_str() {
+            Some(h) => format!(
+                "{}://{}|{}|{}",
+                url.scheme(),
+                h.to_ascii_lowercase(),
+                cf.flaresolverr_url,
+                cf.priority
+            ),
+            None => String::new(),
+        };
+        if mode == "auto" && challenge_seen && is_unsolved(&host) {
             tracing::warn!("Cloudflare challenge unresolved (host already failed): {url}");
             return Err(E::CloudflareChallenge);
         }
@@ -1264,18 +1275,36 @@ fn write_file(
     Ok(())
 }
 
-/// Hosts whose Cloudflare challenge the Auto fallbacks could not solve.
-fn unsolved_hosts() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    static HOSTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(Default::default);
+/// Hosts whose Cloudflare challenge the Auto fallbacks could not solve, with
+/// when that happened. Entries expire so a solver that comes back (or a new
+/// job with other settings) gets another chance.
+fn unsolved_hosts()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, std::time::Instant>> {
+    static HOSTS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
     HOSTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn mark_unsolved(host: String) {
-    if !host.is_empty() {
-        unsolved_hosts().insert(host);
+const UNSOLVED_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn is_unsolved(key: &str) -> bool {
+    let mut hosts = unsolved_hosts();
+    match hosts.get(key) {
+        Some(at) if at.elapsed() < UNSOLVED_TTL => true,
+        Some(_) => {
+            hosts.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn mark_unsolved(key: String) {
+    if !key.is_empty() {
+        unsolved_hosts().insert(key, std::time::Instant::now());
     }
 }
 

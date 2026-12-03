@@ -446,17 +446,27 @@ fn register(
         );",
     )?;
     if !columns(&con)?.iter().any(|c| c == "project_json_url") {
-        con.execute(
+        // Another import may add the column between the check and here.
+        if let Err(e) = con.execute(
             "ALTER TABLE library_projects ADD COLUMN project_json_url TEXT",
             [],
-        )?;
+        ) && !e.to_string().contains("duplicate column")
+        {
+            return Err(e);
+        }
     }
     // Lookup and insert in one write transaction: two processes must not
     // both see the project as absent and insert it under different IDs.
     let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing: Option<String> = tx
         .query_row(
-            "SELECT id FROM library_projects WHERE file_path = ?",
+            // Windows paths are case-insensitive: `C:\Games` and `c:\games`
+            // name the same file.
+            if cfg!(windows) {
+                "SELECT id FROM library_projects WHERE file_path = ? COLLATE NOCASE"
+            } else {
+                "SELECT id FROM library_projects WHERE file_path = ?"
+            },
             [abs],
             |r| r.get(0),
         )

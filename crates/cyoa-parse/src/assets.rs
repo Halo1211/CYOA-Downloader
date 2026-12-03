@@ -75,7 +75,11 @@ static SOUNDCLOUD_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static PROSE_IMAGE_URL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)https?:/{1,2}[^\s"<>]+"#).ok());
 static CSS_URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:background(?:-image)?|src)\s*:\s*url\(\s*["']?([^"')\s]+)"#).ok()
+    // A quoted argument runs to its closing quote: `url("img/Big (1).png")`.
+    Regex::new(
+        r#"(?i)(?:background(?:-image)?|src)\s*:\s*url\(\s*(?:"([^"]+)"|'([^']+)'|([^"')\s]+))"#,
+    )
+    .ok()
 });
 static DIRECT_HTTP_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)\Ahttps?:/{1,2}[^\s"<>]+\z"#).ok());
@@ -246,8 +250,32 @@ pub fn extract_image_references(
     if text.is_empty() || text.starts_with("data:") {
         return refs;
     }
+    // A link that plainly names a document (credits.pdf, rules.html) is not
+    // an image, even in a text field.
+    let doc = {
+        let path = py_urlparse_path(&normalize_embedded_http_url(text)).to_lowercase();
+        matches!(
+            splitext_ext(&path),
+            ".pdf"
+                | ".html"
+                | ".htm"
+                | ".php"
+                | ".zip"
+                | ".rar"
+                | ".7z"
+                | ".txt"
+                | ".doc"
+                | ".docx"
+                | ".xls"
+                | ".xlsx"
+                | ".json"
+                | ".exe"
+        )
+    };
     if include_prose_urls && is_match(&DIRECT_HTTP_RE, text) {
-        add(&mut refs, text, false);
+        if !doc {
+            add(&mut refs, text, false);
+        }
         return refs;
     }
     if include_prose_urls && is_match(&DIRECT_SCHEMELESS_RE, text) {
@@ -275,10 +303,10 @@ pub fn extract_image_references(
     }
     if let Some(re) = CSS_URL_RE.as_ref() {
         for c in re.captures_iter(text) {
-            if let Some(m) = c.get(1)
-                && !m.as_str().is_empty()
+            if let Some(m) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3))
+                && !m.as_str().trim().is_empty()
             {
-                add(&mut refs, m.as_str(), false);
+                add(&mut refs, m.as_str().trim(), false);
             }
         }
     }

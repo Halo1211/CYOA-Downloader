@@ -17,6 +17,9 @@ use std::{
 pub struct WebsiteRecoverySummary {
     pub discovered_assets: usize,
     pub recovered_assets: usize,
+    /// URLs recovered in each canonical output folder during manual recovery.
+    pub recovered_by_folder: BTreeMap<PathBuf, BTreeSet<String>>,
+    pub cancelled: bool,
     pub failed_assets: usize,
     pub archives_resumed: usize,
     pub new_routes: usize,
@@ -336,7 +339,8 @@ fn retry_website_assets_with(
     }
     for (folder, group) in groups {
         if cancel.is_cancelled() {
-            return Err("Retry Assets cancelled".into());
+            summary.cancelled = true;
+            return Ok(summary);
         }
         let urls: Vec<String> = group.urls.into_iter().collect();
         summary.discovered_assets += urls.len();
@@ -404,6 +408,12 @@ fn retry_website_assets_with(
         for report in &group.reports {
             mark_recovered_backup_urls(report, &recovered);
         }
+        if resume_routes
+            && !recovered.is_empty()
+            && let Ok(path) = folder.canonicalize()
+        {
+            summary.recovered_by_folder.insert(path, recovered);
+        }
         let failed_log = folder.join("failed_assets.txt");
         if remaining.is_empty() {
             if failed_log.is_file() {
@@ -435,6 +445,7 @@ fn retry_website_assets_with(
     // Python: continue unresolved route graphs (failed routes, page limit,
     // unfinished checkpoints) after the asset retries.
     if !resume_routes {
+        summary.cancelled = cancel.is_cancelled();
         return Ok(summary);
     }
     let max_pages = current_max_pages(&cyoa_storage::settings::default_path());
@@ -473,6 +484,7 @@ fn retry_website_assets_with(
             ),
         }
     }
+    summary.cancelled = cancel.is_cancelled();
     Ok(summary)
 }
 

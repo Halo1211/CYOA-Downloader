@@ -235,7 +235,8 @@ impl Checker {
                 _ => return false,
             }
         }
-        current.exists()
+        // A directory named `app.js` cannot be served as the script.
+        current.is_file()
     }
 }
 
@@ -307,7 +308,9 @@ fn walk_files(root: &Path, skip_app: bool) -> Vec<PathBuf> {
                     continue;
                 }
                 stack.push(entry.path());
-            } else {
+            } else if ft.is_file() {
+                // Links could lead outside the archive and a FIFO would
+                // block the read: only regular files are checked.
                 files.push(entry.path());
             }
         }

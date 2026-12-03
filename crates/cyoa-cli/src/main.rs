@@ -729,22 +729,35 @@ fn serve_after_download(
     output: &std::path::Path,
     port: u16,
     cancel: &CancellationToken,
-) {
+) -> bool {
     if !saved
         .get("serve_enabled")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true)
     {
         tracing::info!("Serve preview disabled by toggle — not starting CLI server.");
-        return;
+        return true;
     }
-    let dir = cyoa_integrations::preview::select_archive_root(last_preview.unwrap_or(output));
+    // Only the folder this download produced: falling back to the output
+    // directory would serve an older game (or the whole folder) when the
+    // download wrote a ZIP.
+    let Some(produced) = last_preview else {
+        tracing::warn!(
+            "Serve skipped: this download produced no folder to preview (ZIP output) in {}.",
+            output.display()
+        );
+        tracing::warn!(
+            "Tip: use --icc-folder or --pure-website-folder when you want to preview immediately after download."
+        );
+        return false;
+    };
+    let dir = cyoa_integrations::preview::select_archive_root(produced);
     if !dir.is_dir() {
         tracing::warn!("Serve skipped: preview folder not found: {}", dir.display());
         tracing::warn!(
             "Tip: use --icc-folder or --pure-website-folder when you want to preview immediately after download."
         );
-        return;
+        return false;
     }
     let serve_opts = cyoa_engine::serve_tools::ServeOptions::from_settings(saved);
     let server = match cyoa_integrations::preview::PreviewServer::start_with_tools(
@@ -755,7 +768,7 @@ fn serve_after_download(
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: could not start the local server: {e}");
-            return;
+            return false;
         }
     };
     let stamp = std::time::SystemTime::now()
@@ -767,15 +780,17 @@ fn serve_after_download(
     let shown = dir.display().to_string();
     let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
     println!("Serving {shown} at {}", server.url());
-    // `serve_open_browser`: the CLI always opens with cleared storage (Python).
+    // `serve_open_browser`: cleared storage only when `serve_clear_on_start`
+    // asks for it; otherwise a saved game's progress would be wiped.
     if serve_opts.open_browser {
-        open_browser(&clear_url);
+        open_browser(&serve_opts.open_url(&server.url()));
     }
     // Python `serve_forever()`: run until Ctrl+C. The Ctrl+C handler only
     // cancels the token, so poll it instead of parking forever.
     while !cancel.is_cancelled() {
         std::thread::park_timeout(std::time::Duration::from_millis(200));
     }
+    true
 }
 
 /// cli.py 525-556: effective AI settings; CLI-given values are saved like
@@ -1192,11 +1207,17 @@ async fn main() -> ExitCode {
             .clone()
             .or_else(|| lookup("gallery_dl_mode"))
             .unwrap_or_else(|| "off".into()),
+        // Saved paths apply when the flags are absent (they are persisted).
         gallery_dl_path: args
             .gallery_dl_path
             .clone()
+            .or_else(|| lookup("gallery_dl_path").filter(|v| !v.trim().is_empty()))
             .unwrap_or_else(|| "gallery-dl".into()),
-        gallery_dl_config: args.gallery_dl_config.clone().unwrap_or_default(),
+        gallery_dl_config: args
+            .gallery_dl_config
+            .clone()
+            .or_else(|| lookup("gallery_dl_config"))
+            .unwrap_or_default(),
         // cli.py: _set_itch_enabled(args.itch or saved itch_enabled).
         itch: args.itch || saved_bool("itch_enabled", false),
         ..cyoa_engine::run::Integrations::default()
@@ -1496,9 +1517,17 @@ async fn main() -> ExitCode {
             eprintln!("error: invalid URL '{url}': expected an absolute http:// or https:// URL");
             return ExitCode::from(2);
         }
+        // `--url URL name`: clap puts the lone positional into `url`; with a
+        // named URL it is really the filename.
+        let filename = args.filename.clone().or_else(|| {
+            args.url_option
+                .as_ref()
+                .and(args.url.clone())
+                .filter(|p| !valid_url(p))
+        });
         vec![BatchItem {
             url,
-            filename: args.filename.clone().unwrap_or_default(),
+            filename: filename.unwrap_or_default(),
             mode: String::new(),
         }]
     };
@@ -1645,8 +1674,17 @@ async fn main() -> ExitCode {
         return ExitCode::from(130);
     }
     // cli.py 929-1270: `--serve` after a single download.
+    // A server that could not start (port taken, folder missing) is a
+    // failed request, not a silent success.
+    let mut serve_failed = false;
+    if args.serve && batch_mode {
+        eprintln!(
+            "warning: --serve is ignored with --list (batch downloads have no single preview); \
+             download one URL with --serve, or use the desktop Serve button."
+        );
+    }
     if args.serve && !batch_mode && failed.is_empty() {
-        serve_after_download(
+        serve_failed = !serve_after_download(
             &saved,
             last_preview.as_deref(),
             &args.output,
@@ -1667,7 +1705,7 @@ async fn main() -> ExitCode {
         }
         eprintln!("Batch done    : {ok}/{total} succeeded");
     }
-    if failed.is_empty() {
+    if failed.is_empty() && !serve_failed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

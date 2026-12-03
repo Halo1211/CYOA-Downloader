@@ -515,9 +515,7 @@ pub async fn process_images(
                     &log_dir,
                     &source,
                     &cfg,
-                    &crate::audio::YtDlpExe {
-                        path: "yt-dlp".into(),
-                    },
+                    &crate::audio::YtDlpExe::default(),
                     &cancel,
                 )
             })

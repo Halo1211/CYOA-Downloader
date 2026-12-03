@@ -1498,14 +1498,21 @@ impl MirrorSink {
         let mut index = super::template_images::TemplateImageIndex::default();
         let mut stack = vec![self.root.clone()];
         let mut budget: u64 = 64 * 1024 * 1024;
-        while let Some(dir) = stack.pop() {
+        'walk: while let Some(dir) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for e in rd.flatten() {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().to_lowercase();
-                if p.is_dir() {
+                // Links and junctions could lead outside the archive.
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
+                    continue;
+                }
+                if ft.is_dir() {
                     if name != "external" && name != "__original_site__" {
                         stack.push(p);
                     }
@@ -1518,20 +1525,25 @@ impl MirrorSink {
                 {
                     continue;
                 }
+                let Ok(len) = e.metadata().map(|m| m.len()) else {
+                    continue;
+                };
+                if len > budget {
+                    break 'walk;
+                }
                 let Ok(bytes) = std::fs::read(&p) else {
                     continue;
                 };
                 budget = budget.saturating_sub(bytes.len() as u64);
-                if budget == 0 {
-                    break;
-                }
                 index.add_source(&String::from_utf8_lossy(&bytes));
             }
         }
         let missing: Vec<String> = index
             .paths()
             .into_iter()
-            .filter(|rel| normalize_rel(rel).is_some_and(|r| !self.is_file(&r)))
+            .filter(|rel| {
+                normalize_rel(rel.trim_start_matches('/')).is_some_and(|r| !self.is_file(&r))
+            })
             .collect();
         if missing.is_empty() {
             return;
@@ -1545,8 +1557,9 @@ impl MirrorSink {
             .iter()
             .filter_map(|rel| {
                 let full = normalize_remote_url(rel, Some(&start), &start)?;
-                let path = contained_path(&self.root, rel)?;
-                Some((full, rel.clone(), path))
+                let local = rel.trim_start_matches('/');
+                let path = contained_path(&self.root, local)?;
+                Some((full, local.to_owned(), path))
             })
             .collect();
         let (client, cancel, max_bytes) =
@@ -1582,7 +1595,7 @@ impl MirrorSink {
         let live: std::collections::HashSet<String> = results
             .iter()
             .filter(|(_, _, r)| r.is_ok())
-            .filter_map(|(_, rel, _)| rel.rsplit_once('/').map(|(d, _)| d.to_owned()))
+            .map(|(_, rel, _)| rel.rsplit_once('/').map_or("", |(d, _)| d).to_owned())
             .collect();
         let skipped: usize = rest
             .iter()
@@ -1916,7 +1929,9 @@ impl MirrorSink {
         let sheet = super::payload::google_fonts_stylesheet(&text, &mut |url| {
             self.download(url, "css", Some(&start))
         });
-        if let Some(sheet) = sheet {
+        // A sheet with no font face (every request failed) would replace the
+        // viewer's working online loader with nothing.
+        if let Some(sheet) = sheet.filter(|s| s.contains("@font-face")) {
             self.write("css/offline-google-fonts.css", sheet.as_bytes())?;
             super::payload::patch_google_fonts_loaders(&self.root);
         }
@@ -2042,8 +2057,18 @@ impl MirrorSink {
             let Some(rel) = u.strip_prefix(base.as_str()).filter(|r| !r.is_empty()) else {
                 return true;
             };
+            // Cache-busting queries (`list.json?time=`) do not name another
+            // file. Only the same path one folder deeper (`dist/…`,
+            // `image/card/…`) counts: anything looser could hide a real
+            // failure of an unrelated file.
+            let rel = rel.split(['?', '#']).next().unwrap_or(rel);
             let tail = format!("/{rel}");
-            !done.iter().any(|k| k != u && k.ends_with(&tail))
+            !done.iter().any(|k| {
+                let k = k.split(['?', '#']).next().unwrap_or(k);
+                k.strip_prefix(base.as_str())
+                    .and_then(|kr| kr.strip_suffix(tail.as_str()))
+                    .is_some_and(|seg| !seg.is_empty() && !seg.contains('/'))
+            })
         });
         let check = super::integrity::validate_integrity(&self.root);
         let start = self.start_url.clone();

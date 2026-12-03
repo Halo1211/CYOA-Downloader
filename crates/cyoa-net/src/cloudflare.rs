@@ -419,8 +419,17 @@ impl FlareSolverr {
             p["waitInSeconds"] = json!(self.cfg.wait_after_s);
         }
         if !headers.is_empty() {
+            // Credentials stay out of the solver request (FlareSolverr v2
+            // ignores headers anyway, and may log them).
             let h = headers
                 .iter()
+                .filter(|(k, v)| {
+                    !v.is_sensitive()
+                        && !matches!(
+                            k.as_str(),
+                            "cookie" | "authorization" | "proxy-authorization"
+                        )
+                })
                 .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v)))
                 .collect::<HashMap<_, _>>();
             p["headers"] = json!(h);

@@ -358,14 +358,22 @@ const YTDLP_STALE_DAYS: i64 = 30;
 #[derive(Clone, Debug)]
 pub struct YtDlpExe {
     pub path: String,
+    pub vpn: Option<std::sync::Arc<cyoa_net::vpn::VpnGuard>>,
 }
 impl Default for YtDlpExe {
     fn default() -> Self {
         Self {
             path: "yt-dlp".into(),
+            vpn: None,
         }
     }
 }
+impl YtDlpExe {
+    pub fn vpn_satisfied(&self) -> bool {
+        self.vpn.as_ref().is_none_or(|guard| guard.satisfied())
+    }
+}
+
 fn bounded_reader<R: std::io::Read + Send + 'static>(mut r: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut out = Vec::new();
@@ -410,6 +418,9 @@ impl YtDlp for YtDlpExe {
         }
     }
     fn refresh(&self, cancel: &CancellationToken) {
+        if cancel.is_cancelled() || !self.vpn_satisfied() {
+            return;
+        }
         static DONE: std::sync::Once = std::sync::Once::new();
         DONE.call_once(|| {
             let mut c = Command::new(&self.path);
@@ -440,7 +451,8 @@ impl YtDlp for YtDlpExe {
             up.arg("-U");
             // A pip-installed yt-dlp refuses `-U` (and still exits 0), so
             // check the version afterwards and fall back to pip.
-            let _ = run_bounded(quiet(up), Duration::from_secs(120), cancel);
+            let allowed = || self.vpn_satisfied();
+            let _ = run_bounded(quiet(up), Duration::from_secs(120), cancel, allowed);
             let now = Command::new(&self.path)
                 .arg("--version")
                 .output()
@@ -450,7 +462,7 @@ impl YtDlp for YtDlpExe {
                 for py in ["python", "py"] {
                     let mut pip = Command::new(py);
                     pip.args(["-m", "pip", "install", "-U", "--quiet", "yt-dlp[default]"]);
-                    if run_bounded(quiet(pip), Duration::from_secs(300), cancel) {
+                    if run_bounded(quiet(pip), Duration::from_secs(300), cancel, allowed) {
                         break;
                     }
                 }
@@ -523,6 +535,9 @@ impl YtDlp for YtDlpExe {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x08000000);
         }
+        if !self.vpn_satisfied() {
+            return Err("Required VPN interface is not active.".into());
+        }
         let mut child = c.spawn().map_err(|e| e.to_string())?;
         let stdout = child.stdout.take().map(bounded_reader);
         let stderr = child.stderr.take().map(bounded_reader);
@@ -531,6 +546,10 @@ impl YtDlp for YtDlpExe {
             if cancel.is_cancelled() {
                 kill_tree(&mut child);
                 return Err("download cancelled".into());
+            }
+            if !self.vpn_satisfied() {
+                kill_tree(&mut child);
+                return Err("Required VPN interface is not active.".into());
             }
             if started.elapsed() > YTDLP_DEADLINE {
                 kill_tree(&mut child);
@@ -567,7 +586,15 @@ fn kill_tree(child: &mut std::process::Child) {
 }
 /// Spawn, poll every 100 ms, kill on cancellation or deadline; true when
 /// the process exited successfully in time.
-fn run_bounded(mut cmd: Command, limit: Duration, cancel: &CancellationToken) -> bool {
+fn run_bounded(
+    mut cmd: Command,
+    limit: Duration,
+    cancel: &CancellationToken,
+    allowed: impl Fn() -> bool,
+) -> bool {
+    if cancel.is_cancelled() || !allowed() {
+        return false;
+    }
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -575,7 +602,7 @@ fn run_bounded(mut cmd: Command, limit: Duration, cancel: &CancellationToken) ->
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if !cancel.is_cancelled() && started.elapsed() < limit => {
+            Ok(None) if !cancel.is_cancelled() && started.elapsed() < limit && allowed() => {
                 thread::sleep(Duration::from_millis(100));
             }
             _ => {
@@ -921,7 +948,7 @@ pub fn download_youtube_audio(
                         ffmpeg.creation_flags(0x0800_0000);
                     }
                     // Python: subprocess.run(..., timeout=60); cancellable here.
-                    if run_bounded(ffmpeg, Duration::from_secs(60), cancel)
+                    if run_bounded(ffmpeg, Duration::from_secs(60), cancel, || true)
                         && usable(&tmp)
                         && fs::rename(&tmp, &dst).is_ok()
                     {
