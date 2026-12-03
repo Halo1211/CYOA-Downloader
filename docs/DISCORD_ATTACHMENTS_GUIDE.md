@@ -18,7 +18,9 @@ https://media.discordapp.net/attachments/CHANNEL_ID/ATTACHMENT_ID/file.png?...
 The original CDN URL is tried first. If Discord returns `401`, `403`, `404`, or
 `410`, a configured bot token can request a refreshed URL through Discord API
 v10. The normal image pipeline downloads the refreshed asset and changes the
-project reference to a local path.
+project reference to a local path or embeds it as a data URI, depending on the
+output mode. If the refresh API rejects the bot token with HTTP 401 or 403,
+the downloader reports it once and skips further token refreshes for that run.
 
 ## Server access requirements
 
@@ -42,33 +44,23 @@ Downloader does not implement that workflow.
 Privileged gateway intents and an OAuth2 invitation to the source server are
 not required for URL refresh.
 
-In the GUI, open **Settings / Maintenance**, locate **Discord Bot Token**, save
-the token, and select **Test**. The token is stored directly in:
-
-```text
-%USERPROFILE%\.cyoa_downloader\settings.json
-```
-
-The relevant JSON field is:
-
-```json
-"discord_bot_token": "YOUR_DISCORD_BOT_TOKEN"
-```
-
-There is no Discord storage-mode selector or separate enable checkbox. Normal
-downloads automatically use the saved value when refresh is necessary.
+In the GUI, open **Settings → Integrations**, locate **Discord Bot Token**, save
+the token, and select **Test**. **Refresh expired Discord attachment URLs** is
+on by default and can be turned off in the same card. The app migrates saved
+plaintext tokens from `settings.json` to the OS keyring when it can store them
+there successfully.
 
 ## CLI
 
 Provide a token for one process:
 
 ```powershell
-python old/cyoa_downloader.py "https://example.com/cyoa/" `
+cyoa-downloader.exe "https://example.com/cyoa/" `
   --discord-token "BOT_TOKEN"
 ```
 
-You can also set `DISCORD_BOT_TOKEN`. Use `--no-discord-refresh` to disable
-refresh for one run.
+You can also set `CYOA_DISCORD_BOT_TOKEN` or `DISCORD_BOT_TOKEN`. Use
+`--no-discord-refresh` to disable refresh for one run.
 
 ## Troubleshooting
 
@@ -79,6 +71,6 @@ refresh for one run.
 - A bot token cannot recover an attachment that was permanently deleted from
   Discord.
 
-The token is excluded from download output and redacted from logs, but it is
-plain text in the active settings file. Do not publish that file. If the token
-is exposed, reset it in the Developer Portal and save the new value.
+Keep the active settings file private. It may still contain a token if the
+keyring was unavailable. If the token is exposed, reset it in the Developer
+Portal and save the new value.

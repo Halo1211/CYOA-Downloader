@@ -6,19 +6,24 @@ CYOA Downloader processes remote URLs, archives, project JSON, HTML, CSS, JavaSc
 
 | Version | Supported |
 | --- | --- |
-| 1.1.6 | Current release |
+| 1.1.9 | Current release |
 | Earlier versions | Upgrade to the current release |
 
 ## Security boundaries
 
 The application attempts to reduce risk in these areas:
 
-- URL scheme validation for download sources.
+- URL scheme validation and destination checks on redirect hops before the
+  downloader follows them.
 - Safer path joining for URL-derived output paths.
-- Strict archive member validation to reduce ZIP slip risk.
+- Strict archive member validation, including path-component length limits
+  checked before ZIP extraction.
 - Archive extraction size/count limits to reduce decompression abuse risk.
 - Atomic settings/cache writes.
-- Log redaction for token-like and secret-like values.
+- Log redaction for token-like values, including signed itch.io URL queries.
+- Credentials such as Cookie and Authorization headers are kept out of
+  FlareSolverr requests.
+- Verify and archive integrity checks skip links and special files.
 - Non-fatal handling for missing optional dependencies.
 - Optional AI key storage modes that avoid plain settings files by default.
 
@@ -49,4 +54,4 @@ Do not include real API keys, cookies, private URLs, or personal data in the rep
 
 ## Dependency security
 
-Dependencies are not installed automatically. Users decide what to install. Optional tools such as FFMPEG, yt-dlp, Playwright, Selenium, gallery-dl, cloudscraper, and FlareSolverr should be installed from trusted sources and kept updated.
+Dependencies are not installed automatically. Users decide what to install. Optional tools such as FFmpeg, yt-dlp, itch-dl, gallery-dl, and FlareSolverr should be installed from trusted sources and kept updated.

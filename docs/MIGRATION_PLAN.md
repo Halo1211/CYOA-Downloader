@@ -31,3 +31,7 @@ Each stage is approved separately before Luna's write-enabled calls start.
 3. **The GUI gain is unproven:** Python already has heavy optimization (see PROJECT_AUDIT §4).
 4. **Local models are unreliable.** Mitigation: limit them to narrow tasks with checkable answers.
 5. **Golden-file fidelity** depends on deterministic Python output (timestamps, ordering).
+
+**Update 2026-12-03.** Rust v1.1.9 is the primary application. The workspace
+has 510 passing tests and all four parity scripts passed. See
+[Test results](TEST_RESULTS.md) for the current checks.

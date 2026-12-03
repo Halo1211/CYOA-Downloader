@@ -23,8 +23,12 @@ are bounded additions rather than unrestricted crawlers.
 2. Valid project JSON selects the Classic project-first workflow and avoids
    redundant browser scans.
 3. In-scope story links select Smart, or Browser when runtime evidence is strong.
-4. JavaScript applications without project data select Browser; ordinary
+4. JavaScript applications without project data select Browser. Ordinary
    static pages select Classic.
+
+ICC Folder and ICC ZIP also probe the CYOAP Vue `dist/` structure. A matching
+site uses the CYOAP workflow and fetches assets in parallel using the
+configured worker count, capped at 16.
 
 The manifest records the requested and effective policy, the Auto profile,
 route state, scrolls, interactions, blocked requests, and stopping reasons.
@@ -80,8 +84,9 @@ Use **Archive…** for a `.zip`/`.rar`, or **Folder…** for an unpacked viewer
 such as Lt. Ouroumov's Modded Creator. The folder is packaged into the app's
 viewer registry; the source directory is left untouched. For ICC Plus 2, the
 release updater and automatic selector require a local/offline/standalone
-bundle. An online-only asset is reported as unavailable and is never used as a
-fallback for offline output.
+bundle. An online-only asset is reported as unavailable. Auto skips missing registered
+archives. When multiple registered versions in the detected family can be
+compared, it prefers the version closest to the one requested by the project.
 
 Replacement archives are validated before files are overlaid. Modernization is
 repeat-safe: running it again updates embedded project data while preserving
@@ -130,7 +135,9 @@ Important relationships:
 1. Classic saves the entry HTML and discoverable assets.
 2. Auto inspects CYOA.CAFE metadata, project JSON, routes, and runtime signals.
 3. Static scanning examines HTML, CSS, JavaScript, `srcset`, and known dynamic
-   asset patterns.
+   asset patterns. Supported image templates such as `image/${name}.webp` can
+   be paired with names from story data and fetched in parallel within the
+   archive budgets.
 4. Smart follows in-scope same-origin story links.
 5. Routes are mapped to `routes/<slug>/index.html` and references are rewritten.
 6. Browser capture scrolls incrementally and feeds observed assets back through
@@ -162,7 +169,9 @@ Important relationships:
   such as spaces, `#`, and `%`. Quoted CSS filenames can include spaces and
   parentheses; CSS/JavaScript redirects supply the dependency base URL.
 - CSS processing skips JavaScript path inference while preserving CSS imports,
-  URL rewriting, and media conditions. Integrity checks include SVG references
+  URL rewriting, media conditions, and quoted `content:` strings. Static
+  module imports, module preloads, and recognized CDN chunk maps are localized
+  when their targets can be fetched. Integrity checks include SVG references
   and object documents and ignore iframe `src` values superseded by `srcdoc`.
 - Next.js `/_next/image` requests are mapped back to the original image,
   including `srcset` and `imagesrcset` entries.
@@ -194,26 +203,37 @@ Important relationships:
 
 ## Inspect the output
 
-Use **Serve** in the GUI or another local HTTP server. Important files include:
+Use **Serve** in the GUI or another local HTTP server. The GUI opens a folder
+picker if the last preview folder has moved. With the CLI, use `--serve` on a
+single folder download. The saved port applies unless you pass `--serve-port`.
+The server supports media seeking, and saved progress is kept unless you enable
+**Start with cleared browser storage**. Important files include:
 
 - `index.html`: archive entry point;
 - `routes/.../index.html`: saved story routes;
 - `archive_manifest.json`: decisions, mappings, progress, and failures;
 - `backup_report.txt` and failure logs: unresolved dependencies.
 
-Resume uses the manifest to retry failed or deleted pages and to retain queued
-routes when the page cap is reached. It preserves original HTML link bases,
+**Retry Assets** uses the manifest or route checkpoints to continue an archive.
+It retries failed or deleted pages and retains queued routes when the page cap
+is reached. It preserves original HTML link bases,
 including `<base href>`, and keeps existing localized navigation intact. Raise
 Maximum pages before resuming an archive that already reached its cap. New
 manifests store these bases and pending URLs; older manifests still resume from
 the available pages and failure records. Missing base metadata in an older
 archive may require a fresh download to recover the original relative links.
+An interrupted website folder is marked incomplete. Verify rejects it, and
+starting the same download again restarts that folder in place.
 
 If an image, audio file, font, stylesheet, script, or iframe dependency cannot
 be downloaded, its authored reference is preserved. The downloader does not
 delete the tag, replace the reference, or generate placeholder content. The
 failure is recorded in `failed_assets.txt`, `failed_images.txt`,
-`backup_report.txt`, or `skipped_youtube_audio.txt` as appropriate.
+`backup_report.txt`, or `skipped_youtube_audio.txt` as appropriate. The final
+failure count covers unique assets still missing after recovery, including
+failures from the mirror and deep scan. Verify notes missing `favicon.ico`,
+analytics, and dependencies reported as gone at the source. A recorded HTTP
+404 or 410 must match the dependency's URL or package path.
 It also does not replace a missing filename with a same-stem file using a
 different extension. Preserved viewer assets use the same cross-origin
 private-host protection as the main downloader; blocked requests remain in the
@@ -230,6 +250,8 @@ are missing.
 - **An image appears only after interaction:** use Browser with Safe interaction;
   complex site-specific workflows may still need custom handling.
 - **Entry page works but choices fail:** inspect the manifest and use Serve.
+- **Entry page returns HTTP 404 or 410:** the page is gone. An HTTP 429 indicates
+  rate limiting. Retry later if the host is limiting requests.
 - **Many 404s resemble code fragments:** use the current integrity checker;
   older scanners could misread JavaScript expressions.
 - **Cloudflare challenge:** configure Cloudflare/FlareSolverr in Settings and

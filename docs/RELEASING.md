@@ -5,16 +5,19 @@ reference remains under `old/` and is not part of the Windows release.
 
 ## Build and check
 
-Run from the repository root on Windows with the stable Rust toolchain:
+Run from the repository root on Windows with Rust 1.100 or newer.
 
 ```powershell
 cargo fmt --all -- --check
 cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --workspace
 cargo build --locked --release -p cyoa-desktop
 .\target\release\cyoa-desktop.exe
 ```
+
+Run the four parity scripts in [CONTRIBUTING.md](../CONTRIBUTING.md) for the
+Python reference comparisons.
 
 The release assets are the standalone desktop executable
 `CYOA-Downloader-Windows-x64.exe` and the companion archive

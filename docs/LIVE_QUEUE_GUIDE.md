@@ -1,9 +1,11 @@
 # Real queue downloads and offline checks
 
-Run the CSV queue with separate download processes and a checkpoint per URL:
+The library maintenance tools in this guide run against the Python reference.
+From the repository root, run the CSV queue with separate download processes
+and a checkpoint per URL.
 
 ```powershell
-python tools/run_live_queue.py --queue "E:\cyoa_queue.csv" --output "E:\Download" --jobs 2 --timeout 5400
+python old/tools/run_live_queue.py --queue "E:\cyoa_queue.csv" --output "E:\Download" --jobs 2 --timeout 5400
 ```
 
 Completed viewers use `Title/index.html`, without generated hash suffixes or
@@ -34,8 +36,8 @@ To reorganize older `Title [ID]/archive/index.html` results without downloading
 again, preview the complete move plan and then apply it:
 
 ```powershell
-python tools/organize_live_library.py --output "E:\Download" --report layout-plan.json
-python tools/organize_live_library.py --output "E:\Download" --apply --report layout-result.json
+python old/tools/organize_live_library.py --output "E:\Download" --report layout-plan.json
+python old/tools/organize_live_library.py --output "E:\Download" --apply --report layout-result.json
 ```
 
 The organizer requires completed checkpoint entries and no running queue jobs.
@@ -48,7 +50,7 @@ numeric suffixes, and a failed move/metadata commit rolls back prior moves.
 Check completed viewers with all outside network access blocked:
 
 ```powershell
-python tools/audit_live_viewers.py --output "E:\Download"
+python old/tools/audit_live_viewers.py --output "E:\Download"
 ```
 
 Each test serves one viewer at its own HTTP root, matching the app's **Serve**
@@ -61,8 +63,8 @@ reports even when the story itself works.
 Repairs for archives created before the latest discovery improvements:
 
 ```powershell
-python tools/repair_tiled_archives.py --output "E:\Download"
-python tools/repair_live_viewers.py --output "E:\Download"
+python old/tools/repair_tiled_archives.py --output "E:\Download"
+python old/tools/repair_live_viewers.py --output "E:\Download"
 ```
 
 The downloader now enumerates the image-overlay viewer's authored tile metadata,
@@ -88,16 +90,18 @@ retains the full settling budget to capture delayed assets. A flat page skips
 the extra scroll-reset wait. GUI event processing uses short time slices so
 large downloads do not hold the interface through a full callback batch.
 
-`python tools/benchmark_auto.py` compares fixed/adaptive waits using real
+`python old/tools/benchmark_auto.py` compares fixed/adaptive waits using real
 Chromium and the same four-gate fixture, including a delayed final asset.
-`python tools/benchmark_runtime.py` measures scanning and scheduling overhead.
+`python old/tools/benchmark_runtime.py` measures scanning and scheduling overhead.
 Reported timings depend on machine load; these are not network-speed promises.
 
-Unreleased optimization work adds incremental queue checkpoint reads during
+The Python reference uses incremental queue checkpoint reads during
 catalog refresh. Entries whose file identity changes are reread; deleted
 checkpoints return to pending. Catalog generation still checks every entry and
 writes the complete catalog. Folder titles, authored tags and numeric duplicate
 suffixes keep the same layout.
+
+## Rust website checkpoints
 
 For website archives, **Retry Assets** can continue atomic route checkpoints
 even when interruption prevented `archive_manifest.json` from being written.
@@ -109,8 +113,10 @@ finds unfinished archives through this private store and still recognizes old
 `_audit/archive-checkpoints.sqlite3` files. Opening a legacy checkpoint migrates
 its owned database and removes the old directory only when empty; unrelated
 files remain. Keep the application profile for checkpoint-based continuation.
-Moving an archive to another path loses its private checkpoint association;
-existing manifests remain available to the legacy recovery path. The separate
+Moving an archive manually changes its private checkpoint key. The saved
+manifest still supports recovery. When the Rust storage layer relocates a
+checkpoint, it preserves committed write-ahead log records and restores the
+original folder association if the move fails. The separate
 live-queue maintenance tools described above still use their library-level
 `_audit` workspace for batch logs and catalogue status.
 Resume verifies local hashes and request context. Completed routes are local

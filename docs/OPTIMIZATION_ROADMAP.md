@@ -10,6 +10,11 @@ is a qualitative progress estimate, not a weighted milestone calculation or
 an application-speed percentage. Preparing a release does not complete the
 remaining performance work.
 
+**Update 2026-12-03.** The roadmap below records the November Python
+optimization work. The Rust workspace is now primary. Its post-release fixes
+and remaining issues are tracked in [CHANGELOG.md](../CHANGELOG.md) and
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+
 ## Current status
 
 | Area | Implemented | Remaining work |

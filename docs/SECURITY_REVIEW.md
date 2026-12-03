@@ -140,3 +140,18 @@ Reviews: hybrid-team tasks `20261121-150713-sol-02b261b997`, `20261121-162113-so
 Residual risks (documented): FlareSolverr resolves and navigates on its own server, so local destination checks cannot apply (same as Python). HTTPS/SOCKS upstream proxies without credentials are passed to Chromium directly (destination checks happen at the remote proxy). A transport error right after a redirect retries the previous hop URL (one fewer retry in a rare case).
 
 Verified during real-site testing: the itch.io API key used for a test run appears in no output, log, report or settings file.
+
+## Update 2026-12-03
+
+- The HTTP client checks and vets redirect destinations before following them.
+  It rejects redirect hops through a remote-resolving proxy when it cannot pin
+  the proxy to the checked addresses.
+- FlareSolverr requests omit Cookie and Authorization headers. itch.io logs
+  redact signed URL queries. AI error logs redact secrets.
+- ZIP validation rejects member path components longer than 255 characters.
+  Archive integrity checks and Verify skip links and special files.
+- Cache reads check bucket links, and cache maintenance preserves files it
+  does not own. Viewer registry writes use a cross-process lock. Checkpoint
+  relocation preserves committed SQLite WAL records.
+- Helper process-tree cleanup on Windows is now implemented for yt-dlp,
+  FFmpeg, and plugins. The earlier open item describes the November review.

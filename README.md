@@ -39,6 +39,7 @@ Download the standalone Rust desktop app from [GitHub Releases](https://github.c
 - Modernize compatible offline viewers while preserving original files.
 - Configure proxies, DNS, Cloudflare recovery, and an optional VPN interface guard.
 - Browse CYOA Manager libraries and serve downloaded projects locally.
+- Use the English or Indonesian desktop interface, including Settings and reports.
 
 ## Quick start
 
@@ -91,7 +92,8 @@ Optional Python integrations are listed in `old/requirements-optional.txt`.
 | Pure Website Folder / ZIP | A custom website without requiring ICC project data |
 | CYOAP Vue Folder / ZIP | A dedicated backup workflow for CYOAP Vue projects |
 
-For an unfamiliar JavaScript site, choose **Pure Website Folder**, open
+ICC Folder and ICC ZIP automatically detect CYOAP Vue sites. For an unfamiliar
+JavaScript site, choose **Pure Website Folder**, open
 **Settings → JavaScript Archive Policy**, and select **Auto**. Set the page and
 depth caps, add the URL, and download. Use **Serve** to open the result through
 local HTTP; modules, fetch, and service workers may fail under `file://`.
@@ -124,13 +126,17 @@ cargo run --release -p cyoa-cli -- "https://example.com/story/" `
 # Batch queue
 cargo run --release -p cyoa-cli -- --list "examples/batch_urls.csv" -o "output"
 
-# Check an individual completed package and write checksums
+# Check a completed output folder and write checksums
 cargo run --release -p cyoa-cli -- --verify "output/story_site" --write-manifest
 ```
 
 Run `cargo run --release -p cyoa-cli -- --help` for all options. Queue mode editing,
 CSV/TXT export, and import formats are covered in the
-[GUI queue guide](docs/GUI_QUEUE_GUIDE.md).
+[GUI queue guide](docs/GUI_QUEUE_GUIDE.md). Use `--serve` with a single folder
+download to preview it over local HTTP. The CLI keeps saved game progress
+unless **Start with cleared browser storage** is enabled in the Serve preview settings.
+Default output names drop a trailing `index.html`, `index.htm`, or `index.php`
+and strip `.html` or `.htm` from other page names.
 
 ## Offline viewer modernization
 
@@ -149,9 +155,12 @@ cargo run --release -p cyoa-cli -- `
   --modernize-output "E:\CYOA\_edited"
 ```
 
-The destination must be absent or empty. The original library is preserved;
+Omit `--viewer-collection` to use the registered offline viewers. When multiple registered versions in the detected family can be compared,
+Auto prefers the closest version. The destination must be absent or empty.
+The original library is preserved;
 `conversion_report.json` records results. Replaced runtime files are backed up
-under `__original_site__`, and publisher-specific assets are retained.
+under `__original_site__`, and publisher-specific assets are retained. CLI
+modernization uses the configured proxy, DNS, and VPN guard for network fetches.
 See the [JavaScript archive guide](docs/JAVASCRIPT_ARCHIVE_GUIDE.md) for
 compatibility, runtime limits, output structure, and troubleshooting.
 
@@ -164,18 +173,20 @@ The guard checks an existing VPN interface; it does not create a VPN tunnel.
 See the [network guide](docs/NETWORK_GUIDE.md) for configuration examples.
 
 Expired Discord attachment URLs can be refreshed with a bot token supplied
-through **Settings / Maintenance**, `DISCORD_BOT_TOKEN`, or `--discord-token`.
+through **Settings → Integrations**, `DISCORD_BOT_TOKEN`, or `--discord-token`.
 Read the [Discord attachment recovery guide](docs/DISCORD_ATTACHMENTS_GUIDE.md).
 
 Expired DeviantArt image links are refreshed automatically, and blocked
 Gelbooru servers or DNS-blocked hosts are retried through a working mirror or
 public DNS. Files a site has deleted (HTTP 404/410) can be fetched from the
-Internet Archive: turn on **Settings → Wayback fallback** or pass `--wayback`.
-It is off by default because each missing file costs an extra request.
+Internet Archive when **Wayback fallback** is enabled in **Settings → Download**
+or `--wayback` is passed. It is off by default.
 
 Active settings live in `~/.cyoa_downloader/settings.json`. Portable export
 removes secret fields, but active settings may contain credentials. Never
 commit settings, tokens, API keys, cookies, or downloaded content.
+Under **Settings → Maintenance → Image cache**, a busy message appears if you
+request another cache operation while one is running.
 
 ## Optional integrations
 
@@ -185,7 +196,8 @@ commit settings, tokens, API keys, cookies, or downloaded content.
   in the local browser session. Attribution is listed in [Credits](CREDITS.md).
 - **itch.io:** enable the GUI downloader or use `--itch-only` with an installed
   `itch-dl` backend and an `ITCH_API_KEY`. HTML5 ZIPs receive cached offline
-  folders; original archives are retained.
+  folders. The downloader validates the source ZIP before reusing a cached
+  folder and retains the original archive.
 - **Media recovery:** YouTube extraction may require current `yt-dlp`,
   `yt-dlp-ejs`, Deno or another supported JavaScript runtime, and FFmpeg.
 
@@ -199,8 +211,15 @@ cargo run --release -p cyoa-cli -- --self-test
 
 For incomplete downloads, inspect `backup_report.txt`, `failed_assets.txt`,
 `failed_images.txt`, or `skipped_youtube_audio.txt`, then use **Verify**,
-**Retry Assets**, **Retry Images**, or **Retry Audio**. Missing assets retain
-their original references; the downloader does not generate placeholders.
+**Retry Assets**, **Retry Images**, or **Retry Audio**. Retry Images uses the
+`# Project Base` line in `failed_images.txt` to resolve relative paths. Keep
+that line with the report. Partial archives report the assets still missing
+after recovery. Missing assets retain their original references.
+
+Deleted entry pages report HTTP 404 or 410. An HTTP 429 means the server
+limited the request. Verify treats a missing `favicon.ico`, analytics scripts,
+and dependencies recorded as gone at the source as notes. Verify fails an
+unfinished website folder. Download the same URL again to restart it in place.
 
 Include your version, output mode, reproduction steps, and sanitized logs in
 [a bug report](https://github.com/Halo1211/CYOA-Downloader/issues/new/choose).
@@ -211,7 +230,8 @@ Report security issues through the process in [SECURITY.md](SECURITY.md).
 The Rust CLI and desktop application are the primary implementation. The
 workspace manifest is at the repository root; crates live in `crates/`.
 The Rust application shares settings and fixture-tested output formats with the
-Python reference.
+Python reference. [Feature parity](docs/FEATURE_PARITY.md) records intentional
+differences.
 
 ```powershell
 cargo build --release -p cyoa-cli -p cyoa-desktop
@@ -221,6 +241,7 @@ cargo build --release -p cyoa-cli -p cyoa-desktop
 
 See the [Rust application guide](docs/RUST_GUIDE.md) and
 [test results](docs/TEST_RESULTS.md).
+
 ## Development and Windows builds
 
 ```powershell
@@ -242,8 +263,9 @@ request counts, memory results, and limitations. The
 Benchmarks use temporary data. Run them separately from builds and heavy tests.
 Browser fixtures require Playwright Chromium; GUI fixtures require a desktop.
 
-The suite covers GUI/CLI dispatch, downloads, packages, network settings,
-storage, previews, and integrations. To run optional live checks, set
+The Rust workspace has 510 passing tests. The four parity scripts are listed
+in the [contribution guide](CONTRIBUTING.md). For optional Python reference
+checks, set
 `CYOA_GUI_SMOKE=1` and `CYOA_RUNTIME_SMOKE=1` with a graphical desktop and
 installed Playwright Chromium. Run a focused group with `pytest -k`, such as
 `python -m pytest -q old/tests -k discord_attachments`.

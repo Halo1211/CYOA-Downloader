@@ -18,3 +18,7 @@
 | DL-14 | 2026-11-21 | Plugins exchange request/reply through per-call temp files instead of pipes | A plugin descendant inheriting the pipe could block a reader thread forever; no unsafe Job Object code needed | Windows Job Objects (unsafe FFI) |
 | DL-15 | 2026-11-22 | Browser cookies come from `yt-dlp --cookies-from-browser` (exported into a private temp jar, deleted after parsing) instead of a Rust port of browser_cookie3 | No browser-database decryption code or crypto dependencies in this project; yt-dlp is already required for audio and handles more Chromium encryption variants. Owner approved porting F-045 (D3) | Native DPAPI/AES-GCM decryption (unsafe FFI, new crates) |
 | DL-16 | 2026-11-22 | Make root `crates/` the primary Rust workspace, keep Python runnable under `old/`, and keep parity fixtures/scripts public; ignore local AI configuration and installed skill collections | Clear Rust-first layout with reproducible public parity evidence; keep machine-specific agent tooling out of releases | Workspace under `rust/`; committing local AI skill bundles |
+
+**Update 2026-12-03.** DL-13's automatic website recovery still runs before
+finalization. Wayback is a separate, per-download opt-in. The final archive
+report counts the assets still missing after recovery.

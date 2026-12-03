@@ -2,6 +2,11 @@
 
 **Current status (2026-11-22):** Rust is the primary application; the Python reference remains runnable under `old/`. All numbered migration features have Rust implementations. Remaining behavior differences and checks not performed are listed in `docs/FEATURE_PARITY.md` and `docs/TEST_RESULTS.md`. The only intentionally omitted solver is the optional cloudscraper path. Run Cargo commands from the repository root; crates are in `crates/`. See `README.md` for current commands.
 
+**Update 2026-12-03.** The post-release fixes are recorded in
+[CHANGELOG.md](../CHANGELOG.md). The workspace has 510 passing tests and all
+four parity scripts passed. See [Test results](TEST_RESULTS.md) for real-site
+outcomes and [Known issues](KNOWN_ISSUES.md) for remaining limits.
+
 **Repository layout:** parity scripts are in `scripts/`, fixtures in `fixtures/`, and Python reference sources, tests, and tooling are in `old/`.
 
 **Release status (2026-11-22):** GitHub Actions run [44959993152](https://github.com/Halo1211/CYOA-Downloader/actions/runs/44959993152) built the Rust binaries successfully, then failed in `scripts/third_party_notices.py` because `cargo metadata --offline` exited 101; artifact upload and release publication were skipped. The license packaging now uses locked online metadata and includes a companion license archive. This workflow correction has not yet run on GitHub; the existing `v1.1.6` tag still points to the failed run revision.

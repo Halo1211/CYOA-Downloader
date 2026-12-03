@@ -13,13 +13,13 @@ The manifest is `~/.cyoa_downloader/plugins/plugins.json`:
 ]}
 ```
 
-- `command` is started directly, never through a shell. Relative paths resolve inside the plugins folder, which is also the working directory.
+- `command` is started directly, never through a shell. Relative executable paths resolve against the plugins folder, which is also the working directory. A bare command can be resolved through PATH.
 - Names must be unique per kind. A duplicate is ignored, like Python's `register` without `override`.
 - Without a manifest, no plugin runs and nothing extra is spawned.
 
 ## Protocol
 
-Each call starts the program and writes one JSON line to stdin. The program prints one JSON line to stdout and exits. The reply is limited to 4 MiB and 20 seconds; a program that times out is killed. Failures are logged at debug level and ignored, as in Python.
+Each call starts the program with one JSON line on stdin. The program prints its JSON reply to stdout and exits successfully. The app backs stdin and stdout with temporary files. The reply is limited to 4 MiB and the call to 20 seconds. The app cancels or terminates an over-limit process tree. Failures are logged at debug level and ignored.
 
 | Kind | Request | Reply |
 |---|---|---|

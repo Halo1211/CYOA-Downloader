@@ -4,6 +4,10 @@
 
 Last update: 2026-11-18 ~02:30. Branch `migration/python-to-rust`. Nothing has been pushed.
 
+**Update 2026-12-03.** The migration is complete. The Rust workspace has 510
+passing tests and all four parity scripts passed. See
+[Test results](TEST_RESULTS.md) for the latest real-site runs.
+
 ## Executive summary
 
 - Phases 0–2 are done: environment, audit and architecture.

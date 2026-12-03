@@ -27,3 +27,8 @@ New module `cyoa_integrations::offline_viewers` with `registry.rs`, `inject.rs`,
 
 ## Test isolation
 Viewer tests set `USERPROFILE`/`HOME` to a temp dir, so the real `~/.cyoa_downloader/offline_viewers` is never touched.
+
+**Update 2026-12-03.** The modernizer and viewer settings are implemented.
+`--modernize-library` uses registered viewers when `--viewer-collection` is
+omitted. Auto skips missing archives and can select the closest registered
+version in the detected family. See the [JavaScript archive guide](JAVASCRIPT_ARCHIVE_GUIDE.md).

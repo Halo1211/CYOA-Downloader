@@ -50,3 +50,8 @@ Owner decision D4 approves porting AI integration and replacing Python plugins w
 
 1. Approve stages A1 to A4 as described?
 2. P1: is the external-process JSON protocol acceptable, or should user plugins be dropped, keeping only the built-ins?
+
+**Update 2026-12-03.** AI Assist and external-process plugins are implemented.
+Session keys stay bound to their providers, credential tests honor the VPN
+guard, and AI hostname checks use bounded workers. The implemented plugin
+protocol is in [Plugins](PLUGINS.md).

@@ -1,12 +1,12 @@
 # Benchmarks
 
-**No Python baseline or Rust measurements have been recorded yet.** Do not quote numbers until this table is filled from actual runs.
+The Python and Rust measurements recorded during migration are listed below. See [Test results](TEST_RESULTS.md) for current test coverage.
 
 Hardware (per the owner): i7-13620H, 32 GB RAM, RTX 4070 Laptop. OS: Windows 11 Pro 22631.
 
 ## Plan
 
-Use the existing Python harnesses so Python and Rust are measured the same way:
+The migration benchmark plan used the Python harnesses under `old/tools/` as the comparison baseline.
 
 | Metric | Python harness | Rust equivalent (to be built) |
 |---|---|---|
@@ -20,12 +20,6 @@ Use the existing Python harnesses so Python and Rust are measured the same way:
 | Cancellation latency | — | New for both |
 
 Record for each run: commit, build profile, dataset, concurrency, repetitions (≥5), median and p95.
-
-## Results
-
-| Metric | Python | Rust | Δ | Date / commit |
-|---|---|---|---|---|
-| (none yet) | | | | |
 
 ## Session 4 measurements (2026-11-18, i7-13620H, Windows 11, release build)
 

@@ -15,7 +15,13 @@ The bundled helper is provided only for localhost/offline preview, debugging, ac
 
 ## Optional external tools and libraries
 
-Depending on installed dependencies and enabled features, the downloader may interoperate with:
+The Rust app can use installed Chromium browsers (Chrome, Edge, or Brave),
+FlareSolverr, yt-dlp and FFmpeg, gallery-dl, itch-dl, and system `tar` for RAR
+viewers. It also integrates with CYOA Manager for local library registration.
+See [Third-party notices](docs/THIRD_PARTY_NOTICES.md) for bundled Rust libraries
+and fonts.
+
+The Python reference under `old/` uses these optional tools and libraries:
 
 - requests / urllib3 for HTTP downloads and retry handling.
 - BeautifulSoup / bs4 for HTML parsing.
@@ -29,7 +35,6 @@ Depending on installed dependencies and enabled features, the downloader may int
 - gallery-dl for optional gallery/post fallback.
 - selenium / playwright for optional browser-based fallback detection.
 - keyring for optional safer AI API key storage.
-- CYOA Manager integration for optional local library registration/import/export.
 
 Each third-party project remains under its own license.
 

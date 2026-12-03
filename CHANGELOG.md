@@ -6,14 +6,14 @@ instructions are in [README.md](README.md) and the linked guides.
 ## v1.1.9 — December 2, 2026
 
 ### Fixes
-- Audit fixes (round 3): redirect hops are checked against private addresses, DNS honours record TTLs and tries alternate addresses, sturdier JSON5, Retry Images resolves relative paths, YouTube-only progress, Wayback recovery only when enabled, partial archives report real failure counts, itch.io HTML5 cache validation and redacted signed URLs, CSS `content:` strings preserved, JS module imports and CDN chunk maps localized, bounded DNS/AI helper threads, closest-version viewer fallback.
-- Cloudflare Auto mode gives up on a host once its challenge could not be solved, instead of spending minutes on every further image from it, and an unsolved challenge goes straight to the browser fallback without slowing the rest of that host (Danbooru CDN links could stall a batch for hours).
+- Audit fixes (round 3): redirect hops are checked against private addresses, DNS honours record TTLs and tries alternate addresses, sturdier JSON5, Retry Images resolves relative paths using `# Project Base` in `failed_images.txt`, YouTube-only progress, Wayback recovery only when enabled, partial archives report real failure counts, itch.io HTML5 cache validation and redacted signed URLs, CSS `content:` strings preserved, JS module imports and CDN chunk maps localized, bounded DNS/AI helper threads, closest compatible registered viewer version fallback.
+- Cloudflare Auto mode remembers an unsolved challenge for 10 minutes for the same scheme, host, and solver settings. Challenged assets can proceed to browser fallback without repeating the solver timeout for each image.
 - Image-search proxy links (DuckDuckGo `iu/?u=`, Google `imgres`) that no longer answer fall back to the original image they wrap.
-- CYOAP Vue assets download in parallel (up to the worker setting) instead of one at a time.
+- CYOAP Vue assets download in parallel using the configured worker count, capped at 16.
 - A rejected Discord bot token (HTTP 401/403) is reported once and expired Discord links are skipped for the rest of the run, instead of failing every link.
 - Batch lists with an unknown file extension are read as plain text (falling back to CSV) instead of being rejected.
 - Audit fixes (downloads): quoted CSS `url("a (1).png")` and cache-busted Markdown images are found; document links (`.pdf`, `.html`) are no longer fetched as images; malformed `Content-Type` values never reach project JSON; CYOAP skips HTML error pages served as assets or nodes; template image guesses no longer produce `-suffix` or root-level noise; failures of cache-busted guesses whose file was saved one folder deeper are dropped.
-- Audit fixes (Serve): the CLI no longer clears saved game progress unless `serve_clear_on_start` is on, only serves the folder the download produced, and exits non-zero when the server cannot start; byte-range requests (media seeking), port 80, `.cjs` scripts and non-ASCII file names work; links to folders outside the preview answer 404.
+- Audit fixes (Serve): the CLI no longer clears saved game progress unless `serve_clear_on_start` is on, only serves the folder a single download produced, ignores `--serve` in batch mode, and exits non-zero when the server cannot start; byte-range requests (media seeking), port 80, `.cjs` scripts and non-ASCII file names work; links to folders outside the preview answer 404.
 - Audit fixes (GUI): job status, progress card, Retry results, update results and several labels follow the selected language; network settings save only edited fields; session AI keys stay bound to their provider; credential tests honour the VPN guard; a moved preview folder reopens the picker; withdrawn releases clear their button.
 - Audit fixes (safety): credentials are not forwarded to FlareSolverr or written to AI error logs; integrity and verify checks ignore links and special files; verify matches 404 reports by exact status and package path; viewer selection skips registered viewers whose archive is gone; the viewer registry is locked across app instances.
 - Audit fixes (network, storage): truncated UDP DNS replies retry over TCP, DoH honours the port override, DNS names are length-checked and ISP-block marks expire; FlareSolverr sessions start with the selected proxy and its URL keeps `/v1` in the path; the image cache never deletes foreign files, never stores what it cannot read back, checks bucket links on read and keeps other instances' mappings on a read error; checkpoint relocation keeps WAL data and survives a failed move; ZIPs with over-long path components are rejected before extraction.
@@ -23,15 +23,14 @@ instructions are in [README.md](README.md) and the linked guides.
 - Interrupted downloads: an unfinished website folder is marked, `--verify` fails it, and downloading again restarts it in place instead of leaving the half-finished copy next to a new `_1` folder.
 - Settings import keeps Serve, itch.io, gallery-dl, theme, UI scale, Discord refresh, CYOAP Vue first and Wayback settings instead of dropping them as unknown; `settings.json` records the running app version.
 - CLI Modernize works without `--viewer-collection` (uses the registered offline viewers) and honours the proxy, DNS and VPN guard.
-- `--verify`: analytics scripts and a missing favicon are notes, not failures; a folder holding only logs fails.
+- `--verify`: analytics scripts, a missing `favicon.ico`, and dependencies with a matching HTTP 404/410 in the package reports are notes. A folder holding only logs fails.
 - `-L` with a missing local file says so; `--write-manifest` requires `--verify` instead of being ignored.
 - Help / Guide: CLI examples use `cyoa-downloader.exe` and the current flags.
 - CYOAP Vue sites are detected automatically in ICC Folder/ZIP modes, not only when CYOAP mode or "CYOAP Vue first" is chosen.
 - Custom JS sites: images named in story data and loaded through a script template (`image/${name}.webp`, `imageSrc + "card/" + id + ".webp"`) are now downloaded, checked folder by folder and fetched in parallel.
 - Pure Website / ICC folders: files the saved pages still reference but no stage fetched are downloaded before the report is written.
 - Reports no longer list hundreds of false failures: guessed paths that the server does not have, a file found under another folder, or a Google Fonts file re-resolved against the stylesheet host.
-- `--verify`: a file the source server itself answers 404 for, or any missing `favicon.ico`, is a note instead of a blocking issue.
-- Clearer errors: a deleted page says "HTTP 404 — the page is gone" (instead of suggesting another mode), a rate-limited page says HTTP 429, and an unreachable asset host says "connection failed" instead of "fetch_response returned None".
+- Clearer errors: deleted pages report HTTP 404 or 410, rate-limited pages report HTTP 429, and unreachable asset hosts report a connection failure.
 - Output names no longer include the page file: `CYOAs/BranchingHeart/index.html` is saved as `CYOAs_BranchingHeart`, not `CYOAs_BranchingHeart_index.html`.
 
 ## v1.1.8 — December 2, 2026

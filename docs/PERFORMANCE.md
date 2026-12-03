@@ -10,6 +10,11 @@ and repository lint. The offline self-test passed **39/39**. Release checks are
 repeated against the versioned Windows artifacts before publication. Optional
 GUI/browser tests require a desktop and installed Playwright Chromium.
 
+**Update 2026-12-03.** These measurements describe the Python reference. Run
+the relative `tools/` and `tests/` commands below from `old/`. The tests
+counted here are historical. See [Benchmarks](BENCHMARKS.md) for Rust timings
+and [Test results](TEST_RESULTS.md) for the current workspace results.
+
 ## Measurement conventions
 
 - Use isolated profiles, temporary output, and local servers or synthetic data.

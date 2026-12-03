@@ -2,11 +2,37 @@
 
 > **Status 2026-11-22.** All numbered feature rows below have a Rust implementation. The final porting items recorded this date are F-045 browser cookies, yt-dlp browser-cookie retry, route-archive continuation, and bundled-viewer registration. The cloudscraper solver remains intentionally omitted because Python also falls back to a plain request when that optional package is absent; FlareSolverr is supported. Rows and later sections record behavior differences and checks still not performed. The first status table is a historical snapshot; use the numbered F-rows and `docs/TEST_RESULTS.md` for current feature coverage.
 
+## Update 2026-12-03
+
+The v1.1.9 workspace has 510 passing tests. All four parity scripts passed
+(`e2e_parity.sh`, `viewer_parity.sh`, `website_parity.sh`, `gui_e2e.sh`).
+See [Test results](TEST_RESULTS.md) for the live samples.
+
+- **Outputs and reports (F-024–F-025, F-033):** default names omit the index
+  page or the `.html`/`.htm` extension. `failed_images.txt` includes the project
+  base for relative retries. Website results count unique failures remaining
+  after recovery. Interrupted website folders fail Verify and restart in place
+  on a fresh download.
+- **Website mirroring (F-026–F-030, F-036):** ICC Folder/ZIP probes for CYOAP Vue.
+  Mirroring preserves CSS `content:`, localizes supported module imports and
+  CDN chunk maps, and fetches assets inferred from image templates.
+- **Network and recovery (F-012, F-017, F-019):** redirect hops receive the
+  destination checks described in the [network guide](NETWORK_GUIDE.md).
+  Truncated UDP DNS responses retry over TCP, address sets use record TTLs, and
+  direct connections can try alternate addresses. Wayback recovery follows
+  the individual download's setting.
+- **Viewer and Serve (F-037, F-039):** viewer selection skips missing archives
+  and can rank comparable versions by proximity. The CLI serves only the
+  folder produced by a single download and clears progress only when enabled.
+- **Desktop and settings (F-048–F-050, F-053):** AI Assist works from the main
+  window. Status and result text follow the selected language. Existing
+  settings survive import, and overlapping cache actions show a busy message.
+
 ## Release CI follow-up (2026-11-22)
 
 The offline viewer output-tree fixture compares Rust and Python results, masking only generated timestamps and normalizing LF/CRLF differences in text reports. The remaining CI failure was this cross-platform line-ending mismatch; full Windows workspace tests pass after normalizing it. The next Linux CI run also exposed that generated archive-verdict ZIP fixtures were ignored; the baseline ZIP files are now tracked.
 
-## Status update (2026-11-18 ~05:45) — this section overrides the row statuses below
+## Status snapshot (2026-11-18 ~05:45)
 
 | ID | Status | Evidence |
 |---|---|---|
@@ -56,11 +82,10 @@ The offline viewer output-tree fixture compares Rust and Python results, masking
 Known parity gaps:
 - ZIP duplicate detection uses `to_lowercase`, where Python uses `casefold` (ß).
 - Some settings edge numerics: huge ints, NaN, unpaired surrogates.
-- History has no inter-process file lock.
 
 Statuses: NOT_STARTED · IN_PROGRESS · IMPLEMENTED · TESTED · REVIEWED · VERIFIED · BLOCKED.
 
-Every feature below is **NOT_STARTED**. This is the Phase 1 inventory; Phase 3 adds detailed inputs and outputs, fixtures and tests to each row.
+The feature inventory below records the original migration stages and later implementation notes.
 
 Agent: L = Luna, S = Sol review, C = Claude, M = MiMo proposal (verified), X = external executable.
 
@@ -115,19 +140,19 @@ Python source paths in the feature inventory are relative to `old/cyoa_downloade
 | F-045 | Browser cookie import | `network/browser.py` | cyoa-engine | 6 | L | DONE (2026-11-22): `cyoa_engine::browser_cookies` exports a profile's cookie jar through `yt-dlp --cookies-from-browser` into a private temp file (parsed, then deleted); used by the asset fetch cookie attempt (chrome, edge, firefox; Python order) and by the yt-dlp audio loop (chrome, edge, brave, chromium, firefox × profiles, lock errors skip a browser). Difference: no browser_cookie3 decryption of its own (yt-dlp handles DPAPI/App-Bound where possible). Off in unit tests and with `CYOA_DISABLE_BROWSER_COOKIES=1`. |
 | F-046 | Selenium fallback | various | — | — | — | REPLACED (s8): the Selenium step (`drv.get(url)` then in-page `fetch` with credentials) runs on the same CDP browser in `BrowserTransport::fetch_headless` (D3). |
 | F-047 | CLI (about 90 flags) | `cli.py` | cyoa-cli | 4→8 | L | Flag names kept |
-| F-048 | GUI: queue (virtual), log, progress, run controls | `gui/*` | cyoa-desktop | 9 | L+S | s8: Python layout ported: titlebar, 248px mode sidebar with sections/selection bar/info box, Input header (Credits/Diagnostics/Help), URL+Filename+Add URL, option rows, output folder, queue with BADGE_COLORS mode badges, Row A (Download All, Cancel, Start/Stop Serve, Folder, progress) and Row B pills, LOG panel; Python palette (dark/light) + Segoe UI/Consolas; theme_mode System/Light/Dark saved to settings.json. Queue rows now wait for Download All (Python behaviour). Disabled with tooltip (not ported): AI Assist (s8d: language toggle, Auto, Pause, Retry ×3, Reports, Export List, Preview pre-flight now ported). 100k rows: 0.19 ms/frame (release, headless). s8b: compared screenshot-by-screenshot with the Python window (docs/gui-python-reference.png vs docs/gui-rust-current.png): same layout, palette, logo, Segoe UI/Segoe UI Emoji icons, font sizes (customtkinter logical px), option rows (Threads/Retry/BW/Proxy/DNS presets; Fonts/Font Analysis/Cloudflare/HTTP/2/YT Audio), progress card + LOG; Auto (detect) mode ported (`cyoa_engine::auto_detect`, resolved in the worker). Remaining visual diffs: a few px of sidebar spacing, no queue scrollbar track, ID language toggle disabled |
+| F-048 | GUI: queue (virtual), log, progress, run controls | `gui/*` | cyoa-desktop | 9 | L+S | s8: Python layout ported: titlebar, 248px mode sidebar with sections/selection bar/info box, Input header (Credits/Diagnostics/Help), URL+Filename+Add URL, option rows, output folder, queue with BADGE_COLORS mode badges, Row A (Download All, Cancel, Start/Stop Serve, Folder, progress) and Row B pills, LOG panel; Python palette (dark/light) + Segoe UI/Consolas; theme_mode System/Light/Dark saved to settings.json. Queue rows now wait for Download All (Python behaviour). s8d added the language toggle, Auto, Pause, Retry ×3, Reports, Export List and Preview pre-flight. AI Assist later became functional. 100k rows: 0.19 ms/frame (release, headless). s8b: compared screenshot-by-screenshot with the Python window (docs/gui-python-reference.png vs docs/gui-rust-current.png): same layout, palette, logo, Segoe UI/Segoe UI Emoji icons, font sizes (customtkinter logical px), option rows (Threads/Retry/BW/Proxy/DNS presets; Fonts/Font Analysis/Cloudflare/HTTP/2/YT Audio), progress card + LOG; Auto (detect) mode ported (`cyoa_engine::auto_detect`, resolved in the worker). Remaining visual diffs in the s8b comparison: a few px of sidebar spacing and no queue scrollbar track |
 | F-049 | GUI: settings panels (network, viewers, archive, AI…) | `gui/final_behaviors.py`, `panels/*` | cyoa-desktop | 9 | L | DONE (s8): Settings rebuilt as Python `_settings_dashboard_panel` (`cyoa-desktop/src/settings_dashboard.rs`): left navigation Download / Network / Integrations / Viewers / Maintenance with Python keyword search; cards with Python titles, texts, ranges and statuses: Default Auto Output, YouTube cookies, itch.io key (OS keyring, no silent plaintext fallback: DL-5), JavaScript archive policy (clamped like `_save_archive`), Download Features switches (deep scan, selenium, serve, cheat, gallery-dl smart/off, itch), AI Assist, CYOA Manager, gallery-dl config (create + edit), Discord token (save, Test via `/users/@me`), viewers, settings file/folder, export/import, image cache (stats, GB limit with Python `:g`, show folder, clear with confirmation). GUI runs now honour the saved switches (deep scan, selenium, gallery-dl, itch, yt-dlp cookies). Differences: egui widgets instead of CustomTkinter cards (same content and order); Python messageboxes become the status line; Discord save does not set the process env var (unsafe in Rust 2024); not compared visually (screen capture unavailable). |
-| F-050 | GUI: library, history, results, cache, diagnostics panels | `gui/*_panel.py`, `cache_maintenance.py` | cyoa-desktop | 9 | L | s8: Library (CYOA Manager), Updates / Batch Check Center (filters, TOTAL·CURRENT·UPDATED·ERROR, Queue / Queue Updated), Viewers, Diagnostics, Credits, Help windows. s8d: Reports Center (`reports_panel.rs`: badges, 4 filters, cards, Export CSV with Python FIELDS/CRLF, Copy Failed sections). Asset rows use the asset name with error "download failed" (Python keeps per-asset error telemetry). Not ported: cache manager panel |
+| F-050 | GUI: library, history, results, cache, diagnostics panels | `gui/*_panel.py`, `cache_maintenance.py` | cyoa-desktop | 9 | L | s8: Library (CYOA Manager), Updates / Batch Check Center (filters, TOTAL·CURRENT·UPDATED·ERROR, Queue / Queue Updated), Viewers, Diagnostics, Credits, Help windows. s8d: Reports Center (`reports_panel.rs`: badges, 4 filters, cards, Export CSV with Python FIELDS/CRLF, Copy Failed sections). Reports now show per-asset errors, including for jobs that fail at the end. Image cache maintenance is available in Settings |
 | F-051 | Diagnostics: dependency check, self-test, startup report | `diagnostics/*` | cyoa-cli | 8 | L | s8: `--dependency-check` (Python layout; lists Rust built-in capabilities and the external tools the port runs instead of Python modules — intentional) and `--self-test` (Python format, 15 offline safety checks). GUI Diagnostics window runs both. Startup timing report not ported |
 | F-052 | Update check | `diagnostics/updates.py` | cyoa-cli | 8 | L | s8: app update check (GitHub releases, Python `_ver` comparison) and history batch check (Range bytes=0-0 + identity probe, ETag/Last-Modified/identity length, bounded 1-32 workers, cancel) — unit tests + wiremock test; GUI Updates panel. Desktop notifications not ported |
-| F-053 | Localization (`--language`) | `cli.py`, gui | cyoa-desktop | 9 | L | s8: GUI ID/EN toggle (saved `language`): 208 English->Indonesian pairs generated from the Python `_tr`/widget tables (fixtures/make_i18n.py -> i18n_table.rs); main window, sidebar, pills and buttons translated; untranslated strings stay English exactly where Python has no pair. Popup windows (Library, Viewers, Updates, Reports, Pre-flight) are English-only. CLI --language not ported |
+| F-053 | Localization (`--language`) | `cli.py`, gui | cyoa-desktop | 9 | L | s8: GUI ID/EN toggle (saved `language`): 208 English->Indonesian pairs generated from the Python `_tr`/widget tables (fixtures/make_i18n.py -> i18n_table.rs); v1.1.9 extends Indonesian localization to settings, dialogs, panels, progress and results. CLI --language not ported |
 | F-054 | Logging (file plus GUI) | `logging_setup.py`, `gui/logging_ui.py` | all | 1 | L | `tracing` |
-| F-055 | Windows packaging | `.github/workflows/windows-build.yml`, `old/CYOA-Downloader.spec`, `old/tools/build_windows.ps1` | — | 10 | C | Rust Windows release workflow builds the desktop executable and a companion third-party license archive. `cargo build --locked --release -p cyoa-desktop` succeeded in the failed v1.1.6 Actions run; packaging failed at the license metadata step. Workflow fix is prepared but awaits a fresh tag run. Python packaging reads the root `VERSION` file. |
+| F-055 | Windows packaging | `.github/workflows/windows-build.yml`, `old/CYOA-Downloader.spec`, `old/tools/build_windows.ps1` | — | 10 | C | Rust Windows release workflow builds the desktop executable and a companion third-party license archive. The v1.1.6 failure at the license metadata step is recorded in TEST_RESULTS.md. The current workflow uses locked metadata and publishes both release assets. Python packaging reads the root `VERSION` file. |
 
-## Untested behaviors (to record)
+## Test coverage notes
 
-- 21 Python tests are skipped (live, GUI and Playwright). The browser, GUI-smoke and live-network paths have no automated baseline.
-- F-028 not exercised end to end: proxy credentials through `Fetch.authRequired`, the project-image headless fallback in `fetch_one` (logic only; needs an asset that fails over HTTP but loads in a browser), FlareSolverr cookie/UA hand-off into the browser, a real JS-only CYOA site, cancellation in the middle of a capture.
+- The 2026-11-18 Python baseline skipped 21 opt-in tests. Rust has automated GUI dispatch and local Chromium coverage, plus the recorded live-network runs in TEST_RESULTS.md.
+- The migration audit did not independently exercise every F-028 browser path, including FlareSolverr cookie/UA hand-off and cancellation mid-capture. See TEST_RESULTS.md for the tested browser and website workflows.
 
 ## GUI layout deviations (2026-11-21, screenshot-verified)
 - Updates: Python has no main-row Updates pill; Rust opens the Batch Check Center from Settings > Maintenance > Updates.

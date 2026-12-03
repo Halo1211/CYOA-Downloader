@@ -6,7 +6,7 @@ Portability classes:
 - **B** — browser automation over the Chrome DevTools Protocol (CDP)
 - **D** — defer or drop, which needs owner approval
 
-The crates listed are candidates. Each version and API must be checked against official docs (Context7 or docs.rs) before it is added. **Nothing in this table has been added yet.**
+This table records the migration candidates. For the current workspace, see [Cargo.toml](../Cargo.toml), the crate manifests and [Third-party notices](THIRD_PARTY_NOTICES.md).
 
 | Python | Used for | Required? | Class | Rust candidate | Risk / parity note |
 |---|---|---|---|---|---|
@@ -39,3 +39,7 @@ Infrastructure: `tokio`, `tokio-util` (CancellationToken), `futures`, `tracing`,
 Dev: `wiremock`, `proptest`, `insta`, `criterion`.
 
 **Selenium, browser-cookie3 and cloudscraper would be removed or deferred. That needs owner approval (decision D3).**
+
+**Update 2026-12-03.** The Rust browser path uses CDP in place of Selenium and
+Playwright. yt-dlp handles cookie export, the Rust network crate implements
+custom DNS, and FlareSolverr is the supported external Cloudflare solver.

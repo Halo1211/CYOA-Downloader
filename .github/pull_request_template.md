@@ -20,12 +20,11 @@ Briefly describe what this pull request changes and why.
 
 Confirm the gate suite passes locally:
 
-- [ ] `python -m compileall -q cyoa_downloader.py cyoa_downloader_app`
-- [ ] `python cyoa_downloader.py --help`
-- [ ] `python cyoa_downloader.py --dependency-check`
-- [ ] `python cyoa_downloader.py --self-test` (state the passing/total count)
-- [ ] `python -m ruff check .`
-- [ ] `python -m pytest -q`
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo check --all-targets`
+- [ ] `cargo clippy --all-targets -- -D warnings`
+- [ ] `cargo test --workspace` (state the passing count)
+- [ ] Relevant parity checks from [CONTRIBUTING.md](../CONTRIBUTING.md)
 
 ## Notes for the maintainer
 

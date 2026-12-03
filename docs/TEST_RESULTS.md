@@ -80,3 +80,20 @@ Gates on the final tree: `cargo fmt --all -- --check`, `cargo clippy --all-targe
 - `cargo test`: 380 passed, 3 ignored, 0 failed. This includes the cache eviction regression and the local Chromium browser integration test (3/3).
 - Sol's focused `cargo test --locked -p cyoa-net`: 67 passed; browser-cookie regression suite 5/5 and bandwidth throttle suite 4/4 passed.
 - Real VPN software, user browser cookie stores, remote proxies, and production website behavior were not tested.
+
+## 2026-12-03 (post-release audit and real sites)
+
+- Rust workspace: 510 tests passed.
+- Parity scripts: `scripts/e2e_parity.sh`, `scripts/viewer_parity.sh`,
+  `scripts/website_parity.sh`, and `scripts/gui_e2e.sh` all passed.
+
+| Sample | Group | Completed | Page failures |
+|---|---|---:|---|
+| Initial | Special sites | 5/5 | — |
+| Initial | Web | 12/15 | 3 deleted pages (HTTP 404) |
+| Initial | CYOA.CAFE | 15/15 | — |
+| Fresh | Web | 18/20 | 2 deleted pages (HTTP 404) |
+| Fresh | CYOA.CAFE | 20/20 | — |
+
+The only asset failures in these runs were expired Discord CDN links, rule34
+responses with HTTP 403, and removed gstatic or Behance images.

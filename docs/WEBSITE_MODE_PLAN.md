@@ -23,3 +23,8 @@
 - Cross-origin internal screening.
 - At most 10 redirects, with credentials stripped cross-origin.
 - `validate_integrity` traversal tests.
+
+**Update 2026-12-03.** ICC and Pure Website modes are implemented. The latest
+mirroring changes cover CSS `content:`, supported JS module and CDN chunk
+localization, image-template assets, and final failure counts after recovery.
+See the [JavaScript archive guide](JAVASCRIPT_ARCHIVE_GUIDE.md).

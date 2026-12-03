@@ -22,7 +22,7 @@ Recorded 2026-11-18 during Phase 0. All values come from commands run in this se
 | cargo-llvm-cov | 0.9.1 | OK |
 | Python | 3.12.10 | OK |
 
-The repository has no Cargo workspace yet.
+At the time of this snapshot, the repository had no Cargo workspace.
 
 ## Python baseline
 
@@ -49,3 +49,7 @@ The skipped tests need a desktop, Playwright Chromium, or live opt-in environmen
 ## Skills
 
 The project skills are present in `.claude/skills`: feature-parity, gui-performance, hybrid-orchestrator, migrate-to-rust, rust-best-practices and rust-engineer. Superpowers is installed. Context7 MCP is available for checking crate APIs during implementation.
+
+**Update 2026-12-03.** The primary Rust workspace is at the repository root.
+The Python reference and its tests are under `old/`. See
+[Test results](TEST_RESULTS.md) for current workspace and parity results.

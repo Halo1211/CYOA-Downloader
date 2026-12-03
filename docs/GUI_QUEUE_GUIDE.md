@@ -35,15 +35,19 @@ The `auto` mode is preserved across export and import. Internal fields such as
 the job identifier are intentionally not exported.
 
 Local TXT and CSV imports recognize UTF-8, UTF-16, and UTF-32 Unicode BOMs.
-Use CSV when a queue field contains a pipe (`|`) or a line break. TXT cannot
+An unfamiliar or missing extension is accepted. A CSV header selects CSV.
+Otherwise, the importer tries TXT first and falls back to CSV if it finds no
+items. Use CSV when a queue field contains a pipe (`|`) or a line break. TXT cannot
 represent those values; export reports an error and preserves the previous file.
 
 ## Measuring GUI responsiveness
 
-Run the offline Tk benchmark with an isolated settings profile:
+For the Rust queue frame benchmark, see [Benchmarks](BENCHMARKS.md). The
+following Tk benchmark applies to the Python reference. Run it with an
+isolated settings profile from the repository root.
 
 ```powershell
-python tools/benchmark_gui_latency.py --output gui-latency.json --assert-max-ms 100 --assert-log-p95-ms 250 --assert-progress-all
+python old/tools/benchmark_gui_latency.py --output gui-latency.json --assert-max-ms 100 --assert-log-p95-ms 250 --assert-progress-all
 ```
 
 The benchmark uses a mapped, transparent window and exercises the real log,

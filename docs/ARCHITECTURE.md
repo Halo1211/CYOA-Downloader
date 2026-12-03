@@ -4,6 +4,11 @@ Status 2026-11-22: implemented, with Rust workspace at repository root and Pytho
 
 
 
+**Update 2026-12-03.** The framework comparison, concurrency diagram and
+acceptance criteria below describe the original design. The current Rust
+client checks redirect destinations, DNS and AI blocking work use bounded
+helpers, and viewer registry writes are serialized across app instances.
+
 ## GUI framework comparison
 
 | Criterion | egui/eframe | Iced | Slint | Tauri |

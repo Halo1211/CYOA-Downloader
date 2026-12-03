@@ -14,11 +14,22 @@ fixtures where needed, and document intentional differences in
 cargo fmt --all -- --check
 cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --workspace
 ```
 
-Parity utilities live in `scripts/` and Python fixture exporters live in
-`fixtures/`. Python reference imports come from `old/`.
+Run the parity checks from the repository root in Bash after installing the
+Python reference dependencies below.
+
+```bash
+bash scripts/e2e_parity.sh
+bash scripts/viewer_parity.sh
+bash scripts/website_parity.sh
+bash scripts/gui_e2e.sh
+```
+
+The workspace has 510 passing Rust tests, and all four parity scripts pass in
+the [2026-12-03 results](docs/TEST_RESULTS.md#2026-12-03-post-release-audit-and-real-sites).
+Fixture exporters in `fixtures/` import the Python reference from `old/`.
 
 ## Python reference changes
 
