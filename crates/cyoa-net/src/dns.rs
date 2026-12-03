@@ -126,6 +126,17 @@ fn skip_name(data: &[u8], start: usize) -> usize {
 
 /// Python returns an address string; this maps it to the equivalent `IpAddr`.
 pub fn parse_dns_address_response(data: &[u8], tx_id: Option<u16>, qtype: u16) -> Option<IpAddr> {
+    parse_dns_address_records(data, tx_id, qtype)?
+        .into_iter()
+        .next()
+        .map(|(address, _)| address)
+}
+
+pub(crate) fn parse_dns_address_records(
+    data: &[u8],
+    tx_id: Option<u16>,
+    qtype: u16,
+) -> Option<Vec<(IpAddr, u32)>> {
     if data.len() < 12 {
         return None;
     }
@@ -158,6 +169,7 @@ pub fn parse_dns_address_response(data: &[u8], tx_id: Option<u16>, qtype: u16) -
         owner: Option<String>,
         typ: u16,
         class: u16,
+        ttl: u32,
         start: usize,
         len: usize,
     }
@@ -180,6 +192,7 @@ pub fn parse_dns_address_response(data: &[u8], tx_id: Option<u16>, qtype: u16) -
             owner,
             typ,
             class,
+            ttl: u32::from_be_bytes(data[off + 4..off + 8].try_into().ok()?),
             start: end,
             len: rdlen,
         });
@@ -191,7 +204,7 @@ pub fn parse_dns_address_response(data: &[u8], tx_id: Option<u16>, qtype: u16) -
     // The CNAME encoding must occupy its entire RDATA, including any pointer.
     // Owner -> RDATA starts; targets are decoded only for names on the chain,
     // so unrelated CNAMEs cost no allocation.
-    let mut targets: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    let mut targets: std::collections::HashMap<&str, Vec<&Rec>> = Default::default();
     for r in recs
         .iter()
         .filter(|r| r.typ == 5 && r.class == 1 && r.len > 0)
@@ -200,39 +213,41 @@ pub fn parse_dns_address_response(data: &[u8], tx_id: Option<u16>, qtype: u16) -
             continue;
         }
         if let Some(owner) = r.owner.as_deref() {
-            targets.entry(owner).or_default().push(r.start);
+            targets.entry(owner).or_default().push(r);
         }
     }
     let accept_any = qname.is_none();
     let mut chain: std::collections::HashSet<String> = qname.iter().cloned().collect();
     let mut queue: Vec<String> = qname.into_iter().collect();
+    let mut chain_ttl = u32::MAX;
     while let Some(name) = queue.pop() {
-        for &start in targets.get(name.as_str()).into_iter().flatten() {
-            if let Some(t) = read_name(data, start, true)
-                && chain.insert(t.clone())
-            {
-                queue.push(t);
+        for record in targets.get(name.as_str()).into_iter().flatten() {
+            if let Some(target) = read_name(data, record.start, true) {
+                chain_ttl = chain_ttl.min(record.ttl);
+                if chain.insert(target.clone()) {
+                    queue.push(target);
+                }
             }
         }
     }
+    let mut addresses = Vec::new();
     for r in &recs {
         let owner_ok = accept_any || r.owner.as_ref().is_some_and(|o| chain.contains(o));
         if !owner_ok || r.typ != qtype || r.class != 1 {
             continue;
         }
         let rdata = &data[r.start..r.start + r.len];
-        if qtype == 1 && r.len == 4 {
-            return Some(IpAddr::V4(Ipv4Addr::new(
-                rdata[0], rdata[1], rdata[2], rdata[3],
-            )));
-        }
-        if qtype == 28 && r.len == 16 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(rdata);
-            return Some(IpAddr::V6(Ipv6Addr::from(octets)));
-        }
+        let address = match (qtype, rdata) {
+            (1, &[a, b, c, d]) => Ipv4Addr::new(a, b, c, d).into(),
+            (28, bytes) if bytes.len() == 16 => {
+                let octets: [u8; 16] = bytes.try_into().ok()?;
+                Ipv6Addr::from(octets).into()
+            }
+            _ => continue,
+        };
+        addresses.push((address, r.ttl.min(chain_ttl)));
     }
-    None
+    (!addresses.is_empty()).then_some(addresses)
 }
 
 /// `urllib.parse.urlsplit` hostname/port for the text after `scheme://`

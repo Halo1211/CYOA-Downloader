@@ -205,7 +205,7 @@ impl IccRun<'_> {
             let handle = tokio::runtime::Handle::current();
             let ai = self.ctx.ai.clone();
             let deep_limits = self.policy.deep_limits;
-            tokio::task::spawn_blocking(move || {
+            let deep = tokio::task::spawn_blocking(move || {
                 let mut sources = HashMap::new();
                 handle.block_on(
                     DeepScan {
@@ -225,6 +225,16 @@ impl IccRun<'_> {
             })
             .await
             .map_err(|e| RunError::OutputStage(format!("deep scan worker failed: {e}")))?;
+            processed.failed.extend(
+                deep.failed
+                    .into_iter()
+                    .map(|failure| pipeline::FailedAsset {
+                        url: failure.url,
+                        path: failure.path,
+                        error: failure.error,
+                        kind: "deep-scan".into(),
+                    }),
+            );
         } else {
             tracing::info!("Deep scan disabled by toggle — skipping JS/CSS asset pass.");
         }
@@ -239,12 +249,12 @@ impl IccRun<'_> {
         }
         .is_some_and(|v| v.as_bool().unwrap_or(false));
         if website_enabled {
-            let fetcher =
-                crate::offline_viewer::NetworkAssetFetcher(crate::discover_net::ClientCafeFetch {
-                    client: self.client.clone(),
-                    handle: tokio::runtime::Handle::current(),
-                    cancel: self.cancel.clone(),
-                });
+            let fetcher = crate::offline_viewer::NetworkAssetFetcher::from_client(
+                self.client.clone(),
+                tokio::runtime::Handle::current(),
+                self.cancel.clone(),
+                self.ctx.wayback,
+            );
             let (site_c, base) = (site.clone(), self.source.base_url.clone());
             let outcome = tokio::task::spawn_blocking(move || {
                 let templates = crate::modernizer::resolve_registered_viewer_templates(
@@ -284,12 +294,22 @@ impl IccRun<'_> {
             if let Err(e) = integrity::append_to_backup_report(&site_c, &result) {
                 tracing::debug!("integrity report append failed: {e}");
             }
-            manifest
+            manifest.map(|_| std::mem::take(&mut sink.failed))
         })
         .await
         .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
-        check.map_err(RunError::OutputStage)?;
-        crate::website_recovery::auto_recover_site(&site, &self.client, &self.cancel).await;
+        let mut mirror_failed = check.map_err(RunError::OutputStage)?;
+        if let Some(crawl) = crawl {
+            mirror_failed.extend(crawl.failed);
+        }
+        let recovered =
+            crate::website_recovery::auto_recover_site(&site, &self.client, &self.cancel).await;
+        let failed_assets = crate::website_recovery::archive_failures(
+            &site,
+            processed.failed,
+            mirror_failed,
+            &recovered,
+        );
         if self.cancel.is_cancelled() {
             return Err(RunError::Cancelled);
         }
@@ -314,7 +334,7 @@ impl IccRun<'_> {
         Ok(RunReport {
             stem: self.stem,
             written_paths: vec![zip.unwrap_or(site)],
-            failed_assets: processed.failed,
+            failed_assets,
         })
     }
 }

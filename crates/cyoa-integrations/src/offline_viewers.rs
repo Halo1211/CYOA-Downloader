@@ -584,6 +584,26 @@ pub fn select_offline_iccplus_asset(v: &Value) -> Option<Value> {
     }
     best.map(|x| x.0.clone())
 }
+fn runtime_version(text: &str) -> Option<[u32; 4]> {
+    static VERSION: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^0-9])(?:v)?([0-9]+\.[0-9]+(?:\.[0-9]+){0,2})(?:[^0-9]|$)").ok()
+    });
+    // A leading v is common in registered names and manual IDs.
+    let matched = VERSION.as_ref()?.captures(text)?.get(1)?.as_str();
+    let mut version = [0; 4];
+    for (part, value) in version.iter_mut().zip(matched.split('.')) {
+        *part = value.parse().ok()?;
+    }
+    Some(version)
+}
+
+fn viewer_version_distance(m: &Map<String, Value>, requested: [u32; 4]) -> Option<[u32; 4]> {
+    let version = ["version", "name", "zip_filename"]
+        .iter()
+        .find_map(|k| runtime_version(&field(m, k)))?;
+    Some(std::array::from_fn(|i| requested[i].abs_diff(version[i])))
+}
+
 #[allow(clippy::collapsible_if)]
 pub fn get_viewer_for_site(
     dir: &Path,
@@ -659,6 +679,16 @@ pub fn get_viewer_for_site(
             reason = "classic ICC project.json uses the original Viewer 1.8 contract".into()
         }
     }
+    let parsed_project = project
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let project = parsed_project.as_ref().unwrap_or(project);
+    let requested_version = runtime_version(requested).or_else(|| {
+        project
+            .get("version")
+            .or_else(|| project.get("app")?.get("version"))
+            .and_then(|version| runtime_version(&pystr(version)))
+    });
     let preferred = match mode {
         "website_zip" | "website_folder" => "icc_plus",
         "pure_website_zip" | "pure_website_folder" => "custom",
@@ -705,10 +735,37 @@ pub fn get_viewer_for_site(
         if score > 0 && field(m, "name").to_lowercase().contains("local") {
             score += 5
         }
-        scored.push((score, viewer_quality(m), id.clone(), m.clone(), family));
+        let distance = requested_version
+            .filter(|_| family == detected)
+            .and_then(|version| viewer_version_distance(m, version));
+        scored.push((
+            score,
+            viewer_quality(m),
+            id.clone(),
+            m.clone(),
+            family,
+            distance,
+        ));
     }
-    scored.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
-    let (score, _, id, m, fam) = scored.into_iter().next()?;
+    // Compare versions when the registry supplies multiple comparable
+    // releases. Otherwise use the existing hint and output-mode ranking.
+    let version_order = scored.iter().filter(|row| row.5.is_some()).take(2).count() > 1;
+    scored.sort_by(|a, b| {
+        let a_matches = !detected.is_empty() && a.4 == detected;
+        let b_matches = !detected.is_empty() && b.4 == detected;
+        b_matches
+            .cmp(&a_matches)
+            .then_with(|| {
+                if version_order {
+                    a.5.unwrap_or([u32::MAX; 4])
+                        .cmp(&b.5.unwrap_or([u32::MAX; 4]))
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .then_with(|| (b.0, &b.1).cmp(&(a.0, &a.1)))
+    });
+    let (score, _, id, m, fam, _) = scored.into_iter().next()?;
     if score == 0 {
         return None;
     }
@@ -728,4 +785,43 @@ pub fn get_viewer_for_site(
         },
     );
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn unknown_viewer_version_selects_nearest_in_its_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Map::new();
+        for (id, name, family) in [
+            ("close", "Viewer v2.4.1", "icc_plus2"),
+            ("latest", "Viewer v2.8.0", "icc_plus2"),
+            ("unrelated", "Viewer v2.4.2", "icc_plus_legacy"),
+        ] {
+            let zip = format!("{id}.zip");
+            std::fs::write(dir.path().join(&zip), []).unwrap();
+            registry.insert(
+                id.into(),
+                serde_json::json!({
+                    "name": name, "runtime_family": family, "zip_filename": zip,
+                    "viewer_type": "icc_plus", "viewer_variant": "offline",
+                }),
+            );
+        }
+        assert!(save_manifest(dir.path(), &registry));
+        let selected = get_viewer_for_site(
+            dir.path(),
+            "",
+            "download",
+            &serde_json::json!({
+                "version":"2.4.2", "app": {"rows": [], "pointTypes": [], "styling": {}},
+            }),
+            "auto",
+        )
+        .unwrap();
+        assert_eq!(selected["id"], "close");
+    }
 }

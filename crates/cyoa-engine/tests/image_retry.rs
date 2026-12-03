@@ -34,7 +34,10 @@ async fn retry_images_embeds_data_uris() {
     let t = tempfile::tempdir().unwrap();
     fs::write(
         t.path().join("failed_images.txt"),
-        format!("{a}\tHTTP 503\n{html}\n"),
+        format!(
+            "# Project Base : {}/game/\n../a.png\tHTTP 503\n{html}\n",
+            server.uri()
+        ),
     )
     .unwrap();
     fs::write(
@@ -47,6 +50,7 @@ async fn retry_images_embeds_data_uris() {
         format!("{{\"image\":\"{}\"}}", a.replace('/', "\\/")),
     )
     .unwrap();
+    fs::write(t.path().join("three.json"), r#"{"image":"..\/a.png"}"#).unwrap();
     let RetryImagesPlan::Ready { urls, json_files } = plan_retry_images(t.path()) else {
         panic!("plan")
     };
@@ -65,7 +69,7 @@ async fn retry_images_embeds_data_uris() {
         &tokio_util::sync::CancellationToken::new(),
     )
     .await;
-    assert_eq!(n, 2);
+    assert_eq!(n, 3);
     let one = fs::read_to_string(t.path().join("one.json")).unwrap();
     assert!(
         one.contains("data:image/png;base64,UE5H") && one.contains(&html),
@@ -73,4 +77,8 @@ async fn retry_images_embeds_data_uris() {
     );
     let two = fs::read_to_string(t.path().join("two.json")).unwrap();
     assert_eq!(two, "{\"image\":\"data:image/png;base64,UE5H\"}");
+    assert_eq!(
+        fs::read_to_string(t.path().join("three.json")).unwrap(),
+        two
+    );
 }

@@ -611,9 +611,38 @@ static CSS_IMPORT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 static CSS_COMMENT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").ok());
+static CSS_PROTECTED_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?si)(?P<comment>/\*.*?\*/)|url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^'"()]+)\s*\)"#,
+        r#"|(?P<string>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#,
+        r"|(?P<content>(?:^|[;{])\s*content\s*:)|(?P<end>[;{}])",
+    )).ok()
+});
+
+fn css_protected_ranges(css: &str) -> impl Iterator<Item = (usize, usize)> {
+    let mut content = false;
+    CSS_PROTECTED_RE
+        .iter()
+        .flat_map(|re| re.captures_iter(css))
+        .filter_map(move |capture| {
+            if capture.name("content").is_some() {
+                content = true;
+            } else if capture.name("end").is_some() {
+                content = false;
+            }
+            let protected = capture.name("comment").or_else(|| {
+                if content {
+                    capture.name("string")
+                } else {
+                    None
+                }
+            })?;
+            Some((protected.start(), protected.end()))
+        })
+}
 static QUOTED_INNER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)^(?:(?:https?:)?//[^"']+|(?:\./|\.\./|/)?[^"']+\.(?:json|txt|zip|js|mjs|css|png|jpe?g|gif|webp|avif|bmp|svg|ico|mp3|ogg|wav|m4a|aac|opus|woff2?|ttf|otf|eot)(?:[?#][^"']*)?)$"#,
+        r#"(?i)^(?:(?:https?:)?//[^"']+|(?:\./|\.\./|/)?[^"']+\.(?:json|txt|zip|js|mjs|wasm|css|png|jpe?g|gif|webp|avif|bmp|svg|ico|mp3|ogg|wav|m4a|aac|opus|woff2?|ttf|otf|eot)(?:[?#][^"']*)?)$"#,
     )
     .ok()
 });
@@ -635,7 +664,7 @@ fn replace_all(
 
 /// Python `_quoted_asset_re.sub`: `(?<!\\)(["'])(inner)(?<!\\)\1`, where the
 /// body has no quote characters. A scanner, because `regex` has no look-around.
-fn sub_quoted_assets(text: &str, mut f: impl FnMut(char, &str) -> Option<String>) -> String {
+fn sub_quoted_assets(text: &str, mut f: impl FnMut(usize, char, &str) -> Option<String>) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut i, mut copied) = (0, 0);
@@ -655,7 +684,7 @@ fn sub_quoted_assets(text: &str, mut f: impl FnMut(char, &str) -> Option<String>
                         .as_ref()
                         .is_some_and(|re| re.is_match(inner))
                 {
-                    if let Some(rep) = f(q as char, inner) {
+                    if let Some(rep) = f(i, q as char, inner) {
                         out.push_str(&text[copied..i]);
                         out.push_str(&rep);
                         copied = j + 1;
@@ -689,7 +718,7 @@ impl Rewriter<'_> {
     /// `_rewrite_direct_urls` in CSS context (the JS-only runtime-template and
     /// dynamic-token passes are ported with the JS rewriter).
     fn rewrite_direct_urls_css(&mut self, text: &str, referrer: &str, local: &str) -> String {
-        let rewritten = sub_quoted_assets(text, |quote, original| {
+        let rewritten = sub_quoted_assets(text, |_, quote, original| {
             let original = original.replace("\\/", "/");
             if original.contains("${") || !should_download_from_text(&original) {
                 return None;
@@ -737,7 +766,12 @@ impl Rewriter<'_> {
                 None => m[0].to_owned(),
             }
         });
-        let code = replace_all(&CSS_URL_RE, &code, |m| {
+        let code = self.rewrite_css_urls(&code, css_url, css_local);
+        self.rewrite_direct_urls_css(&code, css_url, css_local)
+    }
+
+    fn rewrite_css_urls(&mut self, css: &str, css_url: &str, css_local: &str) -> String {
+        replace_all(&CSS_URL_RE, css, |m| {
             let raw = m[1].trim().trim_matches(['"', '\'']);
             if existing_local_asset(&*self.sink, raw, css_local) {
                 return m[0].to_owned();
@@ -753,26 +787,25 @@ impl Rewriter<'_> {
                 ),
                 None => m[0].to_owned(),
             }
-        });
-        self.rewrite_direct_urls_css(&code, css_url, css_local)
+        })
     }
 
-    /// `_process_css`: comments are preserved byte-for-byte.
+    /// `_process_css`: comments and generated text are preserved byte-for-byte.
     pub fn process_css(&mut self, css: &str, css_url: &str, css_local: &str) -> String {
-        let comments: Vec<(usize, usize)> = CSS_COMMENT_RE
-            .as_ref()
-            .map(|re| re.find_iter(css).map(|m| (m.start(), m.end())).collect())
-            .unwrap_or_default();
-        let mut out = String::with_capacity(css.len());
-        let mut cursor = 0;
-        for (start, end) in comments {
-            out.push_str(&self.rewrite_css_code(&css[cursor..start], css_url, css_local));
-            out.push_str(&css[start..end]);
-            cursor = end;
-        }
-        out.push_str(&self.rewrite_css_code(&css[cursor..], css_url, css_local));
-        out
+        rewrite_css_unprotected(css, |code| self.rewrite_css_code(code, css_url, css_local))
     }
+}
+
+fn rewrite_css_unprotected(css: &str, mut rewrite: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut cursor = 0;
+    for (start, end) in css_protected_ranges(css) {
+        out.push_str(&rewrite(&css[cursor..start]));
+        out.push_str(&css[start..end]);
+        cursor = end;
+    }
+    out.push_str(&rewrite(&css[cursor..]));
+    out
 }
 
 /// Deterministic sink mirroring the stub `_download_asset` in the fixture exporters.
@@ -909,6 +942,21 @@ mod tests {
     }
 
     #[test]
+    fn css_leaves_content_strings_unchanged() {
+        let start = "https://host.example/cyoa/";
+        let mut sink = FixtureSink::new(start, std::iter::empty());
+        let mut rewriter = Rewriter {
+            start_url: start,
+            base_url: start,
+            sink: &mut sink,
+        };
+        let css = r#"a::before{content:"url(fake.png) /* literal */" "label.png";background:url(real.png)}"#;
+        let output = rewriter.process_css(css, "https://host.example/cyoa/site.css", "site.css");
+        assert_eq!(output, css.replace("url(real.png)", r#"url("real.png")"#));
+        assert_eq!(sink.calls.len(), 1);
+    }
+
+    #[test]
     fn css_rewrite_matches_python() {
         let f: Value =
             serde_json::from_str(include_str!("../../../fixtures/website/css.json")).unwrap();
@@ -923,7 +971,7 @@ mod tests {
                 sink: &mut sink,
             }
             .process_css(s(&case["css"]), s(&case["css_url"]), s(&case["css_local"]));
-            let want_calls: Vec<(String, String, Option<String>)> = case["calls"]
+            let mut want_calls: Vec<(String, String, Option<String>)> = case["calls"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -935,7 +983,18 @@ mod tests {
                     )
                 })
                 .collect();
-            if got != s(&case["output"]) || sink.calls != want_calls {
+            // Preserve CSS-generated text, including URL-like labels.
+            let expected = match s(&case["name"]) {
+                "direct" => {
+                    want_calls.remove(0);
+                    s(&case["output"])
+                }
+                "embedded" => {
+                    r#"a{x:url("img/one.png")} /* see */ b{content:"label https://host.example/cyoa/img/one.png more"}"#
+                }
+                _ => s(&case["output"]),
+            };
+            if got != expected || sink.calls != want_calls {
                 bad.push(format!(
                     "{}:\n  rust={got}\n  py  ={}\n  rcalls={:?}\n  pcalls={want_calls:?}",
                     s(&case["name"]),

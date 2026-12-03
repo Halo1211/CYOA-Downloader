@@ -313,11 +313,11 @@ pub struct Integrations {
 impl Default for Integrations {
     fn default() -> Self {
         Self {
+            wayback: false,
             ytdlp: true,
             ytdlp_cookies: None,
             discord_token: None,
             discord_refresh: true,
-            wayback: false,
             selenium: true,
             gallery_dl_mode: "off".into(),
             gallery_dl_path: "gallery-dl".into(),
@@ -621,7 +621,6 @@ pub async fn run_download(
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(RunError::InvalidUrl);
     }
-    crate::mirrors::set_wayback_enabled(opts.integrations.wayback);
     std::fs::create_dir_all(&opts.output_dir)?;
     if !opts.output_dir.is_dir() {
         return Err(std::io::Error::new(
@@ -706,7 +705,7 @@ pub async fn run_download(
         let stem = output_stem(opts);
         let site = opts.output_dir.join(&stem);
         let zip = opts.mode == OutputMode::IccZip;
-        match crate::cyoap::try_download_cyoap_vue_site(
+        match crate::cyoap::download_cyoap_vue_site(
             &client,
             // The resolved CYOA.CAFE viewer, not the catalogue page.
             &website_url,
@@ -717,11 +716,11 @@ pub async fn run_download(
         )
         .await
         {
-            Ok(Some(written)) => {
+            Ok(Some((written, failed_assets))) => {
                 return Ok(RunReport {
                     stem,
                     written_paths: vec![written],
-                    failed_assets: Vec::new(),
+                    failed_assets,
                 });
             }
             Ok(None) if opts.engine == Engine::CyoapVue => return Err(RunError::CyoapNotFound),
@@ -1045,11 +1044,12 @@ pub async fn run_download(
         if cancel.is_cancelled() {
             return Err(RunError::Cancelled);
         }
-        let fetch = discover_net::ClientCafeFetch {
-            client: client.clone(),
-            handle: tokio::runtime::Handle::current(),
-            cancel: cancel.clone(),
-        };
+        let fetch = crate::offline_viewer::NetworkAssetFetcher::from_client(
+            client.clone(),
+            tokio::runtime::Handle::current(),
+            cancel.clone(),
+            opts.integrations.wayback,
+        );
         let url = viewer_page.clone();
         let (pkg, dl_str, stem, output_dir) = viewer_stage;
         let out = tokio::task::spawn_blocking(move || {
@@ -1102,7 +1102,7 @@ fn log_viewer_selected(prefix: &str, m: &serde_json::Map<String, serde_json::Val
 #[allow(clippy::too_many_arguments)]
 fn offline_viewer_stage(
     v: &OfflineViewerOptions,
-    fetch: &discover_net::ClientCafeFetch,
+    fetch: &crate::offline_viewer::NetworkAssetFetcher,
     preselected: Option<serde_json::Map<String, serde_json::Value>>,
     viewer_html: &str,
     viewer_mode: &str,

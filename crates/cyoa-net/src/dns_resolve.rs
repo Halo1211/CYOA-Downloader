@@ -1,5 +1,5 @@
 //! Async transports for the custom DNS configuration.
-use crate::dns::{DnsConfig, build_dns_query_wire, parse_dns_address_response, split_dns_endpoint};
+use crate::dns::{DnsConfig, build_dns_query_wire, parse_dns_address_records, split_dns_endpoint};
 use crate::proxy::ProxyConfig;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -11,12 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 
-const CACHE_TTL: Duration = Duration::from_secs(300);
 const CACHE_LIMIT: usize = 1024;
 static TX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct Entry {
-    address: IpAddr,
+    addresses: Vec<IpAddr>,
     expires: Instant,
 }
 
@@ -59,15 +58,19 @@ impl CustomResolver {
         }
     }
 
-    fn cache_get(&self, host: &str, qtype: u16) -> Option<IpAddr> {
+    fn cache_get(&self, host: &str, qtype: u16) -> Option<Vec<IpAddr>> {
         let key = (host.trim_end_matches('.').to_lowercase(), qtype);
         let mut c = self.cache.lock().ok()?;
         c.retain(|_, v| v.expires > Instant::now());
-        c.get(&key).map(|v| v.address)
+        c.get(&key).map(|v| v.addresses.clone())
     }
 
-    fn cache_put(&self, host: &str, qtype: u16, address: IpAddr) {
-        if let Ok(mut c) = self.cache.lock() {
+    fn cache_put(&self, host: &str, qtype: u16, addresses: &[IpAddr], ttl: u32) {
+        // Expire the entire RRset together so an expired alternative is
+        // refreshed alongside the remaining addresses.
+        if ttl > 0
+            && let Ok(mut c) = self.cache.lock()
+        {
             let now = Instant::now();
             c.retain(|_, v| v.expires > now);
             if c.len() >= CACHE_LIMIT
@@ -82,14 +85,18 @@ impl CustomResolver {
             c.insert(
                 (host.trim_end_matches('.').to_lowercase(), qtype),
                 Entry {
-                    address,
-                    expires: now + CACHE_TTL,
+                    addresses: addresses.to_vec(),
+                    expires: now + Duration::from_secs(u64::from(ttl)),
                 },
             );
         }
     }
 
     pub async fn resolve_one(&self, host: &str, qtype: u16) -> Option<IpAddr> {
+        self.resolve_records(host, qtype).await?.into_iter().next()
+    }
+
+    async fn resolve_records(&self, host: &str, qtype: u16) -> Option<Vec<IpAddr>> {
         if let Some(a) = self.cache_get(host, qtype) {
             return Some(a);
         }
@@ -110,15 +117,20 @@ impl CustomResolver {
             }
         })
         .await
-        .ok()
-        .flatten();
-        if let Some(a) = result {
-            self.cache_put(host, qtype, a);
+        .ok()??;
+        let mut addresses = Vec::with_capacity(result.len());
+        let mut ttl = u32::MAX;
+        for (address, record_ttl) in result {
+            ttl = ttl.min(record_ttl);
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
         }
-        result
+        self.cache_put(host, qtype, &addresses, ttl);
+        Some(addresses)
     }
 
-    async fn udp(&self, query: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
+    async fn udp(&self, query: &[u8], tx: u16, qtype: u16) -> Option<Vec<(IpAddr, u32)>> {
         let (host, port) = split_dns_endpoint(&self.config.server, "udp", self.config.port).ok()?;
         let ip: IpAddr = host.parse().ok()?;
         let server = SocketAddr::new(ip, port);
@@ -144,7 +156,7 @@ impl CustomResolver {
         }
     }
 
-    async fn tcp(&self, query: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
+    async fn tcp(&self, query: &[u8], tx: u16, qtype: u16) -> Option<Vec<(IpAddr, u32)>> {
         let (host, port) = split_dns_endpoint(&self.config.server, "tcp", self.config.port).ok()?;
         let mut stream = connect_any(&host, port).await?;
         stream
@@ -161,7 +173,7 @@ impl CustomResolver {
         accept(query, &data, tx, qtype)
     }
 
-    async fn dot(&self, query: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
+    async fn dot(&self, query: &[u8], tx: u16, qtype: u16) -> Option<Vec<(IpAddr, u32)>> {
         let (host, port) = split_dns_endpoint(&self.config.server, "dot", self.config.port).ok()?;
         let owned = query.to_vec();
         let limit = Duration::from_secs(u64::from(self.config.timeout.max(1)));
@@ -170,7 +182,10 @@ impl CustomResolver {
         // ~10 s for revocation retrieval). Run the exchange on a blocking thread
         // with its own deadline so async workers and the caller's timeout are not
         // held hostage; certificate verification itself stays fully enabled.
+        static DOT_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let permit = DOT_WORKERS.acquire().await.ok()?;
         let data = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             handle.block_on(tokio::time::timeout(limit, dot_exchange(host, port, owned)))
         })
         .await
@@ -179,7 +194,7 @@ impl CustomResolver {
         accept(query, &data, tx, qtype)
     }
 
-    async fn doh(&self, query: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
+    async fn doh(&self, query: &[u8], tx: u16, qtype: u16) -> Option<Vec<(IpAddr, u32)>> {
         // The configured port override applies to DoH too.
         let mut endpoint = self.config.server.clone();
         if self.config.port > 0
@@ -229,18 +244,15 @@ impl CustomResolver {
         {
             return system_lookup(clean).await;
         }
-        let mut out = Vec::new();
-        for qtype in if self.config.ipv6 {
-            vec![1, 28]
+        let (a, aaaa) = if self.config.ipv6 {
+            tokio::join!(
+                self.resolve_records(host, 1),
+                self.resolve_records(host, 28)
+            )
         } else {
-            vec![1]
-        } {
-            if let Some(ip) = self.resolve_one(host, qtype).await
-                && !out.contains(&ip)
-            {
-                out.push(ip);
-            }
-        }
+            (self.resolve_records(host, 1).await, None)
+        };
+        let out: Vec<_> = a.into_iter().chain(aaaa).flatten().collect();
         if !out.is_empty() {
             return Ok(out);
         }
@@ -294,8 +306,8 @@ pub async fn suspect_lookup(host: &str) -> Option<Vec<IpAddr>> {
         return None;
     }
     for resolver in PUBLIC_DOH.iter() {
-        if let Some(ip) = resolver.resolve_one(host, 1).await {
-            return Some(vec![ip]);
+        if let Some(addresses) = resolver.resolve_records(host, 1).await {
+            return Some(addresses);
         }
     }
     None
@@ -359,7 +371,7 @@ async fn dot_exchange(host: String, port: u16, query: Vec<u8>) -> Option<Vec<u8>
 /// Accept a reply only if it echoes our question (one question, standard
 /// opcode, same QNAME case-insensitively, same QTYPE/QCLASS) — binds the
 /// answer to the query beyond the 16-bit transaction id (Sol review).
-fn accept(query: &[u8], resp: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
+fn accept(query: &[u8], resp: &[u8], tx: u16, qtype: u16) -> Option<Vec<(IpAddr, u32)>> {
     let qlen = query.len();
     if qlen < 12 || resp.len() < qlen {
         return None;
@@ -370,7 +382,7 @@ fn accept(query: &[u8], resp: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
     if !(one_question && standard_query && same_question) {
         return None;
     }
-    parse_dns_address_response(resp, Some(tx), qtype)
+    parse_dns_address_records(resp, Some(tx), qtype)
 }
 
 /// Lookup failure text mirrors Python's patched getaddrinfo path.
@@ -561,6 +573,48 @@ mod tests {
                 .unwrap_or_default()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cache_keeps_alternates_until_record_ttl() {
+        let resolver = CustomResolver::new(
+            DnsConfig::new("", Some("system"), 0, 2, false, false).unwrap(),
+            None,
+        );
+        let addresses = ["8.8.8.8".parse().unwrap(), "1.1.1.1".parse().unwrap()];
+        resolver.cache_put("zero.test", 1, &addresses, 0);
+        assert_eq!(resolver.cache_get("zero.test", 1), None);
+        let before = Instant::now();
+        resolver.cache_put("X.test", 1, &addresses, 2);
+        {
+            let mut cache = resolver.cache.lock().unwrap();
+            let entry = cache.get_mut(&("x.test".to_owned(), 1)).unwrap();
+            assert!(entry.expires >= before + Duration::from_secs(2));
+            assert!(entry.expires <= Instant::now() + Duration::from_secs(2));
+        }
+        assert_eq!(
+            resolver.cache_get("x.test.", 1).as_deref(),
+            Some(&addresses[..])
+        );
+        resolver
+            .cache
+            .lock()
+            .unwrap()
+            .get_mut(&("x.test".to_owned(), 1))
+            .unwrap()
+            .expires = before;
+        assert_eq!(resolver.cache_get("x.test", 1), None);
+    }
+
+    #[test]
+    fn accepts_all_address_records_with_their_ttls() {
+        let query = build_dns_query_wire("x.test", 1, 7).unwrap();
+        let mut response = answer(&query, false);
+        response[7] = 2;
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 2, 0, 4, 8, 8, 4, 4]);
+        let records = accept(&query, &response, 7, 1).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1], ("8.8.4.4".parse().unwrap(), 2));
     }
 
     #[test]

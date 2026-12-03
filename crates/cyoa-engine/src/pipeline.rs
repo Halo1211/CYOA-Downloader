@@ -193,7 +193,12 @@ fn local_timestamp() -> String {
     crate::reports::local_timestamp()
 }
 
-fn write_failed_log(failed: &[FailedAsset], dir: &Path, source: &str) -> Result<(), PipelineError> {
+fn write_failed_log(
+    failed: &[FailedAsset],
+    dir: &Path,
+    source: &str,
+    base_url: &str,
+) -> Result<(), PipelineError> {
     if failed.is_empty() {
         return Ok(());
     }
@@ -209,6 +214,12 @@ fn write_failed_log(failed: &[FailedAsset], dir: &Path, source: &str) -> Result<
     text.push_str(&format!("# --- {} ---\n", local_timestamp()));
     if !source.is_empty() {
         text.push_str(&format!("# Source CYOA : {source}\n"));
+    }
+    if !base_url.is_empty() {
+        text.push_str(&format!(
+            "# Project Base : {}\n",
+            crate::logfile::redact(base_url)
+        ));
     }
     text.push_str(&format!("# Count       : {}\n", failed.len()));
     for item in failed {
@@ -495,6 +506,7 @@ pub async fn process_images(
     // dir>/audio, skip report in the report dir, project patched to the
     // local files before anything else is rewritten.
     let patched_input;
+    let mut youtube_downloads = Vec::new();
     let input: &str = match &opts.youtube {
         Some(cfg) if !assets.youtube.is_empty() => {
             let urls: Vec<String> = assets.youtube.iter().cloned().collect();
@@ -508,7 +520,7 @@ pub async fn process_images(
                 .clone()
                 .unwrap_or_else(|| audio_root.clone());
             let (cfg, source, cancel) = (cfg.clone(), opts.source_url.clone(), ctx.cancel.clone());
-            let map = tokio::task::spawn_blocking(move || {
+            youtube_downloads = tokio::task::spawn_blocking(move || {
                 crate::audio::download_youtube_audio(
                     &urls,
                     &audio_root,
@@ -524,15 +536,29 @@ pub async fn process_images(
             if ctx.cancel.is_cancelled() {
                 return Err(PipelineError::Cancelled);
             }
-            if map.is_empty() {
+            if youtube_downloads.is_empty() {
                 input
             } else {
-                patched_input = crate::audio::patch_youtube_refs_in_json(input, &map);
+                patched_input = crate::audio::patch_youtube_refs_in_json(input, &youtube_downloads);
                 &patched_input
             }
         }
         _ => input,
     };
+    let mut done = 0usize;
+    for name in &assets.youtube {
+        done += 1;
+        if let Some(tx) = &progress {
+            let _ = tx
+                .send(Progress::AssetDone {
+                    done,
+                    total,
+                    ok: youtube_downloads.iter().any(|(url, _)| url == name),
+                    name: name.clone(),
+                })
+                .await;
+        }
+    }
     let mut completed: HashMap<String, FetchOutcome> = HashMap::new();
     let mut skipped: BTreeMap<String, String> = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<Asset>> = BTreeMap::new();
@@ -580,7 +606,6 @@ pub async fn process_images(
         });
     }
     drop(result_tx);
-    let mut done = 0usize;
     while let Some((_identity, members, outcome)) = result_rx.recv().await {
         if ctx.cancel.is_cancelled() {
             workers.abort_all();
@@ -773,8 +798,9 @@ pub async fn process_images(
         let dir = dir.clone();
         let source = opts.source_url.clone();
         let all_fails = failed.clone();
+        let base_url = base_url.to_owned();
         tokio::task::spawn_blocking(move || -> Result<(), PipelineError> {
-            write_failed_log(&image_fails, &dir, &source)?;
+            write_failed_log(&image_fails, &dir, &source, &base_url)?;
             let items: Vec<_> = all_fails
                 .iter()
                 .map(|f| crate::reports::FailedItem {
@@ -944,6 +970,35 @@ mod tests {
             max_workers: 3,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn youtube_only_projects_complete_progress_without_image_assets() {
+        let server = MockServer::start().await;
+        let ctx = context(&server, CancellationToken::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        process_images(
+            r#"{"rows":[{"audio":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}]}"#,
+            &server.uri(),
+            ctx,
+            &opts(),
+            Some(tx),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Progress::Started { total: 1 })
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Progress::AssetDone {
+                done: 1,
+                total: 1,
+                ..
+            })
+        ));
+        assert!(matches!(rx.recv().await, Some(Progress::Finished { .. })));
     }
 
     #[tokio::test]

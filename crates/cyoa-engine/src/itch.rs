@@ -77,13 +77,14 @@ pub fn redact_itch_command(command: &[String]) -> String {
     for secret in secrets.into_iter().filter(|secret| !secret.is_empty()) {
         safe = safe.replace(secret, "***");
     }
-    safe
+    crate::logfile::redact_url_queries(&safe)
 }
 
 pub fn redact_output(message: &str, api_key: Option<&str>) -> String {
+    let safe = crate::logfile::redact_url_queries(message);
     match api_key.filter(|key| !key.is_empty()) {
-        Some(key) => message.replace(key, "***"),
-        None => message.to_owned(),
+        Some(key) => safe.replace(key, "***"),
+        None => safe,
     }
 }
 
@@ -390,9 +391,18 @@ pub fn run_itch_process(
     };
     let mut file = File::open(&path)?;
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+    let start = len.saturating_sub(4096);
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    if start > 0 {
+        // The leading line may start in the middle of a signed URL.
+        let skip = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
+        bytes.drain(..skip);
+    }
     let _ = fs::remove_file(&path);
     Ok((
         status.code().unwrap_or(-1),
@@ -690,20 +700,9 @@ pub fn download_itch_assets_with(
                     }
                 );
                 if !output_tail.trim().is_empty() {
-                    tracing::warn!(
-                        "[itch] itch-dl output tail:\n{}",
-                        redact_output(
-                            &output_tail
-                                .chars()
-                                .rev()
-                                .take(600)
-                                .collect::<String>()
-                                .chars()
-                                .rev()
-                                .collect::<String>(),
-                            resolved.key.as_deref()
-                        )
-                    );
+                    let safe = redact_output(&output_tail, resolved.key.as_deref());
+                    let start = safe.char_indices().rev().nth(599).map_or(0, |(i, _)| i);
+                    tracing::warn!("[itch] itch-dl output tail:\n{}", &safe[start..]);
                 }
             }
         }
@@ -826,6 +825,20 @@ pub async fn itch_test_connection(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn redacts_signed_urls_in_command_and_subprocess_output() {
+        let url = "https://cdn.example.test/game.zip?X-Amz-Credential=private&download=secret";
+        let command = ["itch-dl".to_owned(), url.to_owned()];
+        assert_eq!(
+            redact_itch_command(&command),
+            "itch-dl https://cdn.example.test/game.zip?[redacted]"
+        );
+        assert_eq!(
+            redact_output(&format!("failed: {url} (API-key)"), Some("API-key")),
+            "failed: https://cdn.example.test/game.zip?[redacted] (***)"
+        );
+    }
 
     #[test]
     fn fixture_urls_commands_redaction_and_parallel_match_python() {

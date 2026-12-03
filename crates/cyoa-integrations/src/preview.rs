@@ -1024,8 +1024,18 @@ mod tests {
             b.get((split + 4).min(b.len())..).unwrap_or(&[]).to_vec(),
         )
     }
+    fn preview_fixture() -> tempfile::TempDir {
+        // Preview pins every parent on Windows. A restricted runner can
+        // deny those handles in its profile directory.
+        #[cfg(windows)]
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(not(windows))]
+        let dir = tempfile::tempdir();
+        dir.expect("preview test directory")
+    }
+
     fn server() -> (tempfile::TempDir, PreviewServer) {
-        let d = tempfile::tempdir().expect("tempdir");
+        let d = preview_fixture();
         let server = PreviewServer::start(d.path()).expect("start");
         (d, server)
     }
@@ -1067,7 +1077,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn opens_file_without_procfs_and_rejects_replaced_parent() {
-        let d = tempfile::tempdir().expect("tempdir");
+        let d = preview_fixture();
         let root = d.path().join("archive");
         let parent = root.join("pages");
         let outside = d.path().join("outside");
@@ -1103,7 +1113,7 @@ mod tests {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn replaced_parent_is_rejected_at_open() {
-        let fixture = tempfile::tempdir().expect("tempdir");
+        let fixture = preview_fixture();
         let root = fixture.path().join("archive");
         let parent = root.join("pages");
         let other = fixture.path().join("outside");
@@ -1162,7 +1172,7 @@ mod tests {
             .expect("first instance header");
         first.stop();
 
-        let other = tempfile::tempdir().expect("other archive");
+        let other = preview_fixture();
         std::fs::write(other.path().join("index.html"), "second").expect("write");
         let second = PreviewServer::start_on(other.path(), port).expect("reuse port");
         let (h, _) = get(
@@ -1187,7 +1197,7 @@ mod tests {
     }
     #[test]
     fn serve_tools_are_injected_into_html_only_and_can_be_disabled() {
-        let d = tempfile::tempdir().expect("tempdir");
+        let d = preview_fixture();
         std::fs::write(
             d.path().join("index.html"),
             "<html><body>home</body></html>",
@@ -1325,7 +1335,7 @@ mod tests {
     #[test]
     fn symlink_escape_is_not_served() {
         let (d, s) = server();
-        let outside = tempfile::tempdir().expect("outside");
+        let outside = preview_fixture();
         std::fs::write(outside.path().join("secret.txt"), "secret").expect("write");
         #[cfg(unix)]
         let result = std::os::unix::fs::symlink(

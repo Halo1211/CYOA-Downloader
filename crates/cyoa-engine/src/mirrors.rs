@@ -24,17 +24,13 @@ pub fn referer(url: &url::Url) -> Option<&'static str> {
         .then_some("https://gelbooru.com/")
 }
 
-static WAYBACK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Turn the Wayback Machine fallback on or off (setting
-/// `wayback_fallback_enabled`, off by default).
-pub fn set_wayback_enabled(on: bool) {
-    WAYBACK_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether missing files may be fetched from the Wayback Machine.
-pub fn wayback_enabled() -> bool {
-    WAYBACK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn is_wayback_url(url: &str) -> bool {
+    url::Url::parse(url).ok().is_some_and(|parsed| {
+        parsed.host_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.');
+            host == "archive.org" || host.ends_with(".archive.org")
+        })
+    })
 }
 
 /// Internet Archive copy of a file the origin no longer serves (404/410).
@@ -45,8 +41,7 @@ pub fn wayback_url(url: &str) -> Option<String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host == "archive.org" || host.ends_with(".archive.org") {
+    if is_wayback_url(url) {
         return None;
     }
     Some(format!("https://web.archive.org/web/2id_/{url}"))

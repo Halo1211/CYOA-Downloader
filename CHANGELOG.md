@@ -6,6 +6,7 @@ instructions are in [README.md](README.md) and the linked guides.
 ## v1.1.9 — December 2, 2026
 
 ### Fixes
+- Audit fixes (round 3): redirect hops are checked against private addresses, DNS honours record TTLs and tries alternate addresses, sturdier JSON5, Retry Images resolves relative paths, YouTube-only progress, Wayback recovery only when enabled, partial archives report real failure counts, itch.io HTML5 cache validation and redacted signed URLs, CSS `content:` strings preserved, JS module imports and CDN chunk maps localized, bounded DNS/AI helper threads, closest-version viewer fallback.
 - Cloudflare Auto mode gives up on a host once its challenge could not be solved, instead of spending minutes on every further image from it, and an unsolved challenge goes straight to the browser fallback without slowing the rest of that host (Danbooru CDN links could stall a batch for hours).
 - Image-search proxy links (DuckDuckGo `iu/?u=`, Google `imgres`) that no longer answer fall back to the original image they wrap.
 - CYOAP Vue assets download in parallel (up to the worker setting) instead of one at a time.

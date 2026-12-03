@@ -2,7 +2,7 @@
 //! Every connection's DNS answers pass `DestinationPolicy` (custom resolver); redirects are
 //! manual, policy-checked per hop, strip sensitive headers cross-origin and re-acquire
 //! admission for the new host. Bodies stream to a temp file with incremental byte caps.
-//! With a proxy, target DNS happens at the proxy: each hop still passes static checks.
+//! Proxy routes that resolve remotely must be able to pin a redirect destination.
 use crate::{
     admission::{AdmissionError, HTTP_BUDGET, RequestBudget, RequestLease},
     headers::{DEFAULT_USER_AGENT, get_headers_for_url},
@@ -260,44 +260,6 @@ pub struct FetchClient {
     flaresolverr: Arc<std::sync::OnceLock<Option<Arc<crate::cloudflare::FlareSolverr>>>>,
 }
 
-impl FetchClient {
-    /// The resolver trusts configured proxy hosts (a corporate proxy usually
-    /// resolves to a private address). A request whose destination *is* a
-    /// proxy host is checked here so that trust cannot reach internal
-    /// services directly.
-    async fn check_proxy_host(&self, url: &Url) -> Result<(), E> {
-        if self.cfg.policy.allow_internal {
-            return Ok(());
-        }
-        let Some(host) = url.host_str() else {
-            return Ok(());
-        };
-        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
-        if !proxy_hosts(&self.cfg.proxy)
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(host))
-        {
-            return Ok(());
-        }
-        if self
-            .cfg
-            .policy
-            .origin
-            .as_ref()
-            .is_some_and(|o| o.origin() == url.origin())
-        {
-            return Ok(());
-        }
-        let port = url.port_or_known_default().unwrap_or(443);
-        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await
-            && addrs.map(|a| a.ip()).any(ip_is_internal)
-        {
-            return Err(PolicyError::Internal.into());
-        }
-        Ok(())
-    }
-}
-
 /// `scheme://host:port` key for per-origin solved user agents.
 fn origin_key(url: &Url) -> String {
     format!(
@@ -413,56 +375,84 @@ impl FetchClient {
         })
     }
 
-    /// The resolver exempts the origin *host* (it cannot see the port). A
-    /// request to another port on that host is therefore resolved here (via
-    /// the configured DNS), checked against the full origin, and sent through
-    /// a client pinned to the vetted addresses, so DNS rebinding between check
-    /// and connect cannot reach an internal service (Sol review 2026-11-21).
+    /// Pin destinations when the shared resolver exempts their hostname or
+    /// when a proxy would otherwise hide the actual destination resolution.
     async fn pin_for(
         &self,
+        policy: &DestinationPolicy,
         at: &Url,
+        redirect: bool,
         cancel: &Cancel,
         end: Option<tokio::time::Instant>,
     ) -> Result<Option<reqwest::Client>, E> {
-        let Some(origin) = &self.cfg.policy.origin else {
-            return Ok(None);
-        };
-        let same_host = origin.host_str().zip(at.host_str()).is_some_and(|(a, b)| {
-            a.trim_end_matches('.')
-                .eq_ignore_ascii_case(b.trim_end_matches('.'))
-        });
-        if self.cfg.policy.allow_internal || !same_host || crate::policy::same_origin(origin, at) {
+        policy.check(at)?;
+        if !at.username().is_empty() || at.password().is_some() {
+            return Err(PolicyError::InvalidUrl.into());
+        }
+        if policy.allow_internal || !matches!(at.host(), Some(url::Host::Domain(_))) {
             return Ok(None);
         }
-        let host = at.host_str().unwrap_or_default().to_owned();
-        let port = at.port_or_known_default().unwrap_or(0);
+        let host = at.host_str().ok_or(PolicyError::InvalidUrl)?;
+        let route = self.cfg.proxy.route_dns(at);
+        let host_matches = |other: &str| {
+            other
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
+        };
+        let origin_host = self
+            .cfg
+            .policy
+            .origin
+            .as_ref()
+            .and_then(Url::host_str)
+            .is_some_and(host_matches);
+        let allowed_origin = policy
+            .origin
+            .as_ref()
+            .is_some_and(|origin| crate::policy::same_origin(origin, at));
+        let proxy_host = proxy_hosts(&self.cfg.proxy).iter().any(|p| host_matches(p));
+        let shared_resolver_allows_internal =
+            self.cfg.policy.allow_internal || origin_host || proxy_host;
+        if route.is_none() && (!shared_resolver_allows_internal || allowed_origin) {
+            return Ok(None);
+        }
+        // Explicit proxy validation performs DNS before reqwest's send.
+        if let Some(vpn) = &self.cfg.vpn
+            && !vpn.satisfied_async().await
+        {
+            return Err(E::VpnBlocked);
+        }
+        let port = at.port_or_known_default().ok_or(PolicyError::InvalidUrl)?;
         let lookup = async {
-            let addrs: Vec<SocketAddr> = match (&self.cfg.dns, at.host()) {
-                (_, Some(url::Host::Ipv4(ip))) => vec![SocketAddr::new(ip.into(), port)],
-                (_, Some(url::Host::Ipv6(ip))) => vec![SocketAddr::new(ip.into(), port)],
-                (Some(resolver), _) => resolver
-                    .lookup(&host)
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?
-                    .into_iter()
+            let ips = if let Some(resolver) = &self.cfg.dns {
+                resolver.lookup(host).await.map_err(io::Error::other)?
+            } else if let Some(ips) = crate::dns_resolve::suspect_lookup(host).await {
+                ips
+            } else {
+                tokio::net::lookup_host((host, port))
+                    .await?
+                    .map(|a| a.ip())
+                    .collect()
+            };
+            Ok::<Vec<_>, io::Error>(
+                ips.into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
                     .collect(),
-                (None, _) => tokio::net::lookup_host((host.as_str(), port))
-                    .await?
-                    .collect(),
-            };
-            Ok::<_, io::Error>(addrs)
+            )
         };
-        let addrs = wait(cancel, end, lookup).await??;
-        let probe = DestinationPolicy {
-            allow_internal: false,
-            origin: None,
-        };
-        probe.check_addresses(at, &addrs)?;
+        let addrs = wait(cancel, end, lookup).await?.map_err(PolicyError::Dns)?;
+        policy.check_addresses(at, &addrs)?;
+        if route == Some(true) {
+            if redirect {
+                // Local DNS cannot constrain a second lookup by the proxy.
+                return Err(PolicyError::UnpinnedProxyRedirect.into());
+            }
+            return Ok(None);
+        }
         Ok(Some(Self::build_http(
             &self.cfg,
             &self.jar,
-            Some((&host, &addrs)),
+            Some((host, &addrs)),
         )?))
     }
 
@@ -574,8 +564,9 @@ impl FetchClient {
             .total_timeout
             .and_then(|t| Instant::now().checked_add(t));
         check(cancel, end)?;
-        self.cfg.policy.check(url)?;
-        self.check_proxy_host(url).await?;
+        let pinned = self
+            .pin_for(&self.cfg.policy, url, false, cancel, end)
+            .await?;
         let _lease = wait(
             cancel,
             end,
@@ -592,7 +583,9 @@ impl FetchClient {
         let resp = wait(
             cancel,
             end,
-            self.http
+            pinned
+                .as_ref()
+                .unwrap_or(&self.http)
                 .post(url.clone())
                 .headers(headers)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1011,20 +1004,16 @@ impl FetchClient {
         }
         let mut at = url.clone();
         let mut hops = 0;
+        let mut policy = self.cfg.policy.clone();
         loop {
             check(cancel, end)?;
-            self.cfg.policy.check(&at)?;
-            self.check_proxy_host(&at).await?;
-            let pinned = self.pin_for(&at, cancel, end).await?;
+            let pinned = self.pin_for(&policy, &at, hops != 0, cancel, end).await?;
             // Checked after admission and before every hop: the tunnel can
             // drop while a request waits in the queue.
             if let Some(vpn) = &self.cfg.vpn
                 && !vpn.satisfied_async().await
             {
                 return Err(E::VpnBlocked);
-            }
-            if !at.username().is_empty() || at.password().is_some() {
-                return Err(PolicyError::InvalidUrl.into());
             }
             let body = wait(
                 cancel,
@@ -1049,7 +1038,22 @@ impl FetchClient {
                 let to = at
                     .join(location.to_str().map_err(|_| PolicyError::InvalidUrl)?)
                     .map_err(|_| PolicyError::InvalidUrl)?;
-                if self.cfg.policy.redirect_check(&at, &to)? {
+                if hops == 0 {
+                    // A configured origin by itself cannot grant an exemption
+                    // to a public host after its DNS response changes.
+                    let address = match url.host() {
+                        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+                        Some(url::Host::Ipv6(ip)) => Some(ip.into()),
+                        _ if self.cfg.proxy.route_dns(url).is_none() => {
+                            body.remote_addr().map(|a| a.ip())
+                        }
+                        _ => None,
+                    };
+                    let initial_internal = address.is_some_and(ip_is_internal);
+                    policy.allow_internal &= initial_internal;
+                    policy.origin = initial_internal.then(|| url.clone());
+                }
+                if policy.redirect_check(&at, &to)? {
                     cross_origin = true;
                 }
                 headers = headers_for(&to, cross_origin)?;
@@ -1394,6 +1398,72 @@ mod tests {
             get(&client(&s, false, 10), &s.uri()).await,
             Err(E::Policy(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn proxy_redirect_cannot_inherit_the_configured_local_origin() {
+        let proxy = MockServer::start().await;
+        route(&proxy, "/start", 302, "http://127.0.0.1:9/private").await;
+        let initial = "http://8.8.8.8/start";
+        for allow_internal in [false, true] {
+            let cfg = ClientConfig {
+                policy: DestinationPolicy {
+                    origin: Some(Url::parse("http://127.0.0.1:9/").unwrap()),
+                    allow_internal,
+                },
+                proxy: crate::proxy::ProxyConfig::new(
+                    crate::proxy::ProxyMode::Manual,
+                    &proxy.uri(),
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap(),
+                ..ClientConfig::default()
+            };
+            let client = FetchClient::new(cfg).unwrap();
+            assert!(matches!(
+                get(&client, initial).await,
+                Err(E::Policy(PolicyError::Internal))
+            ));
+        }
+        assert_eq!(proxy.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn custom_dns_tries_second_address_when_first_connection_fails() {
+        let server = MockServer::start().await;
+        route(&server, "/", 200, "").await;
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = dns.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            let (len, peer) = dns.recv_from(&mut query).await.unwrap();
+            let mut response = query[..len].to_vec();
+            response[2..4].copy_from_slice(&[0x81, 0x80]);
+            response[7] = 2;
+            for ip in [[127, 0, 0, 2], [127, 0, 0, 1]] {
+                response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+                response.extend_from_slice(&ip);
+            }
+            dns.send_to(&response, peer).await.unwrap();
+        });
+        let target = Url::parse(&server.uri().replace("127.0.0.1", "alternate.test")).unwrap();
+        let client = FetchClient::new(ClientConfig {
+            policy: DestinationPolicy {
+                origin: Some(target.clone()),
+                allow_internal: false,
+            },
+            dns: Some(Arc::new(crate::dns_resolve::CustomResolver::new(
+                crate::dns::DnsConfig::new(dns_addr.to_string(), Some("udp"), 0, 2, false, false)
+                    .unwrap(),
+                None,
+            ))),
+            ..ClientConfig::default()
+        })
+        .unwrap();
+        assert!(get(&client, target.as_str()).await.is_ok());
+        responder.await.unwrap();
     }
 
     #[tokio::test]

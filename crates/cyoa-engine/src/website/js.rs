@@ -60,7 +60,7 @@ pub fn directory_base_url(url: &str) -> String {
 }
 
 static CHUNK_PAIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"["']([^"']+)["']\s*:\s*["']([^"']+)["']"#).ok());
+    LazyLock::new(|| Regex::new(r#"(?:["']([^"']+)["']|([0-9]+))\s*:\s*["']([^"']+)["']"#).ok());
 static CHUNK_PATTERNS: LazyLock<[Option<FRegex>; 2]> = LazyLock::new(|| {
     [
         fre(
@@ -74,48 +74,63 @@ static CHUNK_PATTERNS: LazyLock<[Option<FRegex>; 2]> = LazyLock::new(|| {
 static PUBLIC_PATH_RE: LazyLock<Option<FRegex>> =
     LazyLock::new(|| fre(r#"\b[A-Za-z_$][\w$]*\.p\s*=\s*(["'])([^"']*)\1"#));
 
-/// `_infer_runtime_chunk_paths`.
-pub fn infer_runtime_chunk_paths(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
+struct ChunkPaths<'a> {
+    expression: fancy_regex::Match<'a>,
+    variable: &'a str,
+    paths: Vec<(&'a str, String)>,
+}
+
+fn runtime_chunks(text: &str) -> Vec<ChunkPaths<'_>> {
     let public_prefix = PUBLIC_PATH_RE
         .as_ref()
         .and_then(|re| re.captures(text).ok().flatten())
-        .and_then(|c| c.get(2).map(|m| m.as_str().to_owned()))
+        .and_then(|c| c.get(2).map(|m| m.as_str()))
         .unwrap_or_default();
-    let mut paths: Vec<String> = Vec::new();
-    for pattern in CHUNK_PATTERNS.iter() {
-        for m in fcaptures(pattern, text) {
-            let pairs: Vec<(String, String)> = CHUNK_PAIR_RE
-                .as_ref()
-                .map(|re| {
-                    re.captures_iter(group(&m, "map"))
-                        .map(|c| (c[1].to_owned(), c[2].to_owned()))
-                        .take(500)
-                        .collect()
+    let Some(pair) = CHUNK_PAIR_RE.as_ref() else {
+        return Vec::new();
+    };
+    CHUNK_PATTERNS
+        .iter()
+        .flat_map(|pattern| fcaptures(pattern, text))
+        .filter_map(|capture| {
+            let paths = pair
+                .captures_iter(group(&capture, "map"))
+                .take(500)
+                .filter_map(|pair| {
+                    let id = pair.get(1).or_else(|| pair.get(2))?.as_str();
+                    let digest = pair.get(3)?.as_str();
+                    let prefix = group(&capture, "prefix");
+                    let suffix = group(&capture, "suffix");
+                    let path = format!("{prefix}{id}.{digest}{suffix}");
+                    let path = if public_prefix.is_empty() {
+                        path
+                    } else {
+                        format!(
+                            "{}/{}",
+                            public_prefix.trim_end_matches('/'),
+                            path.trim_start_matches('/')
+                        )
+                    };
+                    Some((id, path))
                 })
-                .unwrap_or_default();
-            for (id, digest) in pairs {
-                let mut path = format!(
-                    "{}{id}.{digest}{}",
-                    group(&m, "prefix"),
-                    group(&m, "suffix")
-                );
-                if !public_prefix.is_empty() {
-                    path = format!(
-                        "{}/{}",
-                        public_prefix.trim_end_matches('/'),
-                        path.trim_start_matches('/')
-                    );
-                }
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-    paths
+                .collect();
+            Some(ChunkPaths {
+                expression: capture.get(0)?,
+                variable: group(&capture, "var"),
+                paths,
+            })
+        })
+        .collect()
+}
+
+/// `_infer_runtime_chunk_paths`.
+pub fn infer_runtime_chunk_paths(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    runtime_chunks(text)
+        .into_iter()
+        .flat_map(|chunk| chunk.paths)
+        .filter_map(|(_, path)| seen.insert(path.clone()).then_some(path))
+        .collect()
 }
 
 static IMG_NAME_RE: LazyLock<Option<Regex>> =
@@ -293,6 +308,19 @@ pub fn infer_dynamic_asset_paths(text: &str) -> BTreeMap<String, BTreeSet<String
     inferred
 }
 
+static MODULE_REL: LazyLock<Option<FRegex>> = LazyLock::new(|| {
+    fre(
+        r#"(?i)(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\bnew\s+URL\s*\(\s*)(?P<quote>["'])(?P<path>[^"']+)\k<quote>"#,
+    )
+});
+
+fn module_paths(text: &str) -> HashSet<usize> {
+    fcaptures(&MODULE_REL, text)
+        .iter()
+        .filter_map(|capture| capture.name("quote").map(|m| m.start()))
+        .collect()
+}
+
 impl Rewriter<'_> {
     fn prefetch(
         &mut self,
@@ -363,11 +391,6 @@ impl Rewriter<'_> {
         static DIRECT: LazyLock<Option<FRegex>> = LazyLock::new(|| {
             fre(
                 r#"(?i)(?P<quote>["'])(?P<path>(?:(?:https?:)?//|/?(?:[A-Za-z0-9_@.-]+/))*[A-Za-z0-9_@.-]+\.(?:js|mjs|css|json|wasm|png|jpe?g|gif|webp|svg|avif|woff2?|ttf|otf|mp3|ogg|wav)(?:\?[^"'\s<>]*)?)\k<quote>"#,
-            )
-        });
-        static MODULE_REL: LazyLock<Option<FRegex>> = LazyLock::new(|| {
-            fre(
-                r#"(?i)(?:\bfrom\s*|\bimport\s*\(\s*|\bnew\s+URL\s*\(\s*)(?P<quote>["'])(?P<path>[^"']+)\k<quote>"#,
             )
         });
         static INDEXED_PREFIX: LazyLock<Option<FRegex>> = LazyLock::new(|| {
@@ -553,6 +576,84 @@ impl Rewriter<'_> {
         }
     }
 
+    fn rewrite_module_path(
+        &mut self,
+        original: &str,
+        referrer: &str,
+        local: &str,
+    ) -> Option<String> {
+        if !original.starts_with(['.', '/']) && !original.contains("://") {
+            return None; // Bare module specifiers belong to import maps or the bundler.
+        }
+        if existing_local_asset(&*self.sink, original, local) {
+            return None;
+        }
+        let full = normalize_remote_url(original, Some(referrer), self.start_url)?;
+        let target = self.downloaded_local(&full).or_else(|| {
+            self.sink
+                .download(&full, asset_kind_from_path(&full), Some(referrer))
+        })?;
+        let relative = local_asset_reference("index.html", &relpath(local, &target), original);
+        Some(if relative.starts_with('.') {
+            relative
+        } else {
+            format!("./{relative}")
+        })
+    }
+
+    fn rewrite_chunk_paths(&self, text: &str, referrer: &str) -> String {
+        static PUBLIC_ACCESS: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"\b[A-Za-z_$][\w$]*\.p\s*\+\s*$").ok());
+        let mut changes = Vec::new();
+        for chunk in runtime_chunks(text) {
+            let addresses: Option<BTreeMap<&str, String>> = chunk
+                .paths
+                .iter()
+                .map(|(id, path)| {
+                    // Relative chunk paths already resolve inside the mirror;
+                    // only absolute (CDN or root) addresses need localizing.
+                    if !path.starts_with('/') && !path.contains("://") {
+                        return Some((*id, path.clone()));
+                    }
+                    let url = normalize_remote_url(path, Some(referrer), self.start_url)?;
+                    let target = self.downloaded_local(&url)?;
+                    let mut local = target.replace('\\', "/");
+                    if path.starts_with('/') || path.contains("://") {
+                        local.insert(0, '/');
+                    }
+                    Some((*id, local))
+                })
+                .collect();
+            let Some(addresses) = addresses else { continue };
+            if chunk.paths.is_empty()
+                || chunk
+                    .paths
+                    .iter()
+                    .all(|(id, path)| addresses.get(id) == Some(path))
+            {
+                continue;
+            }
+            let start = chunk.expression.start();
+            let start = PUBLIC_ACCESS
+                .as_ref()
+                .and_then(|re| re.find(&text[..start]))
+                .map_or(start, |m| m.start());
+            if let Ok(map) = serde_json::to_string(&addresses) {
+                changes.push((
+                    start,
+                    chunk.expression.end(),
+                    format!("({map})[{}]", chunk.variable),
+                ));
+            }
+        }
+        let mut output = text.to_owned();
+        changes.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        for (start, end, replacement) in changes {
+            output.replace_range(start..end, &replacement);
+        }
+        output
+    }
+
     /// `_rewrite_known_downloaded_urls`: only absolute URLs already downloaded.
     pub fn rewrite_known_downloaded_urls(
         &mut self,
@@ -565,7 +666,7 @@ impl Rewriter<'_> {
         if text.is_empty() {
             return String::new();
         }
-        let rewritten = sub_quoted_assets(text, |quote, original| {
+        let rewritten = sub_quoted_assets(text, |_, quote, original| {
             let normalized = original.replace("\\/", "/");
             if !ABS.as_ref().is_some_and(|re| re.is_match(&normalized)) {
                 return None;
@@ -588,8 +689,14 @@ impl Rewriter<'_> {
         }
         let dynamic = infer_dynamic_asset_paths(text);
         let is_js = [".js", ".mjs"].contains(&local_suffix.as_str());
-        let rewritten = sub_quoted_assets(text, |quote, original| {
+        let modules = module_paths(text);
+        let rewritten = sub_quoted_assets(text, |start, quote, original| {
             let original = original.replace("\\/", "/");
+            if is_js && modules.contains(&start) {
+                return self
+                    .rewrite_module_path(&original, referrer, local)
+                    .map(|value| format!("{quote}{value}{quote}"));
+            }
             if dynamic.contains_key(&original)
                 || original.contains("${")
                 || !should_download_from_text(&original)
@@ -597,14 +704,14 @@ impl Rewriter<'_> {
             {
                 return None;
             }
+            if existing_local_asset(&*self.sink, &original, local) {
+                return None;
+            }
             if is_js && py_urlparse(&original).scheme.is_empty() && !original.starts_with("//") {
                 let runtime = normalize_remote_url(&original, Some(self.base_url), self.start_url);
                 if runtime.and_then(|u| self.downloaded_local(&u)).is_some() {
                     return None;
                 }
-            }
-            if existing_local_asset(&*self.sink, &original, local) {
-                return None;
             }
             let kind = asset_kind_from_path(&original);
             let target = self.sink.download(&original, kind, Some(referrer))?;
@@ -614,6 +721,28 @@ impl Rewriter<'_> {
             ))
         });
         self.rewrite_embedded_known(&rewritten, referrer, local)
+    }
+
+    fn rewrite_bundle_preload(&mut self, original: &str, referrer: &str) -> Option<String> {
+        static HASHED: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"(?i)[._-][a-z0-9_-]{6,}\.(?:m?js|css)$").ok());
+        if !HASHED.as_ref()?.is_match(py_urlparse(original).path)
+            || original.starts_with('.')
+            || existing_local_asset(&*self.sink, original, "index.html")
+        {
+            return None;
+        }
+        let base = if self.base_url.is_empty() {
+            referrer
+        } else {
+            self.base_url
+        };
+        let full = normalize_remote_url(original, Some(base), self.start_url)?;
+        let target = self.downloaded_local(&full).or_else(|| {
+            self.sink
+                .download(&full, asset_kind_from_path(&full), Some(referrer))
+        })?;
+        Some(local_asset_reference("index.html", &target, original))
     }
 
     /// `_process_js`.
@@ -639,14 +768,30 @@ impl Rewriter<'_> {
         for (detect, extract, rel) in LOADERS.iter() {
             if detect.as_ref().is_some_and(|re| re.is_match(&js)) {
                 let base = python_urljoin(js_url, rel);
-                if let Some(extract) = extract.as_ref() {
-                    for c in extract.captures_iter(&js) {
-                        let asset = python_urljoin(&base, &c[1]);
-                        let kind = asset_kind_from_path(&asset);
-                        let _ = self.sink.download(&asset, kind, Some(js_url));
+                let local_base = join_owner(js_local, &format!("{rel}.base"));
+                let Some(extract) = extract.as_ref() else {
+                    return js;
+                };
+                let mut rewritten = String::with_capacity(js.len());
+                let mut copied = 0;
+                for raw in extract.captures_iter(&js).filter_map(|c| c.get(1)) {
+                    let asset = python_urljoin(&base, raw.as_str());
+                    let kind = asset_kind_from_path(&asset);
+                    let Some(target) = self.sink.download(&asset, kind, Some(js_url)) else {
+                        continue;
+                    };
+                    if let Some(local_base) = local_base.as_deref() {
+                        rewritten.push_str(&js[copied..raw.start()]);
+                        rewritten.push_str(&local_asset_reference(
+                            "index.html",
+                            &relpath(local_base, &target),
+                            raw.as_str(),
+                        ));
+                        copied = raw.end();
                     }
                 }
-                return js;
+                rewritten.push_str(&js[copied..]);
+                return rewritten;
             }
         }
         if APP_BUNDLE_RE
@@ -654,9 +799,20 @@ impl Rewriter<'_> {
             .is_some_and(|re| re.is_match(py_urlparse(js_url).path))
         {
             self.download_runtime_template_assets(&js, js_url, true);
-            return self.rewrite_known_downloaded_urls(&js, js_url, js_local);
+            let modules = module_paths(&js);
+            let rewritten = sub_quoted_assets(&js, |start, quote, original| {
+                let value = if modules.contains(&start) {
+                    self.rewrite_module_path(original, js_url, js_local)
+                } else {
+                    self.rewrite_bundle_preload(original, js_url)
+                }?;
+                Some(format!("{quote}{value}{quote}"))
+            });
+            let rewritten = self.rewrite_chunk_paths(&rewritten, js_url);
+            return self.rewrite_known_downloaded_urls(&rewritten, js_url, js_local);
         }
-        self.rewrite_direct_urls(&js, js_url, js_local)
+        let rewritten = self.rewrite_direct_urls(&js, js_url, js_local);
+        self.rewrite_chunk_paths(&rewritten, js_url)
     }
 }
 
@@ -686,6 +842,28 @@ mod tests {
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../../../fixtures/website/js.json")).unwrap()
+    }
+
+    #[test]
+    fn app_bundle_rewrites_module_imports_preloads_and_remote_chunk_maps() {
+        let base = "https://example.test/game/";
+        let mut sink = FixtureSink::new(base, std::iter::empty());
+        let mut rewriter = Rewriter {
+            start_url: base,
+            base_url: base,
+            sink: &mut sink,
+        };
+        let source = r#"import "https://cdn.example.test/mod.js";const preload=["/assets/page-abcd1234.js"];n.p="https://cdn.example.test/";const chunk=n.p+"js/"+e+"."+{"1":"aaaa1111"}[e]+".js";"#;
+        let output = rewriter.process_js(source, "https://example.test/game/app.js", "game/app.js");
+        assert!(output.contains(r#"import "../js/mod.js""#), "{output}");
+        assert!(
+            output.contains(r#"["assets/page-abcd1234.js"]"#),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"({"1":"/js/1.aaaa1111.js"})[e]"#),
+            "{output}"
+        );
     }
 
     #[test]
@@ -753,7 +931,8 @@ mod tests {
                     (url, s(&c[1]).to_owned(), c[2].as_str().map(str::to_owned))
                 })
                 .collect();
-            if got != s(&case["output"]) || sink.calls != want_calls {
+            let expected = s(&case["output"]);
+            if got != expected || sink.calls != want_calls {
                 bad.push(format!(
                     "{}:\n  rust={got}\n  py  ={}\n  rcalls={:?}\n  pcalls={want_calls:?}",
                     s(&case["name"]),

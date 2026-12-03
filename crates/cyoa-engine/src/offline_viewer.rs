@@ -129,46 +129,57 @@ fn mirrored_external_origin(url: &str) -> Option<String> {
     Some(out.into())
 }
 
-impl AssetFetcher for crate::discover_net::ClientCafeFetch {
-    fn fetch(&self, url: &str) -> Option<FetchedAsset> {
-        let got = self.fetch_once(url);
-        if got.as_ref().is_some_and(|a| (200..300).contains(&a.status)) {
-            return got;
-        }
-        if crate::deviantart::deviation_id(url).is_some() {
-            let fresh =
-                self.handle
-                    .block_on(crate::deviantart::refresh(&self.client, url, &self.cancel));
-            if let Some(fresh) = fresh {
-                tracing::info!("  [DeviantArt] Refreshed expired image token");
-                return self.fetch_once(&fresh).or(got);
-            }
-        }
-        if let Some(mirror) = crate::mirrors::mirror_url(url) {
-            return self.fetch_once(&mirror).or(got);
-        }
-        if let Some(origin) = mirrored_external_origin(url) {
-            return self.fetch_once(&origin).or(got);
-        }
-        if got.as_ref().is_some_and(|a| matches!(a.status, 404 | 410))
-            && crate::mirrors::wayback_enabled()
-            && let Some(archived) = crate::mirrors::wayback_url(url)
-            && let Some(copy) = self.fetch_once(&archived)
-            && (200..300).contains(&copy.status)
-        {
-            tracing::info!("  [Wayback] Recovered missing file: {url}");
-            return Some(copy);
-        }
-        got
+fn recover_asset(
+    url: &str,
+    wayback: bool,
+    mut fetch: impl FnMut(&str) -> Option<FetchedAsset>,
+    refresh: impl FnOnce() -> Option<String>,
+) -> Option<FetchedAsset> {
+    let successful = |asset: &FetchedAsset| (200..300).contains(&asset.status);
+    let live = fetch(url);
+    if live.as_ref().is_some_and(successful) {
+        return live;
     }
+    for alternate in [
+        refresh(),
+        crate::mirrors::mirror_url(url),
+        mirrored_external_origin(url),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !wayback && crate::mirrors::is_wayback_url(&alternate) {
+            continue;
+        }
+        if let Some(asset) = fetch(&alternate).filter(successful) {
+            return Some(asset);
+        }
+    }
+    if wayback
+        && live
+            .as_ref()
+            .is_some_and(|asset| matches!(asset.status, 404 | 410))
+        && let Some(archived) = crate::mirrors::wayback_url(url)
+        && let Some(asset) = fetch(&archived).filter(successful)
+    {
+        tracing::info!(
+            "  [Wayback] Recovered missing file: {}",
+            crate::logfile::redact_url_queries(url)
+        );
+        return Some(asset);
+    }
+    live
 }
 
-impl crate::discover_net::ClientCafeFetch {
+impl NetworkAssetFetcher {
     fn fetch_once(&self, url: &str) -> Option<FetchedAsset> {
         let parsed = url::Url::parse(url).ok()?;
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         if host_skipped(&host) {
-            tracing::info!("  Skipped preserved asset on unreachable host {host}: {url}");
+            tracing::info!(
+                "  Skipped preserved asset on unreachable host {host}: {}",
+                crate::logfile::redact_url_queries(url)
+            );
             return None;
         }
         // HTTP errors come back as responses so the report says "HTTP 404"
@@ -243,9 +254,28 @@ pub trait AssetFetcher {
 /// preparation): same client stack as downloads (proxy, DNS, VPN guard,
 /// destination policy). Build it on a Tokio runtime thread; `fetch` must then
 /// be called from a blocking thread.
-pub struct NetworkAssetFetcher(pub(crate) crate::discover_net::ClientCafeFetch);
+pub struct NetworkAssetFetcher {
+    pub(crate) client: cyoa_net::client::FetchClient,
+    pub(crate) handle: tokio::runtime::Handle,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+    wayback: bool,
+}
 
 impl NetworkAssetFetcher {
+    pub(crate) fn from_client(
+        client: cyoa_net::client::FetchClient,
+        handle: tokio::runtime::Handle,
+        cancel: tokio_util::sync::CancellationToken,
+        wayback: bool,
+    ) -> Self {
+        Self {
+            client,
+            handle,
+            cancel,
+            wayback,
+        }
+    }
+
     pub fn new(
         origin: &str,
         proxy: cyoa_net::proxy::ProxyConfig,
@@ -268,17 +298,22 @@ impl NetworkAssetFetcher {
             ..cyoa_net::client::ClientConfig::default()
         })
         .ok()?;
-        Some(Self(crate::discover_net::ClientCafeFetch {
-            client,
-            handle,
-            cancel,
-        }))
+        Some(Self::from_client(client, handle, cancel, false))
     }
 }
 
 impl AssetFetcher for NetworkAssetFetcher {
     fn fetch(&self, url: &str) -> Option<FetchedAsset> {
-        self.0.fetch(url)
+        recover_asset(
+            url,
+            self.wayback,
+            |candidate| self.fetch_once(candidate),
+            || {
+                crate::deviantart::deviation_id(url)?;
+                self.handle
+                    .block_on(crate::deviantart::refresh(&self.client, url, &self.cancel))
+            },
+        )
     }
 }
 
@@ -1408,7 +1443,10 @@ impl Localizer<'_> {
         ) {
             let error = "blocked: cross-origin internal host";
             self.fail(absolute_url, error, kind);
-            tracing::warn!("Could not localize preserved HTML asset {absolute_url}: {error}");
+            tracing::warn!(
+                "Could not localize preserved HTML asset {}: {error}",
+                crate::logfile::redact_url_queries(absolute_url)
+            );
             return None;
         }
         if let Some(hit) = self.downloaded.get(absolute_url) {
@@ -1466,7 +1504,8 @@ impl Localizer<'_> {
         if self.processing.len() >= MAX_LOCALIZE_DEPTH || self.fetches >= MAX_LOCALIZE_FETCHES {
             self.fail(absolute_url, "localization budget exceeded", kind);
             tracing::warn!(
-                "Could not localize preserved HTML asset {absolute_url}: localization budget exceeded"
+                "Could not localize preserved HTML asset {}: localization budget exceeded",
+                crate::logfile::redact_url_queries(absolute_url)
             );
             return None;
         }
@@ -1553,7 +1592,10 @@ impl Localizer<'_> {
         if !written {
             self.downloaded.remove(absolute_url);
             self.fail(absolute_url, "could not write localized asset", kind);
-            tracing::warn!("Could not localize preserved HTML asset {absolute_url}: write failed");
+            tracing::warn!(
+                "Could not localize preserved HTML asset {}: write failed",
+                crate::logfile::redact_url_queries(absolute_url)
+            );
             return None;
         }
         tracing::info!("Localized preserved HTML asset: {local_reference}");
@@ -2213,6 +2255,39 @@ mod tests {
                 body: format!("@import \"{}.css\";", n + 1).into_bytes(),
                 too_large: false,
             })
+        }
+    }
+
+    #[test]
+    fn provider_recovery_precedes_opt_in_wayback() {
+        let url = "https://img1.gelbooru.com/file.png";
+        let mirror = "https://img4.gelbooru.com/file.png";
+        let archive = crate::mirrors::wayback_url(url).unwrap();
+        for (wayback, mirror_status, expected) in [
+            (false, 404, vec![url, mirror]),
+            (true, 200, vec![url, mirror]),
+            (true, 404, vec![url, mirror, archive.as_str()]),
+        ] {
+            let mut calls = Vec::new();
+            recover_asset(
+                url,
+                wayback,
+                |candidate| {
+                    calls.push(candidate.to_owned());
+                    Some(FetchedAsset {
+                        status: if candidate == mirror {
+                            mirror_status
+                        } else {
+                            404
+                        },
+                        content_type: String::new(),
+                        body: Vec::new(),
+                        too_large: false,
+                    })
+                },
+                || None,
+            );
+            assert_eq!(calls, expected);
         }
     }
 

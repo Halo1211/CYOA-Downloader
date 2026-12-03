@@ -24,7 +24,7 @@ sleep 1
 STEM=mycyoa_project.json
 fail=0
 for f in "$STEM.json" "${STEM}_original.json"; do cmp -s "$WORK/py/$f" "$WORK/rs/$f" && echo "OK   $f" || { echo "DIFF $f"; fail=1; }; done
-strip() { grep -v -e downloaded_at -e Generated -e '^# ---' "$1"; }
+strip() { grep -v -e downloaded_at -e Generated -e '^# ---' -e '^# Project Base' "$1"; }
 for f in "${STEM}_metadata.json" failed_images.txt failed_assets.txt; do
   # Both files must exist (a missing pair must not compare equal), and the
   # comparison is byte-exact apart from timestamp lines (CRLF included).

@@ -839,28 +839,32 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             }
             continue;
         }
+        let mut response = Some(response);
         if crate::deviantart::REFRESHABLE_STATUSES.contains(&status)
             && !deviantart_refresh_tried
             && crate::deviantart::deviation_id(&asset_url).is_some()
         {
             deviantart_refresh_tried = true;
-            drop(response);
+            drop(response.take());
             if let Some(fresh) =
                 crate::deviantart::refresh(&ctx.client, &asset_url, &ctx.cancel).await
                 && fresh != asset_url
+                && (ctx.wayback || !crate::mirrors::is_wayback_url(&fresh))
             {
                 tracing::info!("  [DeviantArt] Refreshed expired image token");
                 asset_url = fresh;
                 attempt_limit += 1;
                 continue;
             }
-            return outcome(
-                asset_path,
-                None,
-                "",
-                &asset_url,
-                format!("HTTP {status}: DeviantArt image token expired"),
-            );
+            if !matches!(status, 404 | 410) {
+                return outcome(
+                    asset_path,
+                    None,
+                    "",
+                    &asset_url,
+                    format!("HTTP {status}: DeviantArt image token expired"),
+                );
+            }
         }
         if crate::discord::REFRESHABLE_STATUSES.contains(&status)
             && !discord_refresh_tried
@@ -868,24 +872,25 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
             && let Some(discord) = &ctx.discord
         {
             discord_refresh_tried = true;
-            drop(response);
+            drop(response.take());
             let refreshed = discord.refresh(&asset_url, &ctx.cancel).await;
-            if !refreshed.is_empty() && refreshed != asset_url {
+            if !refreshed.is_empty()
+                && refreshed != asset_url
+                && (ctx.wayback || !crate::mirrors::is_wayback_url(&refreshed))
+            {
                 tracing::info!("  [Discord] Refreshed expired attachment URL");
                 asset_url = refreshed;
                 attempt_limit += 1;
                 continue;
             }
-            last_error = format!("HTTP {status}: asset not found");
-            if status == 404 || status == 410 {
-                return outcome(asset_path, None, "", &asset_url, last_error);
+            if !matches!(status, 404 | 410) {
+                authentication_failed = true;
+                last_error = format!("HTTP {status}: authentication required");
+                if cookie_session_tried {
+                    break;
+                }
+                continue;
             }
-            authentication_failed = true;
-            last_error = format!("HTTP {status}: authentication required");
-            if cookie_session_tried {
-                break;
-            }
-            continue;
         }
         if status == 404 || status == 410 {
             drop(response);
@@ -912,6 +917,9 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 format!("HTTP {status}: asset not found"),
             );
         }
+        let Some(response) = response else {
+            return outcome(asset_path, None, "", &asset_url, last_error);
+        };
         if status == 401 || status == 403 {
             authentication_failed = true;
             last_error = format!("HTTP {status}: authentication required");

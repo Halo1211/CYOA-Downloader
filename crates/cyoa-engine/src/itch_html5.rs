@@ -104,31 +104,31 @@ fn html_entry(list: &[Member]) -> Result<Option<String>, Html5Error> {
     Ok(best)
 }
 
-/// `_extract_validated`: returns the entry, or `None` for a non-HTML5 ZIP.
-fn extract_validated(
+struct ValidatedArchive {
+    zip: zip::ZipArchive<fs::File>,
+    members: Vec<Member>,
+    entry: Option<String>,
+}
+
+fn validated_archive(
     archive: &Path,
-    destination: &Path,
     cancel: &CancellationToken,
-) -> Result<Option<String>, Html5Error> {
+) -> Result<ValidatedArchive, Html5Error> {
     check_cancelled(cancel)?;
-    let mut z = cyoa_storage::archive::open_validated_zip(fs::File::open(archive)?, limits())
+    let mut zip = cyoa_storage::archive::open_validated_zip(fs::File::open(archive)?, limits())
         .map_err(other)?;
-    let list = members(&mut z)?;
+    let list = members(&mut zip)?;
     if list.iter().any(|m| m.2) {
         return Err(Html5Error::Encrypted);
     }
-    let Some(entry) = html_entry(&list)? else {
-        return Ok(None);
-    };
-    let dest = destination.to_string_lossy();
+    let entry = html_entry(&list)?;
     let mut seen = HashSet::new();
-    let mut total = 0_u64;
-    for (i, (name, is_dir, _, mode)) in list.iter().enumerate() {
+    for (name, is_dir, _, mode) in &list {
         check_cancelled(cancel)?;
         let raw = if *is_dir {
             name.trim_end_matches(['/', '\\'])
         } else {
-            name.as_str()
+            name
         };
         let rel = cyoa_core::paths::safe_archive_rel_path(raw, false).map_err(other)?;
         if !seen.insert(casefold(&rel)) {
@@ -137,7 +137,36 @@ fn extract_validated(
         if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
             return Err(other("HTML5 archive contains a symbolic link"));
         }
-        let target = cyoa_core::paths::safe_archive_join(&dest, &rel, false).map_err(other)?;
+    }
+    Ok(ValidatedArchive {
+        zip,
+        members: list,
+        entry,
+    })
+}
+
+/// Extract an HTML5 ZIP after validating its members.
+fn extract_validated(
+    archive: &Path,
+    destination: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Html5Error> {
+    let ValidatedArchive {
+        mut zip,
+        members,
+        entry,
+    } = validated_archive(archive, cancel)?;
+    let Some(entry) = entry else { return Ok(None) };
+    let dest = destination.to_string_lossy();
+    let mut total = 0_u64;
+    for (i, (name, is_dir, _, _)) in members.iter().enumerate() {
+        check_cancelled(cancel)?;
+        let raw = if *is_dir {
+            name.trim_end_matches(['/', '\\'])
+        } else {
+            name.as_str()
+        };
+        let target = cyoa_core::paths::safe_archive_join(&dest, raw, false).map_err(other)?;
         if *is_dir {
             fs::create_dir_all(&target)?;
             continue;
@@ -147,7 +176,7 @@ fn extract_validated(
         }
         // Byte-bounded even when a header under-declares its size (the
         // validator only sees declared sizes).
-        let reader = z.by_index(i).map_err(other)?;
+        let reader = zip.by_index(i).map_err(other)?;
         let mut writer = fs::File::create(&target)?;
         let written = crate::output::copy_cancellable(
             &mut reader.take(MEMBER_MAX + 1),
@@ -291,6 +320,12 @@ pub(crate) fn materialize_itch_html5_archive_cancellable(
         else {
             return Err(other("HTML5 offline manifest has no entry point"));
         };
+        let validated = validated_archive(&archive, cancel)?;
+        if validated.entry.as_deref() != Some(entry.as_str()) {
+            return Err(other(
+                "HTML5 offline entry point does not match the archive",
+            ));
+        }
         let index = cyoa_core::paths::safe_archive_join(&dest_str, &entry, false).map_err(other)?;
         if !index.is_file() {
             return Err(other("HTML5 offline entry point is missing"));
@@ -303,7 +338,7 @@ pub(crate) fn materialize_itch_html5_archive_cancellable(
         }
         let site = index.parent().unwrap_or(&destination);
         let report = site.join("failed_assets.txt");
-        let bundled_report = has_bundled_report(&archive, &entry, cancel)?;
+        let bundled_report = has_bundled_report(&validated.members, &entry);
         let complete = localize_index(&index, site, bundled_report, source_url, fetcher, cancel)?;
         if complete && !bundled_report {
             let _ = fs::remove_file(report);
@@ -350,27 +385,15 @@ pub(crate) fn materialize_itch_html5_archive_cancellable(
     result
 }
 
-fn has_bundled_report(
-    archive: &Path,
-    entry: &str,
-    cancel: &CancellationToken,
-) -> Result<bool, Html5Error> {
+fn has_bundled_report(members: &[Member], entry: &str) -> bool {
     let report = match entry.rsplit_once('/') {
         Some((directory, _)) => format!("{directory}/failed_assets.txt"),
         None => "failed_assets.txt".to_owned(),
     };
-    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(other)?;
-    for i in 0..zip.len() {
-        check_cancelled(cancel)?;
-        let member = zip.by_index_raw(i).map_err(other)?;
-        if !member.is_dir() {
-            let path = member.name().map_err(other)?.replace('\\', "/");
-            if path == report || (cfg!(windows) && casefold(&path) == casefold(&report)) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    members.iter().any(|(name, is_dir, _, _)| {
+        let path = name.replace('\\', "/");
+        !is_dir && (path == report || (cfg!(windows) && casefold(&path) == casefold(&report)))
+    })
 }
 
 fn mirror_for_localization(
@@ -486,6 +509,30 @@ fn localize_index(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn matching_cache_marker_cannot_reuse_a_corrupt_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("game.zip");
+        let offline = dir.path().join("game_offline");
+        fs::create_dir(&offline).unwrap();
+        fs::write(&zip, b"broken zip").unwrap();
+        fs::write(offline.join("index.html"), "<p>old</p>").unwrap();
+        let digest = fingerprint(&zip, &CancellationToken::new()).unwrap();
+        fs::write(
+            offline.join(HTML5_MARKER_FILENAME),
+            marker_json(&digest, "index.html", true),
+        )
+        .unwrap();
+        assert!(
+            materialize_itch_html5_archive(
+                &zip,
+                "https://example.test/game",
+                &crate::offline_viewer::NoNetwork,
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn bundled_failure_report_survives_localization_and_retry() {

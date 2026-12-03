@@ -18,6 +18,8 @@ pub enum PolicyError {
     InvalidUrl,
     #[error("cross-origin internal destination blocked")]
     Internal,
+    #[error("proxy resolves the redirect destination remotely and cannot pin its address")]
+    UnpinnedProxyRedirect,
     #[error("DNS resolution failed")]
     Dns(#[from] std::io::Error),
     #[error("DNS returned no addresses")]

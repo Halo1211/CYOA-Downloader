@@ -46,6 +46,16 @@ static SECRET: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
+/// Strip entire query strings, including provider-specific signing fields.
+pub(crate) fn redact_url_queries(text: &str) -> String {
+    static QUERIES: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?i)(https?://[^\s'"<>?#]+)\?[^\s'"<>]*"#).ok());
+    match QUERIES.as_ref() {
+        Some(re) => re.replace_all(text, "${1}?[redacted]").into_owned(),
+        None => "<redaction unavailable>".to_owned(),
+    }
+}
+
 /// Python `_redact_sensitive_text` (same patterns, same order).
 pub fn redact(text: &str) -> String {
     // A pattern that failed to compile would be a programming error; fail

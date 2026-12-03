@@ -4,15 +4,14 @@
 //! `--proxy-bypass-list=<-loopback>` so loopback traffic is relayed too).
 //! The relay:
 //! - applies [`DestinationPolicy`] to every request the browser makes, with
-//!   resolved addresses pinned for direct connections (SSRF and DNS
-//!   rebinding protection equal to the native transport);
+//!   resolved addresses pinned for direct and upstream connections;
 //! - when an authenticated HTTP upstream proxy is configured, adds
 //!   `Proxy-Authorization` itself, so the browser never holds the proxy
 //!   credentials and cannot hand them to a hostile origin's 401 challenge.
 //!
 //! Python answered proxy challenges inside Playwright and had no browser
 //! destination checks; this is a documented, safer deviation.
-use crate::policy::DestinationPolicy;
+use crate::policy::{DestinationPolicy, ip_is_internal, same_origin};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,12 +77,27 @@ impl Drop for BrowserRelay {
 impl BrowserRelay {
     /// Bind `127.0.0.1:0` and start relaying.
     pub async fn start(
-        policy: DestinationPolicy,
+        mut policy: DestinationPolicy,
         upstream: Option<Upstream>,
     ) -> std::io::Result<Self> {
+        let mut local = Vec::new();
+        if !policy.allow_internal
+            && let Some(origin) = policy.origin.take()
+        {
+            let origin_policy = DestinationPolicy {
+                origin: Some(origin.clone()),
+                allow_internal: false,
+            };
+            if let Ok(addrs) = vet(&origin_policy, &origin, &[]).await
+                && addrs.iter().all(|addr| ip_is_internal(addr.ip()))
+            {
+                policy.origin = Some(origin);
+                local = addrs;
+            }
+        }
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
-        let shared = Arc::new((policy, upstream));
+        let shared = Arc::new((policy, upstream, local));
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let task = tokio::spawn(async move {
             // Handlers live in this set, so aborting the relay ends them all.
@@ -106,7 +120,7 @@ impl BrowserRelay {
                 };
                 let shared = shared.clone();
                 handlers.spawn(async move {
-                    if let Err(e) = handle(stream, &shared.0, shared.1.as_ref()).await {
+                    if let Err(e) = handle(stream, &shared.0, shared.1.as_ref(), &shared.2).await {
                         tracing::debug!("Browser relay: {e}");
                     }
                     drop(permit);
@@ -158,29 +172,38 @@ async fn reply(stream: &mut TcpStream, status: &str) {
     let _ = write_idle(stream, head.as_bytes()).await;
 }
 
-/// Policy check for one destination. Direct routes get pinned addresses;
-/// upstream routes are also checked against a local resolution (the
-/// upstream resolves again, so this is best effort there).
+/// Validate once and return the addresses the transport may use.
 async fn vet(
     policy: &DestinationPolicy,
     url: &Url,
-    direct: bool,
+    local: &[SocketAddr],
 ) -> Result<Vec<SocketAddr>, String> {
-    let resolved = tokio::time::timeout(DNS_TIMEOUT, policy.resolve_and_check(url))
+    if !local.is_empty()
+        && policy
+            .origin
+            .as_ref()
+            .is_some_and(|origin| same_origin(origin, url))
+    {
+        return Ok(local.to_vec());
+    }
+    tokio::time::timeout(DNS_TIMEOUT, policy.resolve_and_check(url))
         .await
-        .map_err(|_| "DNS timed out".to_owned())?;
-    match resolved {
-        Ok(addrs) => Ok(addrs),
-        Err(crate::policy::PolicyError::Dns(_) | crate::policy::PolicyError::NoAddresses)
-            if !direct =>
-        {
-            // Proxy-only networks may not resolve locally.
-            policy
-                .check(url)
-                .map(|()| Vec::new())
-                .map_err(|e| e.to_string())
+        .map_err(|_| "DNS timed out".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+async fn vetted(
+    client: &mut TcpStream,
+    policy: &DestinationPolicy,
+    url: &Url,
+    local: &[SocketAddr],
+) -> Result<Vec<SocketAddr>, String> {
+    match vet(policy, url, local).await {
+        Ok(addresses) => Ok(addresses),
+        Err(e) => {
+            reply(client, "403 Forbidden").await;
+            Err(format!("blocked destination: {e}"))
         }
-        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -331,6 +354,7 @@ async fn handle(
     mut client: TcpStream,
     policy: &DestinationPolicy,
     upstream: Option<&Upstream>,
+    local: &[SocketAddr],
 ) -> Result<(), String> {
     let (head, rest) = read_head(&mut client).await?;
     let mut lines = head.split("\r\n").filter(|l| !l.is_empty());
@@ -347,14 +371,12 @@ async fn handle(
             reply(&mut client, "400 Bad Request").await;
             return Err("bad CONNECT target".into());
         };
+        let addresses = vetted(&mut client, policy, &url, local).await?;
         let mut server = match upstream {
             Some(up) => {
-                if let Err(e) = vet(policy, &url, false).await {
-                    reply(&mut client, "403 Forbidden").await;
-                    return Err(format!("blocked {target}: {e}"));
-                }
+                let address = addresses.first().ok_or("DNS returned no addresses")?;
                 let mut s = connect_upstream(up).await?;
-                let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+                let mut req = format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n");
                 if let Some(auth) = &up.authorization {
                     req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
                 }
@@ -378,14 +400,7 @@ async fn handle(
                 s
             }
             None => {
-                let addrs = match vet(policy, &url, true).await {
-                    Ok(a) => a,
-                    Err(e) => {
-                        reply(&mut client, "403 Forbidden").await;
-                        return Err(format!("blocked {target}: {e}"));
-                    }
-                };
-                let s = connect_any(&addrs).await?;
+                let s = connect_any(&addresses).await?;
                 write_idle(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await
                     .map_err(|e| e.to_string())?;
@@ -411,14 +426,16 @@ async fn handle(
         }
     };
     let headers = filtered_headers(&headers);
+    let addresses = vetted(&mut client, policy, &url, local).await?;
     let mut server = match upstream {
         Some(up) => {
-            if let Err(e) = vet(policy, &url, false).await {
-                reply(&mut client, "403 Forbidden").await;
-                return Err(format!("blocked {url}: {e}"));
-            }
+            let address = addresses.first().ok_or("DNS returned no addresses")?;
+            let mut pinned = url.clone();
+            pinned
+                .set_ip_host(address.ip())
+                .map_err(|_| "invalid proxy destination")?;
             let mut s = connect_upstream(up).await?;
-            let mut req = format!("{method} {target} {version}\r\n{headers}");
+            let mut req = format!("{method} {pinned} {version}\r\n{headers}");
             if let Some(auth) = &up.authorization {
                 req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
             }
@@ -429,14 +446,7 @@ async fn handle(
             s
         }
         None => {
-            let addrs = match vet(policy, &url, true).await {
-                Ok(a) => a,
-                Err(e) => {
-                    reply(&mut client, "403 Forbidden").await;
-                    return Err(format!("blocked {url}: {e}"));
-                }
-            };
-            let mut s = connect_any(&addrs).await?;
+            let mut s = connect_any(&addresses).await?;
             let mut path = url.path().to_owned();
             if let Some(q) = url.query() {
                 path.push('?');
@@ -592,11 +602,11 @@ mod tests {
             .unwrap();
         let r = send(
             &relay,
-            "GET http://example.com/a?b=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic leaked\r\n\r\n",
+            "GET http://8.8.8.8/a?b=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic leaked\r\n\r\n",
         )
         .await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.contains("GET http://example.com/a?b=1 HTTP/1.1"));
+        assert!(r.contains("GET http://8.8.8.8/a?b=1 HTTP/1.1"));
         assert!(r.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
         assert!(!r.contains("leaked"));
         assert!(r.contains("Connection: close"));

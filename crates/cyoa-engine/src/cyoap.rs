@@ -481,6 +481,28 @@ pub async fn try_download_cyoap_vue_site(
     max_workers: usize,
     cancel: &CancellationToken,
 ) -> Result<Option<PathBuf>, String> {
+    download_cyoap_vue_site(
+        client,
+        start_url,
+        output_base,
+        zip_output,
+        max_workers,
+        cancel,
+    )
+    .await
+    .map(|report| report.map(|report| report.0))
+}
+
+pub(crate) type CyoapArchive = (PathBuf, Vec<crate::pipeline::FailedAsset>);
+
+pub(crate) async fn download_cyoap_vue_site(
+    client: &FetchClient,
+    start_url: &str,
+    output_base: &Path,
+    zip_output: bool,
+    max_workers: usize,
+    cancel: &CancellationToken,
+) -> Result<Option<CyoapArchive>, String> {
     let join = crate::fetch_plan::python_urljoin;
     let original_base = crate::website::js::directory_base_url(start_url);
     let entry = fetch_remote(client, start_url, &original_base, cancel).await;
@@ -870,7 +892,17 @@ pub async fn try_download_cyoap_vue_site(
         output_folder.to_path_buf()
     };
     tracing::info!("cyoap_vue website download complete.");
-    Ok(Some(written))
+    let failed_assets = res
+        .bad
+        .into_iter()
+        .map(|item| crate::pipeline::FailedAsset {
+            url: item.url,
+            path: item.local,
+            error: item.error,
+            kind: item.kind,
+        })
+        .collect();
+    Ok(Some((written, failed_assets)))
 }
 
 /// Same-origin site assets of the entry page (BFS like Python).

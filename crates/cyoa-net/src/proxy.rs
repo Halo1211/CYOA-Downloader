@@ -322,6 +322,35 @@ impl ProxyConfig {
         }
     }
 
+    /// Whether reqwest sends this destination through a proxy. SOCKS4 and
+    /// SOCKS5 resolve locally, while HTTP CONNECT and SOCKS*h resolve remotely.
+    pub(crate) fn route_dns(&self, url: &url::Url) -> Option<bool> {
+        let uri = url
+            .origin()
+            .ascii_serialization()
+            .parse::<http::Uri>()
+            .ok()?;
+        let proxy = match self.mode {
+            ProxyMode::Disabled => return None,
+            ProxyMode::InheritEnv if env_no_proxy_is_wildcard() => return None,
+            ProxyMode::InheritEnv => Matcher::from_system().intercept(&uri)?,
+            ProxyMode::Manual if self.bypasses_everything() => return None,
+            ProxyMode::Manual => {
+                let proxies = self.active_proxies();
+                let proxy = proxies.get(url.scheme())?;
+                Matcher::builder()
+                    .all(proxy)
+                    .no(&self.no_proxy)
+                    .build()
+                    .intercept(&uri)?
+            }
+        };
+        Some(!matches!(
+            proxy.uri().scheme_str(),
+            Some("socks4" | "socks5")
+        ))
+    }
+
     /// Python `_get_browser_proxy_config(url)`: how a CDP browser must route
     /// `url` so a browser fallback never bypasses the configured proxy.
     pub fn browser_route(&self, url: &str) -> BrowserRoute {

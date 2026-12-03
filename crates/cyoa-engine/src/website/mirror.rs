@@ -354,6 +354,7 @@ impl MirrorSink {
                     error,
                     cyoa_net::client::FetchError::Cancelled
                         | cyoa_net::client::FetchError::VpnBlocked
+                        | cyoa_net::client::FetchError::Policy(_)
                 ) && let Some(fetched) = self.fetch_with_browser(url)
                 {
                     return Some(fetched);
@@ -931,6 +932,12 @@ impl MirrorSink {
                 limits: self.deep_limits,
             }
             .run(),
+        );
+        self.failed.extend(
+            outcome
+                .failed
+                .into_iter()
+                .map(|failure| (failure.url, failure.error)),
         );
         // `_register_deep_scan_results`.
         for (url, rel) in outcome.downloaded {

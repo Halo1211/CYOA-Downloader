@@ -1001,9 +1001,9 @@ async fn run_one(
                     "[{done}/{total}] {} {name}",
                     if ok { "OK" } else { "FAILED" }
                 ),
-                Progress::Finished { failed } => {
-                    eprintln!("Finished with {failed} failed asset(s).")
-                }
+                // Website modes have more stages after the project asset pass.
+                // The completed archive reports its failures below.
+                Progress::Finished { .. } => {}
             }
         }
     });

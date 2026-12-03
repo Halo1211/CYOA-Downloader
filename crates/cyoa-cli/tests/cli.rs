@@ -177,7 +177,7 @@ fn both_mode_embeds_and_zips_without_overwriting() {
 }
 
 #[test]
-fn list_mode_rejects_missing_file_and_reports_unsupported_modes() {
+fn list_mode_rejects_missing_file_and_reports_missing_cyoap_data() {
     let home = test_home();
     let out = temp_dir();
     let missing = Command::new(env!("CARGO_BIN_EXE_cyoa-downloader"))
@@ -192,9 +192,10 @@ fn list_mode_rejects_missing_file_and_reports_unsupported_modes() {
     assert_eq!(missing.status.code(), Some(2));
 
     let list = out.join("list.txt");
+    let (url, server) = mock_server();
     fs::write(
         &list,
-        "# c\nhttps://a.example/x | Name | cyoap_vue_folder\nnot a url\n",
+        format!("# c\n{url} | Name | cyoap_vue_folder\nnot a url\n"),
     )
     .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_cyoa-downloader"))
@@ -206,7 +207,13 @@ fn list_mode_rejects_missing_file_and_reports_unsupported_modes() {
         .arg(&out)
         .output()
         .unwrap();
-    assert_eq!(run.status.code(), Some(1));
+    server.join().unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let raw = fs::read_to_string(out.join("failed_urls.txt")).unwrap();
     // Python appends in text mode: CRLF on Windows, LF elsewhere.
     if cfg!(windows) {
@@ -214,11 +221,9 @@ fn list_mode_rejects_missing_file_and_reports_unsupported_modes() {
     }
     let log = raw.replace("\r\n", "\n");
     assert!(log.starts_with("# Failed batch URL downloads\n# Format: url<TAB>error_message\n\n"));
-    assert!(log.contains(
-        // Every Python batch mode is ported now: the CYOAP row is attempted
-        // and fails like Python when dist/platform.json is unreachable.
-        "https://a.example/x\tcyoap_vue mode selected, but dist/platform.json + dist/nodes/list.json were not found.\n"
-    ));
+    assert!(log.contains(&format!(
+        "{url}\tcyoap_vue mode selected, but dist/platform.json + dist/nodes/list.json were not found.\n"
+    )));
 }
 
 #[test]

@@ -408,8 +408,7 @@ fn retry_website_assets_with(
         for report in &group.reports {
             mark_recovered_backup_urls(report, &recovered);
         }
-        if resume_routes
-            && !recovered.is_empty()
+        if !recovered.is_empty()
             && let Ok(path) = folder.canonicalize()
         {
             summary.recovered_by_folder.insert(path, recovered);
@@ -811,6 +810,43 @@ fn resume_existing_archive_with_max_pages(
     Ok((before, crawl.pages.len()))
 }
 
+/// Merge final archive failures, counting one failed URL once across the
+/// project, mirror and recovery reports.
+pub(crate) fn archive_failures(
+    site: &Path,
+    mut failed: Vec<crate::pipeline::FailedAsset>,
+    mirror_failed: Vec<(String, String)>,
+    recovered: &BTreeSet<String>,
+) -> Vec<crate::pipeline::FailedAsset> {
+    use crate::pipeline::FailedAsset;
+    failed.extend(mirror_failed.into_iter().map(|(url, error)| FailedAsset {
+        url,
+        error,
+        path: String::new(),
+        kind: "website".into(),
+    }));
+    for report in reports(site) {
+        if let Some(text) = read_lossy(&report) {
+            let (_, urls) = parse_failure_report_text(&text);
+            failed.extend(urls.into_iter().map(|url| FailedAsset {
+                url,
+                error: "See archive failure report".into(),
+                path: String::new(),
+                kind: "website".into(),
+            }));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    failed.retain(|item| {
+        if item.url.is_empty() {
+            seen.insert((item.url.clone(), item.path.clone()))
+        } else {
+            !recovered.contains(&item.url) && seen.insert((item.url.clone(), String::new()))
+        }
+    });
+    failed
+}
+
 /// Automatic backup pass (deviation, better than Python, which only offers
 /// the manual Retry Assets action): when the finished site folder still lists
 /// failed assets, wait a short cool-down (rate limits) and run the Retry
@@ -819,14 +855,14 @@ pub async fn auto_recover_site(
     site: &Path,
     client: &cyoa_net::client::FetchClient,
     cancel: &tokio_util::sync::CancellationToken,
-) {
+) -> BTreeSet<String> {
     if cancel.is_cancelled() || !has_website_recovery_work(site) {
-        return;
+        return BTreeSet::new();
     }
     tracing::info!("[Auto recovery] Failed assets found; retrying once after a 10 s cool-down…");
     tokio::select! {
         () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
-        () = cancel.cancelled() => return,
+        () = cancel.cancelled() => return BTreeSet::new(),
     }
     // Snapshot the reports: when nothing is recovered, the output stays
     // byte-identical to a run without the automatic pass (Python parity).
@@ -854,14 +890,18 @@ pub async fn auto_recover_site(
                 s.discovered_assets
             );
         }
-        Ok(Ok(s)) => tracing::info!(
-            "[Auto recovery] {}/{} asset(s) recovered.",
-            s.recovered_assets,
-            s.discovered_assets
-        ),
+        Ok(Ok(s)) => {
+            tracing::info!(
+                "[Auto recovery] {}/{} asset(s) recovered.",
+                s.recovered_assets,
+                s.discovered_assets
+            );
+            return s.recovered_by_folder.into_values().flatten().collect();
+        }
         Ok(Err(e)) => tracing::warn!("[Auto recovery] skipped: {e}"),
         Err(e) => tracing::warn!("[Auto recovery] worker failed: {e}"),
     }
+    BTreeSet::new()
 }
 
 #[cfg(test)]
@@ -891,6 +931,31 @@ mod tests {
         })
         .unwrap();
         (rt, server, client)
+    }
+
+    #[test]
+    fn partial_archive_counts_unique_remaining_failures() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("failed_assets.txt"),
+            "  URL  : https://example.test/still-missing.png\n  URL  : https://example.test/deep.css\n"
+        ).unwrap();
+        let failed = archive_failures(
+            folder.path(),
+            Vec::new(),
+            vec![
+                (
+                    "https://example.test/still-missing.png".into(),
+                    "HTTP 404".into(),
+                ),
+                (
+                    "https://example.test/recovered.png".into(),
+                    "HTTP 404".into(),
+                ),
+            ],
+            &BTreeSet::from(["https://example.test/recovered.png".into()]),
+        );
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0].error, "HTTP 404");
     }
 
     #[test]

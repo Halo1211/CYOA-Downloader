@@ -108,14 +108,18 @@ impl PureRun<'_> {
             return Err(RunError::Cancelled);
         }
         self.write_archive_manifest(&site, &mirrored)?;
-        let Mirrored { mut sink, .. } = mirrored;
+        let Mirrored {
+            mut sink, crawl, ..
+        } = mirrored;
+        let mut failed_assets = Vec::new();
 
         // Auto: localize assets of a project.json the archive happened to save.
         if auto && !self.custom_fallback {
             // Assets resolve against where project.json really came from
             // (after redirects), not the URL the user entered.
             let project_source = sink.source_for_local.get("project.json").cloned();
-            self.recover_captured_project(&site, project_source.as_deref())
+            failed_assets = self
+                .recover_captured_project(&site, project_source.as_deref())
                 .await?;
         }
 
@@ -125,7 +129,7 @@ impl PureRun<'_> {
             sink.localize_existing_text_assets();
             sink.close_browser();
             if fallback {
-                return Ok(PathBuf::new());
+                return Ok(std::mem::take(&mut sink.failed));
             }
             sink.repair_missing_references();
             let manifest = sink.write_manifest("");
@@ -133,11 +137,14 @@ impl PureRun<'_> {
             if let Err(e) = integrity::append_to_backup_report(&manifest_site, &result) {
                 tracing::debug!("Could not append Pure Website integrity report: {e}");
             }
-            manifest
+            manifest.map(|_| std::mem::take(&mut sink.failed))
         })
         .await
         .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
-        check.map_err(RunError::OutputStage)?;
+        let mut mirror_failed = check.map_err(RunError::OutputStage)?;
+        if let Some(crawl) = crawl {
+            mirror_failed.extend(crawl.failed);
+        }
         if self.run_opts.fonts {
             // orchestrator.py 417-420 / 518-521: viewer HTML fonts only.
             let html = crate::discover_net::fetch_page_text(&self.client, self.url, &self.cancel)
@@ -154,7 +161,14 @@ impl PureRun<'_> {
             .await
             .map_err(RunError::OutputStage)?;
         }
-        crate::website_recovery::auto_recover_site(&site, &self.client, &self.cancel).await;
+        let recovered =
+            crate::website_recovery::auto_recover_site(&site, &self.client, &self.cancel).await;
+        let failed_assets = crate::website_recovery::archive_failures(
+            &site,
+            failed_assets,
+            mirror_failed,
+            &recovered,
+        );
         if self.cancel.is_cancelled() {
             return Err(RunError::Cancelled);
         }
@@ -183,7 +197,7 @@ impl PureRun<'_> {
         Ok(RunReport {
             stem: self.stem,
             written_paths: vec![zip.unwrap_or(site)],
-            failed_assets: Vec::new(),
+            failed_assets,
         })
     }
 
@@ -269,20 +283,20 @@ impl PureRun<'_> {
         &self,
         site: &Path,
         project_source: Option<&str>,
-    ) -> Result<(), RunError> {
+    ) -> Result<Vec<pipeline::FailedAsset>, RunError> {
         let source_url = project_source.unwrap_or(self.url);
         let project_path = site.join("project.json");
         if !project_path.is_file() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Ok(original) = std::fs::read_to_string(&project_path) else {
             tracing::warn!("Captured project.json could not be read");
-            return Ok(());
+            return Ok(Vec::new());
         };
         let Some(normalized) = cyoa_parse::project::normalize_project_payload_text(&original)
         else {
             tracing::debug!("Captured project.json is not a recognized project payload");
-            return Ok(());
+            return Ok(Vec::new());
         };
         tracing::info!(
             "Pure Website Auto captured project.json; recovering all referenced project assets."
@@ -350,7 +364,7 @@ impl PureRun<'_> {
                 cyoa_storage::atomic_io::atomic_write_text(&project_path, &processed.dl_str)
                     .map_err(|e| RunError::OutputStage(e.to_string()))?;
             }
-            Ok::<(), RunError>(())
+            Ok::<_, RunError>(processed.failed)
         }
         .await;
         let _ = std::fs::remove_dir_all(&tmp);

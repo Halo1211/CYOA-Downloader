@@ -432,19 +432,43 @@ pub fn host_resolves_internal(hostname: &str) -> bool {
     if host_is_internal(hostname) {
         return true;
     }
-    // The lookup runs on a helper thread with a deadline so a slow resolver
-    // cannot stall reply parsing; an unanswered lookup is left to the request
-    // path, which screens the destination again.
-    let host = hostname.to_owned();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let internal = (host.as_str(), 0)
-            .to_socket_addrs()
-            .is_ok_and(|mut addrs| addrs.any(|a| ip_is_internal(a.ip())));
-        let _ = tx.send(internal);
-    });
-    rx.recv_timeout(HOST_LOOKUP_DEADLINE).unwrap_or(false)
+    // Slow OS lookups can outlive the caller's deadline. Limit both running
+    // and queued work; the request path screens unanswered lookups again.
+    let (reply, result) = std::sync::mpsc::channel();
+    if HOST_LOOKUPS.try_send((hostname.to_owned(), reply)).is_err() {
+        return false;
+    }
+    result.recv_timeout(HOST_LOOKUP_DEADLINE).unwrap_or(false)
 }
+
+type HostLookup = (String, std::sync::mpsc::Sender<bool>);
+static HOST_LOOKUPS: std::sync::LazyLock<std::sync::mpsc::SyncSender<HostLookup>> =
+    std::sync::LazyLock::new(|| {
+        const WORKERS: usize = 4;
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<HostLookup>(WORKERS);
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        for _ in 0..WORKERS {
+            let receiver = receiver.clone();
+            let _ = std::thread::Builder::new()
+                .name("ai-host-lookup".into())
+                .spawn(move || {
+                    loop {
+                        let request = match receiver.lock() {
+                            Ok(queue) => queue.recv(),
+                            Err(_) => break,
+                        };
+                        let Ok((hostname, reply)) = request else {
+                            break;
+                        };
+                        let internal = (hostname.as_str(), 0)
+                            .to_socket_addrs()
+                            .is_ok_and(|mut addrs| addrs.any(|a| ip_is_internal(a.ip())));
+                        let _ = reply.send(internal);
+                    }
+                });
+        }
+        sender
+    });
 
 const HOST_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 

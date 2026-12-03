@@ -658,9 +658,14 @@ pub fn json5_bounded(text: &str) -> Option<Value> {
                 }
             }
             b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
+                while i < b.len()
+                    && !matches!(b[i], b'\n' | b'\r')
+                    && !b[i..].starts_with("\u{2028}".as_bytes())
+                    && !b[i..].starts_with("\u{2029}".as_bytes())
+                {
                     i += 1;
                 }
+                continue;
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 i += 2;
@@ -728,9 +733,31 @@ mod brace_comment_tests {
     use super::*;
 
     #[test]
+    fn json5_accepts_comments_strings_keys_and_extended_numbers() {
+        let parsed = json5_bounded(
+            r#"{ // real comment
+                $url: "https://example.test/a/*literal*/", _text: 'it\'s \\ fine',
+                hex: 0x2a, numbers: [Infinity, -Infinity, NaN,],
+            }"#,
+        );
+        assert_eq!(
+            parsed,
+            Some(serde_json::json!({
+                "$url": "https://example.test/a/*literal*/",
+                "_text": "it's \\ fine",
+                "hex": 42,
+                "numbers": [null, null, null],
+            }))
+        );
+    }
+
+    #[test]
     fn json5_refuses_deep_nesting() {
         let deep = format!("{}0{}", "[".repeat(100_000), "]".repeat(100_000));
         assert!(json5_bounded(&deep).is_none());
+        for separator in ['\r', '\u{2028}', '\u{2029}'] {
+            assert!(json5_bounded(&format!("// comment{separator}{deep}")).is_none());
+        }
         assert!(json5_bounded("{a: [1, '[[[', /* [[[ */ 2],}").is_some());
     }
 

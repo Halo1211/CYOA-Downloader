@@ -278,10 +278,8 @@ async fn launch(
     })
 }
 
-/// The relay for `route`: always for direct routing and plain-HTTP upstream
-/// proxies. HTTPS/SOCKS upstreams go to the browser directly (their DNS is
-/// remote), but only without credentials, which Chromium would otherwise
-/// answer for any origin's challenge.
+/// Use the relay for direct routing and plain-HTTP upstreams. A browser
+/// using another upstream transport directly cannot pin its DNS answers.
 async fn start_relay(
     route: &BrowserRoute,
     policy: cyoa_net::policy::DestinationPolicy,
@@ -307,7 +305,10 @@ async fn start_relay(
                     "authenticated HTTPS/SOCKS proxies are not supported by the browser".into(),
                 );
             }
-            None => return Ok(None),
+            None if policy.allow_internal => return Ok(None),
+            None => {
+                return Err("browser proxy transport cannot enforce the destination policy".into());
+            }
         },
     };
     BrowserRelay::start(policy, upstream)

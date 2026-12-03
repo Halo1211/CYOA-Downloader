@@ -358,22 +358,8 @@ impl Rewriter<'_> {
 
     /// `_rewrite_css_url` for inline `style="…"` attributes.
     fn rewrite_style_attr(&mut self, style: &str, page_url: &str, local_html: &str) -> String {
-        replace_all(&CSS_URL_RE, style, |m| {
-            let raw = m[1].trim().trim_matches(['"', '\'']);
-            if existing_local_asset(&*self.sink, raw, local_html) {
-                return m[0].to_owned();
-            }
-            let Some(full) = normalize_remote_url(raw, Some(page_url), self.start_url) else {
-                return m[0].to_owned();
-            };
-            let kind = asset_kind_from_path(&full);
-            match self.sink.download(&full, kind, Some(page_url)) {
-                Some(local) => format!(
-                    "url(\"{}\")",
-                    local_asset_reference(local_html, &local, raw)
-                ),
-                None => m[0].to_owned(),
-            }
+        rewrite_css_unprotected(style, |code| {
+            self.rewrite_css_urls(code, page_url, local_html)
         })
     }
 
