@@ -960,10 +960,20 @@ impl Drop for BrowserTransport {
             }
             s.live.take()
         });
-        if let Some(live) = live
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(live.close());
+        if let Some(live) = live {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(live.close());
+                }
+                // No runtime to schedule on (dropped at process end): close
+                // the browser and remove its profile right here; anything
+                // left behind is swept on the next start.
+                Err(_) => {
+                    let dir = live.profile_dir.clone();
+                    drop(live);
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
         }
     }
 }

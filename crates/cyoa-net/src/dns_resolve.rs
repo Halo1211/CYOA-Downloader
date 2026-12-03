@@ -134,6 +134,11 @@ impl CustomResolver {
             if buf.get(..2) != Some(&tx.to_be_bytes()) {
                 continue;
             }
+            // A truncated reply (TC bit) carries no usable answer: ask the
+            // same server again over TCP (RFC 7766).
+            if n > 2 && buf[2] & 0x02 != 0 {
+                return self.tcp(query, tx, qtype).await;
+            }
             // Like Python: the first matching reply decides (NXDOMAIN -> None now).
             return accept(query, &buf[..n], tx, qtype);
         }
@@ -175,7 +180,15 @@ impl CustomResolver {
     }
 
     async fn doh(&self, query: &[u8], tx: u16, qtype: u16) -> Option<IpAddr> {
-        let response = self.doh_request(&self.config.server, query).await?;
+        // The configured port override applies to DoH too.
+        let mut endpoint = self.config.server.clone();
+        if self.config.port > 0
+            && let Ok(mut u) = url::Url::parse(&endpoint)
+            && u.set_port(Some(self.config.port)).is_ok()
+        {
+            endpoint = u.to_string();
+        }
+        let response = self.doh_request(&endpoint, query).await?;
         accept(query, &response, tx, qtype)
     }
 
@@ -242,8 +255,11 @@ impl CustomResolver {
 
 /// Hosts whose system-DNS address could not be reached (typically an ISP
 /// block page); these are resolved through public DoH instead.
-static SUSPECT_HOSTS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+/// Marks expire, so a block that is lifted (or a split-horizon name seen
+/// from another network) goes back to system DNS.
+static SUSPECT_HOSTS: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
+const SUSPECT_TTL: Duration = Duration::from_secs(30 * 60);
 static PUBLIC_DOH: std::sync::LazyLock<Vec<CustomResolver>> = std::sync::LazyLock::new(|| {
     ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
         .iter()
@@ -260,15 +276,20 @@ fn host_key(host: &str) -> String {
 pub fn mark_dns_suspect(host: &str) -> bool {
     SUSPECT_HOSTS
         .lock()
-        .map(|mut s| s.insert(host_key(host)))
+        .map(|mut s| {
+            let now = Instant::now();
+            s.retain(|_, at| now.duration_since(*at) < SUSPECT_TTL);
+            s.insert(host_key(host), now).is_none()
+        })
         .unwrap_or(false)
 }
 
 /// Public-DoH addresses for a flagged host (`None` = use system DNS).
 pub async fn suspect_lookup(host: &str) -> Option<Vec<IpAddr>> {
-    let flagged = SUSPECT_HOSTS
-        .lock()
-        .is_ok_and(|s| s.contains(&host_key(host)));
+    let flagged = SUSPECT_HOSTS.lock().is_ok_and(|s| {
+        s.get(&host_key(host))
+            .is_some_and(|at| at.elapsed() < SUSPECT_TTL)
+    });
     if !flagged {
         return None;
     }

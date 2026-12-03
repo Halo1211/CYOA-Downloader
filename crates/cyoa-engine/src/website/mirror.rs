@@ -1570,6 +1570,13 @@ impl MirrorSink {
         // wrong folder costs a few requests instead of thousands.
         let mut groups: std::collections::BTreeMap<String, Vec<(String, String, PathBuf)>> =
             std::collections::BTreeMap::new();
+        // `Portrait.webp` and `portrait.webp` are one file on Windows: only
+        // the first may be written, or two workers race on the same path.
+        let mut taken = std::collections::HashSet::new();
+        let jobs: Vec<_> = jobs
+            .into_iter()
+            .filter(|j| taken.insert(j.1.to_lowercase()))
+            .collect();
         for job in jobs {
             let dir = job.1.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
             groups.entry(dir).or_default().push(job);
@@ -1585,6 +1592,11 @@ impl MirrorSink {
                 rest.insert(dir, tail);
             }
         }
+        // The site's request and byte budgets apply to guesses too.
+        let room = |requests: usize, max: usize| max.saturating_sub(requests);
+        sample.truncate(room(self.requests, self.max_requests));
+        self.requests += sample.len();
+        let max_bytes = max_bytes.min(self.max_total_bytes.saturating_sub(self.total_bytes));
         let mut results = self.handle.block_on(fetch_guesses(
             client.clone(),
             cancel.clone(),
@@ -1602,11 +1614,13 @@ impl MirrorSink {
             .filter(|(d, _)| !live.contains(*d))
             .map(|(_, v)| v.len())
             .sum();
-        let second: Vec<_> = rest
+        let mut second: Vec<_> = rest
             .into_iter()
             .filter(|(d, _)| live.contains(d))
             .flat_map(|(_, v)| v)
             .collect();
+        second.truncate(room(self.requests, self.max_requests));
+        self.requests += second.len();
         if !second.is_empty() && !self.cancel.is_cancelled() {
             results.extend(
                 self.handle
@@ -2082,7 +2096,9 @@ impl MirrorSink {
                 break;
             }
             let base = format!("{}/", self.base_url.trim_end_matches('/'));
-            let source_url = crate::fetch_plan::python_urljoin(&base, source);
+            // The integrity report names files with OS separators
+            // (`chapters\one\index.html` on Windows); URLs need `/`.
+            let source_url = crate::fetch_plan::python_urljoin(&base, &source.replace('\\', "/"));
             let target = crate::fetch_plan::python_urljoin(&source_url, reference);
             if !cyoa_core::url::same_origin(&target, &start) {
                 continue;

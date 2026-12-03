@@ -218,10 +218,28 @@ pub fn find_script_sources(
 ) -> Vec<(String, String)> {
     let blocked =
         |src: &str| base_url.is_some_and(|b| ssrf_block_cross_origin(src, b, allow_internal));
-    let resolve = |raw: &str| base_url.map_or_else(|| raw.to_owned(), |b| urljoin(b, raw));
+    let document = Html::parse_document(html_source);
+    // `<base href>` changes where relative scripts load from, as in a
+    // browser (the first one with an href wins).
+    let effective_base: Option<String> = base_url.map(|b| {
+        scraper::Selector::parse("base[href]")
+            .ok()
+            .and_then(|sel| {
+                document
+                    .select(&sel)
+                    .next()
+                    .and_then(|e| e.value().attr("href"))
+                    .map(|h| urljoin(b, h.trim()))
+            })
+            .unwrap_or_else(|| b.to_owned())
+    });
+    let resolve = |raw: &str| {
+        effective_base
+            .as_deref()
+            .map_or_else(|| raw.to_owned(), |b| urljoin(b, raw))
+    };
     let mut results = Vec::new();
     {
-        let document = Html::parse_document(html_source);
         if let Some(selector) = SCRIPT_SEL.as_ref() {
             for (index, script) in document.select(selector).enumerate() {
                 let markup = script.html();

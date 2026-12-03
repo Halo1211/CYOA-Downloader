@@ -640,6 +640,13 @@ impl SettingsDashboard {
         + 'static,
     ) {
         if self.cache_job.is_some() {
+            // Never drop a confirmed action silently.
+            if !started.is_empty() {
+                self.cache_status = crate::i18n::tr(
+                    "The image cache is busy; try again when the current operation finishes.",
+                )
+                .into();
+            }
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2572,6 +2579,10 @@ impl SettingsDashboard {
 
     fn save_cache_limit(&mut self, path: &Path, ctx: &egui::Context) {
         if self.cache_job.is_some() {
+            self.cache_status = crate::i18n::tr(
+                "The image cache is busy; try again when the current operation finishes.",
+            )
+            .into();
             return;
         }
         let Some(mb) = cache_limit_mb(&self.cache_limit) else {

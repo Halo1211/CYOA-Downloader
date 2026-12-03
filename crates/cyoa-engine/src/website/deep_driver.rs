@@ -608,7 +608,16 @@ impl DeepScan<'_> {
             // has its references rewritten to local paths; resolving those
             // against its remote URL invents addresses that 404. Skip a
             // reference whose local target is already on disk.
-            let on_disk: std::collections::HashSet<String> = if f_url != local_url {
+            // Each reference resolved against the remote file is mapped to
+            // the same relative spot beside the local copy; only that exact
+            // file on disk counts (a same-named file elsewhere does not).
+            let f_dir = f_url.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+            let l_dir = local_url.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+            let rewritten = f_url != local_url;
+            // The local copy's own (rewritten) references that resolve to
+            // files on disk: their names mark the remote-resolved twins
+            // (fonts saved under hashed names) as already archived.
+            let on_disk: std::collections::HashSet<String> = if rewritten {
                 scan_file_for_assets(&text, &local_url, self.base_url, &ext)
                     .into_iter()
                     .filter(|u| {
@@ -623,6 +632,13 @@ impl DeepScan<'_> {
             for url in urls {
                 if !on_disk.is_empty() && last_segment(&url).is_some_and(|s| on_disk.contains(&s)) {
                     continue;
+                }
+                if rewritten && let Some(rel) = url.strip_prefix(&format!("{f_dir}/")) {
+                    let local =
+                        deep_scan_url_to_local(&format!("{l_dir}/{rel}"), self.base_url, None);
+                    if !local.is_empty() && self.folder.join(&local).is_file() {
+                        continue;
+                    }
                 }
                 let c = canonical_scan_url(&url);
                 if c != url {

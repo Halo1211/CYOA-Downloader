@@ -638,8 +638,24 @@ pub fn download_itch_assets_with(
                 .filter(|(path, meta)| before.get(*path) != Some(*meta))
                 .count();
             result.existing = after.len().saturating_sub(result.saved);
+            // `itch_assets/` is shared by every itch.io game in this output
+            // folder: files of an earlier game do not show this one worked.
+            // itch-dl saves under `<author>/<game-slug>/`.
+            let slug = url::Url::parse(page_url)
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|mut s| s.rfind(|p| !p.is_empty()).map(str::to_lowercase))
+                })
+                .unwrap_or_default();
+            let ours = result.saved > 0
+                || (!slug.is_empty()
+                    && after.keys().any(|p| {
+                        format!("/{}", p.to_lowercase().replace('\\', "/"))
+                            .contains(&format!("/{slug}/"))
+                    }));
             if code == 0 {
-                if after.is_empty() {
+                if after.is_empty() || !ours {
                     result.failed = 1;
                     result.message = format!(
                         "itch-dl exited successfully via {label}, but no files were saved in itch_assets/. Check whether this page offers downloadable files."

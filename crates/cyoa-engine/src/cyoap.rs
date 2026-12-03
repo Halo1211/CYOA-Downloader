@@ -602,12 +602,34 @@ pub async fn try_download_cyoap_vue_site(
     // order so reports stay deterministic.
     let project_local = &project_local;
     let suffix_re = &suffix_re;
+    // Two remote URLs can map to one local file (query or host dropped);
+    // in parallel the last response to finish would win. The first asset in
+    // sorted order owns the path, so the result is the same on every run.
+    let claimed: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+    let claimed = &claimed;
+    // A local write error (disk full) ends the run: stop starting new work.
+    let fatal = std::sync::atomic::AtomicBool::new(false);
+    let fatal = &fatal;
+    let claim = move |p: &PathBuf, idx: usize| -> bool {
+        let mut c = claimed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = c.entry(p.clone()).or_insert(idx);
+        if idx < *owner {
+            *owner = idx;
+        }
+        *owner == idx
+    };
     let mut outcomes: Vec<(usize, String, &'static str, Result<Outcome, String>)> = {
         use futures_util::StreamExt;
         futures_util::stream::iter(assets.into_iter().enumerate())
             .map(
                 |(idx, (item, is_media)): (usize, (String, bool))| async move {
                     let bucket: &'static str = if is_media { "media" } else { "images" };
+                    if fatal.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (idx, item, bucket, Ok(Outcome::Missing));
+                    }
                     let r: Result<Outcome, String> = async {
                         for remote in candidate_urls_for_cyoap_asset(base, &item, bucket) {
                             let Ok(response) = fetch_remote(client, &remote, base, cancel).await
@@ -620,7 +642,9 @@ pub async fn try_download_cyoap_vue_site(
                                 continue;
                             }
                             let p = project_local(&remote)?;
-                            write_raw(&p, &response.body)?;
+                            if claim(&p, idx) {
+                                write_raw(&p, &response.body)?;
+                            }
                             return Ok(Outcome::Saved(remote, p));
                         }
                         let fixed = match (suffix_re, bucket) {
@@ -641,13 +665,18 @@ pub async fn try_download_cyoap_vue_site(
                                 if looks_like_html(&response.body) {
                                     continue;
                                 }
-                                write_raw(&p, &response.body)?;
+                                if claim(&p, idx) {
+                                    write_raw(&p, &response.body)?;
+                                }
                                 return Ok(Outcome::Corrected(fixed, Some((remote, p))));
                             }
                         }
                         Ok(Outcome::Missing)
                     }
                     .await;
+                    if r.is_err() {
+                        fatal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     (idx, item, bucket, r)
                 },
             )

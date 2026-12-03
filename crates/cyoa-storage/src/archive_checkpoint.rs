@@ -542,21 +542,40 @@ pub fn relocate(source_folder: &Path, destination: &Path, root: &Path) -> bool {
     let Ok(_second_lock) = lock_migration(second) else {
         return false;
     };
-    if !old.is_file() || move_no_clobber(&old, &new).is_err() {
+    if !old.is_file() || new.exists() {
         return false;
     }
     let Ok(real) = py_realpath(destination) else {
         return false;
     };
-    Connection::open(&new)
-        .and_then(|db| {
+    let Ok(previous) = py_realpath(source_folder) else {
+        return false;
+    };
+    // Fold committed WAL pages into the main file and record the new folder
+    // before the move: moving only the main file would leave WAL records
+    // behind, and a failed update after the move would orphan the database.
+    let set_folder = |db_path: &Path, folder: &Path| {
+        Connection::open(db_path).and_then(|db| {
             db.busy_timeout(BUSY)?;
             db.execute(
                 "UPDATE archive SET folder=? WHERE id=1",
-                params![real.to_string_lossy()],
-            )
+                params![folder.to_string_lossy()],
+            )?;
+            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         })
-        .is_ok()
+    };
+    if set_folder(&old, &real).is_err() {
+        return false;
+    }
+    if move_no_clobber(&old, &new).is_err() {
+        let _ = set_folder(&old, &previous);
+        return false;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", old.display()));
+        let _ = std::fs::remove_file(side);
+    }
+    true
 }
 
 /// Python `ArchiveCheckpoint.interrupted`: unfinished archives under `output_root`.

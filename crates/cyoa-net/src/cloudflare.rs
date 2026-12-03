@@ -70,6 +70,15 @@ pub fn normalize_flaresolverr_url(value: &str) -> String {
                 .unwrap_or_default()
         })
         .unwrap_or_default();
+    // `/v1` belongs to the path, never the query or fragment.
+    if let Ok(mut parsed) = url::Url::parse(&u) {
+        let p = parsed.path().trim_end_matches('/').to_owned();
+        if !p.ends_with("v1") {
+            parsed.set_path(&format!("{p}/v1"));
+            return parsed.to_string();
+        }
+        return u;
+    }
     let path = path.trim_end_matches('/');
     if path.is_empty() || (!path.ends_with("/v1") && !path.ends_with("v1")) {
         u.push_str("/v1");
@@ -394,9 +403,15 @@ impl FlareSolverr {
         if self.cfg.session_policy == "manual" {
             return Some(key);
         }
-        let d = self
-            .post(json!({"cmd":"sessions.create","session":key}), 10)
-            .await?;
+        // The session's browser is created here: it must use the selected
+        // proxy from the start (later per-request proxies are ignored).
+        let mut create = json!({"cmd":"sessions.create","session":key});
+        if self.cfg.proxy_mode == "inherit"
+            && let Some(proxy) = &self.proxy
+        {
+            create["proxy"] = json!({"url": proxy});
+        }
+        let d = self.post(create, 10).await?;
         let name = d
             .get("session")
             .and_then(|x| x.as_str())

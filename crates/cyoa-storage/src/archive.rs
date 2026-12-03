@@ -249,6 +249,14 @@ pub fn validate_zip_archive<R: std::io::Read + std::io::Seek>(
             )));
         }
         let parts: Vec<&str> = ident.split('/').collect();
+        // NTFS (and most file systems) cannot create a component longer than
+        // 255 characters: reject it here instead of failing mid-extraction.
+        if parts.iter().any(|p| p.chars().count() > 255) {
+            return Err(ArchiveError::Validation(format!(
+                "Archive path component too long: {}",
+                python_repr(member)
+            )));
+        }
         let parents: HashSet<String> = (1..parts.len()).map(|n| parts[..n].join("/")).collect();
         if parents.iter().any(|p| files.contains(p)) || (!is_dir && dirs.contains(&ident)) {
             return Err(ArchiveError::Validation(format!(

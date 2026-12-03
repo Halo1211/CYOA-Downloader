@@ -1348,6 +1348,25 @@ pub fn modernize_site(
         write_text(&index, &html)?;
     }
     changed.extend(patch_file_protocol_resource_loaders(&destination)?);
+    // A runtime script or stylesheet that failed to download stays online:
+    // the copy is not fully offline, so say so instead of a clean result.
+    if let Ok(html) = read_text(&index) {
+        let lower = html.to_ascii_lowercase();
+        let online = [
+            "<script src=\"http",
+            "<script src='http",
+            "rel=\"stylesheet\" href=\"http",
+        ]
+        .iter()
+        .map(|m| lower.matches(m).count())
+        .sum::<usize>();
+        if online > 0 {
+            tracing::warn!(
+                "Modernize: {online} runtime dependency(ies) still load from the internet                  (not fully offline): {}",
+                destination.display()
+            );
+        }
+    }
     Ok(result("modernized", p.reasons.join("; "), dedupe(changed)))
 }
 

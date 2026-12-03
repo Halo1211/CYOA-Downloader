@@ -851,6 +851,27 @@ fn last_body_end(b: &[u8]) -> Option<usize> {
             };
             let Some(end) = end else { break };
             i = end;
+        } else if let Some(name) = ["textarea", "title", "style", "xmp", "noscript"]
+            .into_iter()
+            .find(|n| at(i + 1, n) && delim(i + 1 + n.len()))
+        {
+            // Raw/escapable text: a `</body>` inside is text, not a tag.
+            let close = format!("</{name}");
+            let Some(start) = tag_end(i + 1 + name.len()) else {
+                break;
+            };
+            let mut j = start;
+            let end = loop {
+                let Some(k) = find(&lower, j, close.as_bytes()) else {
+                    break None;
+                };
+                if delim(k + close.len()) {
+                    break tag_end(k + close.len());
+                }
+                j = k + 1;
+            };
+            let Some(end) = end else { break };
+            i = end;
         } else if at(i, "</body") && delim(i + 6) {
             last = Some(i);
             let Some(end) = tag_end(i + 6) else { break };
@@ -930,6 +951,12 @@ fn write_headers(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_not_injected_inside_textarea() {
+        let html = "<p>x</p><textarea></body></textarea>";
+        assert_eq!(inject_tools(html, "<!--T-->"), format!("{html}<!--T-->"));
+    }
 
     #[test]
     fn byte_ranges() {

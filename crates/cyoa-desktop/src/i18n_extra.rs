@@ -938,6 +938,10 @@ pub const EN_ID_EXTRA: &[(&str, &str)] = &[
         "Tidak ada key tersimpan di settings.json",
     ),
     ("Library DB:", "DB Library:"),
+    (
+        "The image cache is busy; try again when the current operation finishes.",
+        "Cache gambar sedang sibuk; coba lagi setelah operasi saat ini selesai.",
+    ),
     ("Preset", "Preset"),
     ("READY", "SIAP"),
     ("✓ FOUND", "✓ DITEMUKAN"),

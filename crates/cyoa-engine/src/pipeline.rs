@@ -935,6 +935,7 @@ mod tests {
             browser: None,
             headless_gate: Default::default(),
             ai: None,
+            wayback: false,
         })
     }
     fn opts() -> ProcessOptions {

@@ -197,6 +197,7 @@ pub(crate) fn build_ctx(
         browser: (opts.integrations.selenium && crate::browser::chromium_executable().is_some())
             .then(|| crate::browser::BrowserTransport::new(client.clone())),
         headless_gate: Arc::default(),
+        wayback: opts.integrations.wayback,
     })
 }
 
@@ -652,7 +653,11 @@ pub async fn run_download(
     // PocketBase page files directly as an offline gallery. They carry no
     // project data, so every mode uses the gallery: the JSON/ZIP modes
     // would otherwise mirror the cyoa.cafe app shell and save no pages.
-    if let Some(report) = static_cafe_record(opts, &client, &cancel).await? {
+    // `--analyse-fonts` alone only analyses: none of the publishing
+    // branches below (gallery, Pure Website, CYOAP) may write an archive.
+    if !opts.analysis_only
+        && let Some(report) = static_cafe_record(opts, &client, &cancel).await?
+    {
         return Ok(report);
     }
     // final_behaviors.py `_v466_run_download`: ICC/Pure Website mirror the
@@ -667,7 +672,7 @@ pub async fn run_download(
         opts.url.clone()
     };
     // Pure website: no project discovery at all (orchestrator.py 374-424).
-    if matches!(opts.mode, OutputMode::PureZip | OutputMode::PureFolder) {
+    if !opts.analysis_only && matches!(opts.mode, OutputMode::PureZip | OutputMode::PureFolder) {
         let temp_guard = RunTempDir::create()?;
         let spool_dir = temp_guard.0.join("spool");
         std::fs::create_dir(&spool_dir)?;
@@ -696,7 +701,7 @@ pub async fn run_download(
     // cyoap_vue/auto try the dist/platform.json + dist/nodes/list.json flow.
     // Standard also probes: the two small dist/ files cost little, and a
     // CYOAP site saved through the ICC viewer flow comes out incomplete.
-    if matches!(opts.mode, OutputMode::IccZip | OutputMode::IccFolder) {
+    if !opts.analysis_only && matches!(opts.mode, OutputMode::IccZip | OutputMode::IccFolder) {
         tracing::info!("Phase 0/4: probing cyoap_vue dist/ structure…");
         let stem = output_stem(opts);
         let site = opts.output_dir.join(&stem);
@@ -774,7 +779,7 @@ pub async fn run_download(
             if let Some(ai) = &ai {
                 ai.viewer_diagnostics(&page, &opts.url, &cancel).await;
             }
-            if !page.to_lowercase().contains("<html") {
+            if !page.to_lowercase().contains("<html") || opts.analysis_only {
                 return Err(RunError::ProjectUnresolved);
             }
             let temp_guard = RunTempDir::create()?;

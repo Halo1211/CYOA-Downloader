@@ -99,6 +99,11 @@ fn read_name(data: &[u8], start: usize, backward_pointers_only: bool) -> Option<
         }
         let label = data.get(off + 1..off + 1 + usize::from(len))?;
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+        // RFC 1035: a name is at most 255 octets on the wire, however it
+        // is assembled from pointers.
+        if labels.iter().map(|l| l.len() + 1).sum::<usize>() + 1 > 255 {
+            return None;
+        }
         off += usize::from(len) + 1;
     }
 }

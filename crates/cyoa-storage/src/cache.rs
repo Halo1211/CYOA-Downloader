@@ -137,7 +137,7 @@ fn place<E>(
 }
 
 fn read_verified(path: &Path, expected: &str) -> io::Result<Option<Vec<u8>>> {
-    if is_link_or_junction(path) {
+    if is_link_or_junction(path) || path.parent().is_some_and(is_link_or_junction) {
         return Ok(None);
     }
     let mut file = File::open(path)?;
@@ -208,7 +208,7 @@ impl ImageCache {
 
     /// Store payloads of at least 64 bytes, indexed by their original URL.
     pub fn put(&self, url: &str, bytes: &[u8]) -> Result<bool, ImageCacheError> {
-        if bytes.len() < 64 {
+        if bytes.len() < 64 || bytes.len() as u64 > MAX_PAYLOAD_BYTES {
             return Ok(false);
         }
         let digest = hex(&Sha256::digest(bytes));
@@ -242,7 +242,8 @@ impl ImageCache {
     /// Like [`put`](Self::put) for a payload already on disk; hashes and copies
     /// in bounded chunks so the body is never fully loaded into memory.
     pub fn put_file(&self, url: &str, source: &Path) -> Result<bool, ImageCacheError> {
-        if fs::metadata(source)?.len() < 64 {
+        let size = fs::metadata(source)?.len();
+        if !(64..=MAX_PAYLOAD_BYTES).contains(&size) {
             return Ok(false);
         }
         let digest = settle(|| hash_file(source))?;
@@ -325,10 +326,20 @@ impl ImageCache {
         // Another app instance may flush the same index: merge and write
         // under a cross-process lock so neither drops the other's entries.
         let _file_lock = crate::atomic_io::lock_sibling(&self.root.join(INDEX_FILE))?;
+        let index_path = self.root.join(INDEX_FILE);
+        // A transient read failure (sharing violation, permissions) must not
+        // look like an empty index: replacing it would erase every other
+        // instance's mappings. Try again on the next flush instead.
+        if !force_replace
+            && let Err(e) = fs::read(&index_path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
         let mut merged = if force_replace {
             state.index.clone()
         } else {
-            load_index(&self.root.join(INDEX_FILE))
+            load_index(&index_path)
         };
         if !force_replace {
             merged.extend(state.dirty.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -389,6 +400,15 @@ impl ImageCache {
             for entry in fs::read_dir(bucket.path())? {
                 let entry = entry?;
                 if !entry.file_type()?.is_file() || is_link_or_junction(&entry.path()) {
+                    continue;
+                }
+                // Notes, `.part` files and anything else a user or another
+                // tool left here are not payloads: never evict or clear them.
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !valid_digest(&name)
+                    || !name
+                        .starts_with(&*bucket.file_name().to_string_lossy().to_ascii_lowercase())
+                {
                     continue;
                 }
                 let metadata = entry.metadata()?;

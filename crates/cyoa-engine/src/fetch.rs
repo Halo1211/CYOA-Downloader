@@ -53,6 +53,9 @@ pub struct FetchCtx {
     pub headless_gate: Arc<HeadlessGate>,
     /// F-043 AI Assist runtime (deep-scan AI round).
     pub ai: Option<Arc<crate::ai_run::AiRuntime>>,
+    /// This run's Wayback fallback setting (a later job with another
+    /// setting must not change it mid-download).
+    pub wayback: bool,
 }
 
 /// `transport_headless_events` / `transport_headless_failed_domains`: after a
@@ -371,6 +374,34 @@ fn outcome(
     }
 }
 
+/// Media type from the leading bytes of common image/audio formats.
+fn sniff_mime(data: &[u8]) -> Option<&'static str> {
+    let head = &data[..data.len().min(512)];
+    Some(if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        "image/webp"
+    } else if head.len() >= 12 && &head[4..12] == b"ftypavif" {
+        "image/avif"
+    } else if head.starts_with(b"ID3") || head.starts_with(&[0xff, 0xfb]) {
+        "audio/mpeg"
+    } else if head.starts_with(b"OggS") {
+        "audio/ogg"
+    } else {
+        let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        if text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg")) {
+            "image/svg+xml"
+        } else {
+            return None;
+        }
+    })
+}
+
 pub(crate) fn guess_mime_from_url(url: &str) -> Option<&'static str> {
     let path = Url::parse(url).ok()?.path().to_ascii_lowercase();
     let ext = path.rsplit_once('.').map(|(_, ext)| ext)?;
@@ -576,8 +607,11 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 if data.len() as u64 <= ctx.max_bytes
                     && !asset_is_error_document(fallback_mime, &data, true) =>
             {
+                // The cache stores bytes only: recognise the common formats
+                // so an extensionless SVG or PNG keeps its real type.
+                let mime = sniff_mime(&data).unwrap_or(fallback_mime);
                 let payload = spool(ctx, Bytes::from(data)).await;
-                return outcome(asset_path, Some(payload), fallback_mime, &asset_url, "");
+                return outcome(asset_path, Some(payload), mime, &asset_url, "");
             }
             Ok(Ok(Some(data))) if data.len() as u64 > ctx.max_bytes => {
                 tracing::warn!("[CACHE REJECTED] entry exceeds max_bytes: {asset_url}");
@@ -631,7 +665,7 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
         mirror_tried = true;
         asset_url = mirror;
     }
-    let host = crate::browser::url_host(&asset_url);
+    let mut host = crate::browser::url_host(&asset_url);
     if !host.is_empty() && ctx.headless_gate.host_unreachable(&host) {
         return outcome(
             asset_path,
@@ -739,6 +773,8 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 if let Some(mirror) = crate::mirrors::mirror_url(&asset_url) {
                     tracing::info!("  Server unreachable; trying mirror {mirror}");
                     asset_url = mirror;
+                    // Health and failures now belong to the mirror's host.
+                    host = crate::browser::url_host(&asset_url);
                 }
                 attempt_limit += 1;
                 continue;
@@ -854,7 +890,7 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
         if status == 404 || status == 410 {
             drop(response);
             if !wayback_tried
-                && crate::mirrors::wayback_enabled()
+                && ctx.wayback
                 && let Some(archived) = crate::mirrors::wayback_url(&asset_url)
             {
                 wayback_tried = true;
@@ -1185,6 +1221,7 @@ mod tests {
             browser: None,
             headless_gate: Arc::default(),
             ai: None,
+            wayback: false,
         }
     }
 
