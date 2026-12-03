@@ -109,6 +109,8 @@ pub struct DiscordRefresher {
     /// Per-URL cells: callers for one URL share one API call, while other
     /// URLs are not held up behind it.
     refreshed: std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::OnceCell<String>>>>,
+    /// Set after a 401/403: the token is invalid, so no further calls.
+    rejected: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for DiscordRefresher {
@@ -126,13 +128,15 @@ impl DiscordRefresher {
             api_root: format!("{}/v{API_VERSION}", api_root.trim_end_matches('/')),
             client,
             refreshed: std::sync::Mutex::new(HashMap::new()),
+            rejected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Python `_refresh_discord_url`: refreshed URL or "" (memoized per
     /// original URL; concurrent callers wait for one API call).
     pub async fn refresh(&self, original: &str, cancel: &CancellationToken) -> String {
-        if !is_discord_attachment_url(original) {
+        use std::sync::atomic::Ordering;
+        if !is_discord_attachment_url(original) || self.rejected.load(Ordering::Relaxed) {
             return String::new();
         }
         let cell = match self.refreshed.lock() {
@@ -143,7 +147,16 @@ impl DiscordRefresher {
             match self.refresh_urls(&[original.to_owned()], cancel).await {
                 Ok(map) => map.get(original).cloned().unwrap_or_default(),
                 Err(e) => {
-                    tracing::warn!("Discord URL refresh failed: {e}");
+                    if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                        if !self.rejected.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "Discord bot token was rejected ({}); expired Discord links are                                  skipped for this run. Set a new token in Settings → Discord.",
+                                if e.contains("HTTP 401") { "HTTP 401" } else { "HTTP 403" }
+                            );
+                        }
+                    } else {
+                        tracing::warn!("Discord URL refresh failed: {e}");
+                    }
                     String::new()
                 }
             }

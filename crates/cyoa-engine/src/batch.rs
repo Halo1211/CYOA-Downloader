@@ -261,7 +261,16 @@ pub fn import_batch_file(path: &Path) -> Result<Vec<BatchItem>, BatchError> {
     match ext.as_str() {
         "txt" => Ok(parse_txt(&text)),
         "csv" => Ok(parse_csv(&text)),
-        _ => Ok(Vec::new()),
+        // `urls.list`, `batch` (no extension): read as a URL list, or as
+        // CSV when that finds nothing.
+        _ => {
+            let items = parse_txt(&text);
+            Ok(if items.is_empty() {
+                parse_csv(&text)
+            } else {
+                items
+            })
+        }
     }
 }
 

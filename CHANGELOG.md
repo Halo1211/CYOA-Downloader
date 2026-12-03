@@ -6,6 +6,11 @@ instructions are in [README.md](README.md) and the linked guides.
 ## v1.1.9 — December 2, 2026
 
 ### Fixes
+- Cloudflare Auto mode gives up on a host once its challenge could not be solved, instead of spending minutes on every further image from it, and an unsolved challenge goes straight to the browser fallback without slowing the rest of that host (Danbooru CDN links could stall a batch for hours).
+- Image-search proxy links (DuckDuckGo `iu/?u=`, Google `imgres`) that no longer answer fall back to the original image they wrap.
+- CYOAP Vue assets download in parallel (up to the worker setting) instead of one at a time.
+- A rejected Discord bot token (HTTP 401/403) is reported once and expired Discord links are skipped for the rest of the run, instead of failing every link.
+- Batch lists with an unknown file extension are read as plain text (falling back to CSV) instead of being rejected.
 - Desktop GUI: Indonesian mode now translates the whole app (Settings, dialogs, CYOA Manager, Reports, AI panel, progress and status lines, viewer recommendations); English mode no longer shows Indonesian text in Pre-flight and Retry Assets.
 - Wayback fallback is a Settings switch (off by default) and `--wayback` flag.
 - Interrupted downloads: an unfinished website folder is marked, `--verify` fails it, and downloading again restarts it in place instead of leaving the half-finished copy next to a new `_1` folder.

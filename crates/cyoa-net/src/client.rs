@@ -672,7 +672,14 @@ impl FetchClient {
                 Attempt::Fail(e) => last_err = Some(e),
             }
         }
-        // Auto: escalate only after a challenge was actually detected.
+        // Auto: escalate only after a challenge was actually detected. A host
+        // whose challenge no fallback solved is not retried: each attempt can
+        // take minutes, and a page may link dozens of its files.
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        if mode == "auto" && challenge_seen && unsolved_hosts().contains(&host) {
+            tracing::warn!("Cloudflare challenge unresolved (host already failed): {url}");
+            return Err(E::CloudflareChallenge);
+        }
         if mode == "auto" && challenge_seen {
             if cf.priority != "cloudscraper_first" {
                 for label in ["flaresolverr", "cloudscraper"] {
@@ -687,6 +694,7 @@ impl FetchClient {
                     }
                 }
                 tracing::warn!("Cloudflare challenge unresolved: {url}");
+                mark_unsolved(host);
                 return Err(E::CloudflareChallenge);
             }
             tracing::info!("[Cloudflare] Auto mode: trying cloudscraper fallback…");
@@ -704,6 +712,7 @@ impl FetchClient {
                 Attempt::Fail(E::Cancelled) => return Err(E::Cancelled),
                 _ => {}
             }
+            mark_unsolved(host);
         }
         if challenge_seen {
             tracing::warn!(
@@ -1253,6 +1262,21 @@ fn write_file(
     std::fs::rename(&temp.path, path)?;
     temp.committed = true;
     Ok(())
+}
+
+/// Hosts whose Cloudflare challenge the Auto fallbacks could not solve.
+fn unsolved_hosts() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static HOSTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    HOSTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn mark_unsolved(host: String) {
+    if !host.is_empty() {
+        unsolved_hosts().insert(host);
+    }
 }
 
 #[cfg(test)]

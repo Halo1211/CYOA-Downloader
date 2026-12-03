@@ -474,7 +474,6 @@ pub async fn try_download_cyoap_vue_site(
     max_workers: usize,
     cancel: &CancellationToken,
 ) -> Result<Option<PathBuf>, String> {
-    let _ = max_workers;
     let join = crate::fetch_plan::python_urljoin;
     let original_base = crate::website::js::directory_base_url(start_url);
     let entry = fetch_remote(client, start_url, &original_base, cancel).await;
@@ -565,61 +564,97 @@ pub async fn try_download_cyoap_vue_site(
     }
 
     let suffix_re = regex::Regex::new(r"(?i)(\.(?:avif|gif|jpe?g|png|svg|webp))\d+$").ok();
-    let assets: Vec<(String, &str)> = images
+    let assets: Vec<(String, bool)> = images
         .into_iter()
         .filter(|i| !i.starts_with("data:"))
-        .map(|i| (i, "images"))
+        .map(|i| (i, false))
         .chain(
             media
                 .into_iter()
                 .filter(|i| !i.starts_with("data:"))
-                .map(|i| (i, "media")),
+                .map(|i| (i, true)),
         )
         .collect();
+    let workers = max_workers.clamp(1, 16);
     if !assets.is_empty() {
         tracing::info!(
-            "Downloading {} cyoap_vue asset(s) with 1 thread(s)…",
+            "Downloading {} cyoap_vue asset(s) with {workers} thread(s)…",
             assets.len()
         );
     }
-    'assets: for (item, bucket) in assets {
-        if cancel.is_cancelled() {
-            return Err(CYOAP_CANCELLED.into());
-        }
-        for remote in candidate_urls_for_cyoap_asset(base, &item, bucket) {
-            let Ok(response) = fetch_remote(client, &remote, base, cancel).await else {
-                continue;
-            };
-            let p = project_local(&remote)?;
-            write_raw(&p, &response.body)?;
-            res.success(output_folder, &remote, &p, bucket);
-            continue 'assets;
-        }
-        let fixed = match (&suffix_re, bucket) {
-            (Some(re), "images") => re.replace(&item, "$1").into_owned(),
-            _ => item.clone(),
-        };
-        if fixed != item {
-            for remote in candidate_urls_for_cyoap_asset(base, &fixed, bucket) {
-                let p = project_local(&remote)?;
-                if p.is_file() {
-                    corrected.insert(item.clone(), fixed.clone());
-                    continue 'assets;
+    enum Outcome {
+        Saved(String, PathBuf),
+        Corrected(String, Option<(String, PathBuf)>),
+        Missing,
+    }
+    // Fetched in parallel; results are applied in the original (sorted)
+    // order so reports stay deterministic.
+    let project_local = &project_local;
+    let suffix_re = &suffix_re;
+    let mut outcomes: Vec<(usize, String, &'static str, Result<Outcome, String>)> = {
+        use futures_util::StreamExt;
+        futures_util::stream::iter(assets.into_iter().enumerate())
+            .map(
+                |(idx, (item, is_media)): (usize, (String, bool))| async move {
+                    let bucket: &'static str = if is_media { "media" } else { "images" };
+                    let r: Result<Outcome, String> = async {
+                        for remote in candidate_urls_for_cyoap_asset(base, &item, bucket) {
+                            let Ok(response) = fetch_remote(client, &remote, base, cancel).await
+                            else {
+                                continue;
+                            };
+                            let p = project_local(&remote)?;
+                            write_raw(&p, &response.body)?;
+                            return Ok(Outcome::Saved(remote, p));
+                        }
+                        let fixed = match (suffix_re, bucket) {
+                            (Some(re), "images") => re.replace(&item, "$1").into_owned(),
+                            _ => item.clone(),
+                        };
+                        if fixed != item {
+                            for remote in candidate_urls_for_cyoap_asset(base, &fixed, bucket) {
+                                let p = project_local(&remote)?;
+                                if p.is_file() {
+                                    return Ok(Outcome::Corrected(fixed, None));
+                                }
+                                let Ok(response) =
+                                    fetch_remote(client, &remote, base, cancel).await
+                                else {
+                                    continue;
+                                };
+                                write_raw(&p, &response.body)?;
+                                return Ok(Outcome::Corrected(fixed, Some((remote, p))));
+                            }
+                        }
+                        Ok(Outcome::Missing)
+                    }
+                    .await;
+                    (idx, item, bucket, r)
+                },
+            )
+            .buffer_unordered(workers)
+            .collect()
+            .await
+    };
+    if cancel.is_cancelled() {
+        return Err(CYOAP_CANCELLED.into());
+    }
+    outcomes.sort_by_key(|o| o.0);
+    for (_, item, bucket, r) in outcomes {
+        match r? {
+            Outcome::Saved(remote, p) => res.success(output_folder, &remote, &p, bucket),
+            Outcome::Corrected(fixed, saved) => {
+                corrected.insert(item.clone(), fixed);
+                if let Some((remote, p)) = saved {
+                    res.success(output_folder, &remote, &p, bucket);
                 }
-                let Ok(response) = fetch_remote(client, &remote, base, cancel).await else {
-                    continue;
-                };
-                write_raw(&p, &response.body)?;
-                corrected.insert(item.clone(), fixed.clone());
-                res.success(output_folder, &remote, &p, bucket);
-                continue 'assets;
             }
+            Outcome::Missing => res.failed(
+                &item,
+                bucket,
+                "asset not found in candidate cyoap_vue locations",
+            ),
         }
-        res.failed(
-            &item,
-            bucket,
-            "asset not found in candidate cyoap_vue locations",
-        );
     }
 
     if !corrected.is_empty() {

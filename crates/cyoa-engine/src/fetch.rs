@@ -707,6 +707,13 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
                 // Python stops after fetch_response exhausted its transport retries.
                 break;
             }
+            // An unsolved Cloudflare challenge does not clear on a retry, and
+            // counting it against the host would slow every other file there:
+            // go straight to the browser fallback below.
+            Err(error @ cyoa_net::client::FetchError::CloudflareChallenge) => {
+                last_error = error.to_string();
+                break;
+            }
             Err(error) => {
                 last_error = error.to_string();
                 ctx.domain.record_failure(&asset_url, || 0.5);
@@ -978,8 +985,47 @@ pub async fn fetch_one(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
         let payload = spool(ctx, data).await;
         return outcome(asset_path, Some(payload), &mime, &asset_url, "");
     }
+    // An image-search proxy link (DuckDuckGo `iu/?u=`, Google `imgres`)
+    // that no longer answers still names the original image.
+    if !ctx.cancel.is_cancelled()
+        && let Some(original) = proxied_image_original(&asset_url)
+        && !crate::fetch_plan::ssrf_block_cross_origin(&original, &ctx.base_url, false, |host| {
+            host_is_internal(host) || (ctx.resolver)(host).iter().copied().any(ip_is_internal)
+        })
+        && let Some((data, linked_mime)) = fetch_linked_original(ctx, &original).await
+    {
+        tracing::info!("  [Image proxy] Downloaded the original: {original}");
+        let mime = if linked_mime.is_empty() {
+            guess_mime_from_url(&original)
+                .unwrap_or("application/octet-stream")
+                .to_owned()
+        } else {
+            linked_mime
+        };
+        let payload = spool(ctx, data).await;
+        return outcome(asset_path, Some(payload), &mime, &original, "");
+    }
     tracing::error!("All retries failed: {asset_url}");
     outcome(asset_path, None, "", &asset_url, last_error)
+}
+
+/// The original image URL wrapped by an image-search proxy link.
+fn proxied_image_original(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let key = if host == "external-content.duckduckgo.com" && parsed.path() == "/iu/" {
+        "u"
+    } else if host.starts_with("www.google.") && parsed.path() == "/imgres" {
+        "imgurl"
+    } else {
+        return None;
+    };
+    let original = parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())?;
+    let inner = Url::parse(&original).ok()?;
+    matches!(inner.scheme(), "http" | "https").then_some(original)
 }
 
 /// Cookies exported once per browser per process (Python re-reads the browser
@@ -1030,6 +1076,34 @@ async fn browser_cookie_header(url: &Url) -> Option<String> {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn image_proxy_links_unwrap_to_the_original() {
+        assert_eq!(
+            super::proxied_image_original(
+                "https://external-content.duckduckgo.com/iu/?u=https%3A%2F%2Fa.example%2Fx.jpg&f=1&nofb=1"
+            )
+            .as_deref(),
+            Some("https://a.example/x.jpg")
+        );
+        assert_eq!(
+            super::proxied_image_original(
+                "https://www.google.com/imgres?imgurl=http%3A%2F%2Fb.example%2Fy.png&imgrefurl=z"
+            )
+            .as_deref(),
+            Some("http://b.example/y.png")
+        );
+        assert!(
+            super::proxied_image_original("https://a.example/iu/?u=https://c.example/z.png")
+                .is_none()
+        );
+        assert!(
+            super::proxied_image_original(
+                "https://external-content.duckduckgo.com/iu/?u=javascript%3Aalert(1)"
+            )
+            .is_none()
+        );
+    }
+
     use super::*;
     use crate::localize::asset_is_error_document;
     use cyoa_net::{

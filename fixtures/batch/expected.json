@@ -149,7 +149,13 @@
  ],
  "nourl.csv": [],
  "nourl.xlsx": [],
- "unknown.ext": [],
+ "unknown.ext": [
+  {
+   "url": "https://x.example/",
+   "filename": "",
+   "mode": ""
+  }
+ ],
  "utf16.txt": [
   {
    "url": "https://w.example/",
@@ -158,4 +164,4 @@
   }
  ],
  "__missing__": []
-}
+}
