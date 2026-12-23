@@ -47,9 +47,9 @@ pub fn default_root() -> Result<PathBuf, CheckpointError> {
 /// keep the missing suffix, and drop the `\\?\` verbatim prefix Rust adds on Windows.
 pub fn py_realpath(path: &Path) -> Result<PathBuf, CheckpointError> {
     let absolute = if path.is_absolute() {
-        py_normpath(path)
+        platform_normpath(path)
     } else {
-        py_normpath(&std::env::current_dir()?.join(path))
+        platform_normpath(&std::env::current_dir()?.join(path))
     };
     let mut prefix = absolute.as_path();
     let mut suffix = Vec::new();
@@ -70,8 +70,43 @@ pub fn py_realpath(path: &Path) -> Result<PathBuf, CheckpointError> {
     Ok(result)
 }
 
+/// `abspath` normalization for the host platform: `ntpath.normpath` on
+/// Windows, `posixpath.normpath` elsewhere. Windows-style normalization on a
+/// Unix host turns `/a/b` into the single component `\a\b`, which never
+/// matches the real path.
+fn platform_normpath(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        py_normpath(path)
+    }
+    #[cfg(not(windows))]
+    {
+        posix_normpath(path)
+    }
+}
+
+/// `posixpath.normpath`: collapse separators, `.` and `..` lexically.
+#[cfg(not(windows))]
+fn posix_normpath(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// `ntpath.normpath`: collapse separators, `.` and `..` lexically, keeping a
 /// drive or UNC prefix (Python's `abspath` does this before `realpath`).
+#[cfg(windows)]
 fn py_normpath(path: &Path) -> PathBuf {
     let text = path.to_string_lossy().replace('/', "\\");
     let (prefix, rest) = if let Some(unc) = text.strip_prefix("\\\\") {
@@ -942,6 +977,18 @@ mod tests {
         ArchiveCheckpoint::open(&site, &root, "ctx", false, "").unwrap();
 
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn realpath_strips_under_its_folder_on_every_platform() {
+        let base = tempfile::tempdir().unwrap();
+        let site = base.path().join("site");
+        fs::create_dir_all(&site).unwrap();
+        let file = site.join("a.png");
+        fs::write(&file, b"payload").unwrap();
+        let folder = py_realpath(&site).unwrap();
+        let real = py_realpath(&file).unwrap();
+        assert_eq!(real.strip_prefix(&folder).unwrap(), Path::new("a.png"));
     }
 
     #[test]
