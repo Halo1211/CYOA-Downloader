@@ -59,7 +59,7 @@ jobs:
           if-no-files-found: error
       - name: Publish GitHub release
         if: github.event_name == 'push' && github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           body: "Download the standalone Windows desktop executable and the companion third-party license bundle."
