@@ -744,7 +744,6 @@ fn find_ffmpeg() -> Option<PathBuf> {
         // Python returns "" here: yt-dlp does its own lookup.
         return None;
     }
-    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let home = env::var_os("USERPROFILE")
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from)
@@ -752,6 +751,7 @@ fn find_ffmpeg() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
+        let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
         // 3. User and system PATH from the registry.
         for key in [
             r"HKCU\Environment",
@@ -844,6 +844,7 @@ fn find_ffmpeg() -> Option<PathBuf> {
 }
 
 /// Every directory under `dir` that contains the ffmpeg executable.
+#[cfg(windows)]
 fn collect_ffmpeg_dirs(dir: &Path, exe: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
