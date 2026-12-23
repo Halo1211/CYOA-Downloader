@@ -135,8 +135,17 @@ fn pystr(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
+/// Python `bool(value)`.
 fn truthy(v: &Value) -> bool {
-    !v.is_null() && v != false && v != "" && v != 0
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        // 0 and 0.0 are falsy; NaN is truthy.
+        Value::Number(n) => n.as_f64().is_none_or(|f| f != 0.0),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 fn field(m: &Map<String, Value>, k: &str) -> String {
     m.get(k).map(pystr).unwrap_or_default()
@@ -167,7 +176,8 @@ pub fn safe_viewer_relative_path(v: &Value, default: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    cyoa_core::paths::safe_archive_rel_path(s, false).unwrap_or_default()
+    // Python `_safe_archive_rel_path(text)`: decode_url defaults to True.
+    cyoa_core::paths::safe_archive_rel_path(s, true).unwrap_or_default()
 }
 /// `load_manifest` for a read-modify-write: `None` when `viewers.json` exists
 /// but cannot be read or is not a JSON object, so an update never replaces
@@ -312,12 +322,17 @@ pub fn detect_project_runtime_family(project: &Value) -> String {
     {
         return String::new();
     }
-    let version = root
-        .get("version")
-        .filter(|v| truthy(v))
-        .or_else(|| app.get("version"))
-        .map(pystr)
-        .unwrap_or_default();
+    // Python: `str(value.get("version") or app.get("version") or "").strip()`
+    let version_of = |m: &Map<String, Value>| {
+        m.get("version")
+            .filter(|v| truthy(v))
+            .map(pystr)
+            .unwrap_or_default()
+    };
+    let mut version = version_of(root);
+    if version.is_empty() {
+        version = version_of(app);
+    }
     if version.trim().starts_with("2.") {
         "icc_plus2".into()
     } else {

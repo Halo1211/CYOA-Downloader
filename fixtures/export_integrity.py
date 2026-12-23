@@ -42,6 +42,7 @@ TREE = {
     "sub/page2.html": '<img src="../img/ok.png"><img src="/img/ok.png"><img src="nope.png"><a href="../index.html">i</a>',
     "css/a.css": """@import url("b.css");
 /* url(img/commented.png) */
+/* const imgDir = "ghost/"; const imgs = ["phantom.png"]; */
 .x{background:url(../img/ok.png)}
 .y{background:url("/img/abs-missing.png")}
 @font-face{font-family:F;src:url(../fonts/f.woff2) format("woff2"),url(../fonts/f.ttf) format("truetype")}
@@ -76,6 +77,6 @@ with tempfile.TemporaryDirectory() as tmp:
     result = d.validate_integrity()
 
 out = {"sep": os.sep, "tree": TREE, "result": result}
-target = ROOT / "rust" / "fixtures" / "integrity.json"
+target = ROOT / "fixtures" / "integrity.json"
 target.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", target)

@@ -66,7 +66,23 @@ fn py_float(value: &Value) -> Option<f64> {
             match t.as_str() {
                 "inf" | "+inf" | "infinity" | "+infinity" => Some(f64::INFINITY),
                 "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
-                _ => t.replace('_', "").parse().ok(),
+                _ => {
+                    // Python allows an underscore only between digits
+                    // (`float("1__5")` raises).
+                    let valid = t.match_indices('_').all(|(i, _)| {
+                        t[..i]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_digit())
+                            && t[i + 1..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit())
+                    });
+                    valid
+                        .then(|| t.replace('_', ""))
+                        .and_then(|x| x.parse().ok())
+                }
             }
         }
         _ => None,
@@ -469,6 +485,16 @@ mod tests {
             c["max_tokens"].as_u64().unwrap() as u32,
             case["provider"].as_str().unwrap().to_owned(),
         )
+    }
+
+    #[test]
+    fn temperature_float_follows_python_underscore_rules() {
+        let f = |v: &str| py_float(&Value::String(v.into()));
+        assert_eq!(f("1_5"), Some(15.0));
+        assert_eq!(f("1_0_0"), Some(100.0));
+        assert_eq!(f("1__5"), None);
+        assert_eq!(f("_15"), None);
+        assert_eq!(f("15_"), None);
     }
 
     #[test]

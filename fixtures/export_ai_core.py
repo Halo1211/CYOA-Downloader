@@ -38,7 +38,9 @@ CANDIDATES = ["", "NONE", "[]", "https://a.test/p.json", "http://127.0.0.1/x.jso
               "C:\\x\\y.json", "\\\\srv\\share", "///x", "./p.json", "p.json", "a\tb",
               "https://a.test/with space.json", "chrome://settings", "about:blank",
               "custom-scheme:x", "https://a.test:99999/p.json", "http://169.254.169.254/latest",
-              "https://example.invalid/p.json", "x" * 601]
+              "https://example.invalid/p.json", "x" * 601,
+              "http://[2002:7f00:1::]/x.json", "http://[2001::1]/x.json",
+              "http://100.64.0.1/x.json", "http://[fec0::1]/x.json"]
 
 out = {}
 out["normalize_provider"] = {p: ai_core._normalize_ai_provider(p) for p in PROVIDERS}
@@ -107,6 +109,6 @@ for provider in ["anthropic", "openai", "gemini", "custom", "ollama", "qwen"]:
                                   "key": ai_core._resolve_ai_api_key(explicit, session, storage, provider)})
 out["resolve_key"] = {"env": env, "settings": settings, "cases": key_cases}
 
-path = ROOT / "rust" / "fixtures" / "ai_core.json"
+path = ROOT / "fixtures" / "ai_core.json"
 path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", path)

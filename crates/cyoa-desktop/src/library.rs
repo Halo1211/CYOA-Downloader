@@ -306,7 +306,7 @@ impl LibraryPanel {
                                                                 "No URL or local file"
                                                             };
                                                             ui.label(
-                                                                theme::bold(
+                                                                theme::bold_raw(
                                                                     truncate(name, 80),
                                                                     11.0,
                                                                 )
@@ -425,7 +425,9 @@ impl LibraryPanel {
         self.open = open && !close;
         if !self.open {
             self.cancel.cancel();
-            return None;
+            // The action that closed the panel (Queue URLs, Serve) must still
+            // reach the app; handlers in app.rs run after the panel is gone.
+            action.as_ref()?;
         }
         if serve_clicked {
             if !self.serve_enabled {
@@ -484,6 +486,7 @@ fn prepare(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -510,6 +513,41 @@ mod tests {
         assert_eq!(filter(&p, "lib\\beta"), vec![1]);
         assert_eq!(filter(&p, "id-gam"), vec![2]);
         assert!(filter(&p, "zzz").is_empty());
+    }
+
+    #[test]
+    fn prepared_serve_folder_is_returned_while_closing() {
+        let mut panel = LibraryPanel {
+            open: true,
+            projects: vec![],
+            search: String::new(),
+            matching: vec![],
+            selected: BTreeSet::new(),
+            status: String::new(),
+            loading: None,
+            preparing: None,
+            cancel: CancellationToken::new(),
+            serve_enabled: true,
+            page: 0,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(PathBuf::from("C:\\out"))).unwrap();
+        panel.preparing = Some(rx);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut out = ctx.run_ui(input, |_ui| {
+            action = panel.ui(&ctx, || Err("no network in tests".into()));
+        });
+        out.textures_delta.clear();
+        assert_eq!(action, Some(LibraryAction::Serve(PathBuf::from("C:\\out"))));
+        assert!(!panel.open);
     }
 
     #[test]

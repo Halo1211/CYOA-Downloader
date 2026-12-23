@@ -54,39 +54,6 @@ fn split_url(s: &str) -> Parts<'_> {
     }
 }
 
-// RFC 3986 section 5.2.4, preserving repeated slashes and trailing slash semantics.
-fn remove_dot_segments(path: &str) -> String {
-    // A cursor over `path` (no per-segment string shifting: linear time).
-    let mut input: &str = path;
-    let mut output = String::new();
-    while !input.is_empty() {
-        if let Some(rest) = input.strip_prefix("../") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("./") {
-            input = rest;
-        } else if input.starts_with("/./") {
-            input = &input[2..];
-        } else if input == "/." {
-            input = "/";
-        } else if input.starts_with("/../") || input == "/.." {
-            input = if input == "/.." { "/" } else { &input[3..] };
-            if let Some(i) = output.rfind('/') {
-                output.truncate(i);
-            } else {
-                output.clear();
-            }
-        } else if input == "." || input == ".." {
-            input = "";
-        } else {
-            let start = usize::from(input.starts_with('/'));
-            let end = input[start..].find('/').map_or(input.len(), |i| start + i);
-            output.push_str(&input[..end]);
-            input = &input[end..];
-        }
-    }
-    output
-}
-
 fn compose(p: Parts<'_>) -> String {
     let mut out = String::new();
     if !p.scheme.is_empty() {
@@ -96,55 +63,92 @@ fn compose(p: Parts<'_>) -> String {
     if let Some(a) = p.authority {
         out.push_str("//");
         out.push_str(a);
+        // `urlunparse` inserts the slash between a netloc and a relative path.
+        if !p.path.is_empty() && !p.path.starts_with('/') {
+            out.push('/');
+        }
     }
     out.push_str(p.path);
-    if let Some(q) = p.query {
+    // `urlunparse` omits an empty query/fragment.
+    if let Some(q) = p.query.filter(|q| !q.is_empty()) {
         out.push('?');
         out.push_str(q);
     }
-    if let Some(f) = p.fragment {
+    if let Some(f) = p.fragment.filter(|f| !f.is_empty()) {
         out.push('#');
         out.push_str(f);
     }
     out
 }
 
+/// CPython 3.12 `urllib.parse.urljoin` (params are not tracked by
+/// [`split_url`], so the last path segment's `;params` stay part of the path).
 pub(crate) fn python_urljoin(base: &str, reference: &str) -> String {
-    // CPython: `if not url: return base` (fragment and all).
+    // CPython: `if not base: return url` / `if not url: return base`.
+    if base.is_empty() {
+        return reference.to_owned();
+    }
     if reference.is_empty() {
         return base.to_owned();
     }
     let b = split_url(base);
     let mut r = split_url(reference);
     if !r.scheme.is_empty() && !r.scheme.eq_ignore_ascii_case(b.scheme) {
-        let path = remove_dot_segments(r.path);
-        return compose(Parts { path: &path, ..r });
+        return reference.to_owned();
     }
     r.scheme = b.scheme;
     if r.authority.is_some() {
-        let path = remove_dot_segments(r.path);
-        return compose(Parts { path: &path, ..r });
+        return compose(r);
     }
     r.authority = b.authority;
     if r.path.is_empty() {
         r.path = b.path;
-        if r.query.is_none() {
+        // `if not query`: an empty `?` also inherits the base query.
+        if r.query.unwrap_or("").is_empty() {
             r.query = b.query;
         }
-    } else {
-        let merged = if r.path.starts_with('/') {
-            r.path.to_owned()
-        } else if b.authority.is_some() && b.path.is_empty() {
-            format!("/{}", r.path)
-        } else {
-            let n = b.path.rfind('/').map_or(0, |i| i + 1);
-            format!("{}{}", &b.path[..n], r.path)
-        };
-        let path = remove_dot_segments(&merged);
-        return compose(Parts { path: &path, ..r });
+        return compose(r);
     }
-    let path = remove_dot_segments(r.path);
-    compose(Parts { path: &path, ..r })
+    let mut base_parts: Vec<&str> = b.path.split('/').collect();
+    if base_parts.last() != Some(&"") {
+        base_parts.pop();
+    }
+    let segments: Vec<&str> = if r.path.starts_with('/') {
+        r.path.split('/').collect()
+    } else {
+        let mut v = base_parts;
+        v.extend(r.path.split('/'));
+        // `segments[1:-1] = filter(None, segments[1:-1])`
+        if v.len() >= 2 {
+            let last = v.len() - 1;
+            let mid: Vec<&str> = v[1..last]
+                .iter()
+                .copied()
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut filtered = vec![v[0]];
+            filtered.extend(mid);
+            filtered.push(v[last]);
+            v = filtered;
+        }
+        v
+    };
+    let mut resolved: Vec<&str> = Vec::new();
+    for seg in &segments {
+        match *seg {
+            ".." => {
+                resolved.pop();
+            }
+            "." => {}
+            s => resolved.push(s),
+        }
+    }
+    if matches!(segments.last(), Some(&".") | Some(&"..")) {
+        resolved.push("");
+    }
+    let joined = resolved.join("/");
+    let path = if joined.is_empty() { "/" } else { &joined };
+    compose(Parts { path, ..r })
 }
 
 fn repair_scheme_slash(url: String) -> String {
@@ -178,45 +182,21 @@ pub fn resolve_asset_url(asset_path: &str, base_url: &str) -> String {
     repair_scheme_slash(resolved)
 }
 
-fn origin(url: &str) -> Option<(String, String, Option<u16>)> {
-    let scheme = py_urlparse(url).scheme;
-    if !matches!(scheme.as_str(), "http" | "https") {
-        return None;
-    }
-    let authority = split_url(url).authority?;
-    if authority.is_empty() || authority.contains([' ', '\t', '\r', '\n']) {
-        return None;
-    }
-    let host = py_hostname(authority);
-    if host.is_empty() {
-        return None;
-    }
-    let hp = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let port = if let Some(bracketed) = hp.strip_prefix('[') {
-        let close = bracketed.find(']')?;
-        let suffix = &bracketed[close + 1..];
-        if suffix.is_empty() {
-            None
-        } else {
-            Some(suffix.strip_prefix(':')?.parse::<u16>().ok()?)
-        }
-    } else if let Some((_, raw)) = hp.rsplit_once(':') {
-        if raw.is_empty() {
-            return None;
-        }
-        Some(raw.parse::<u16>().ok()?)
+/// `urlparse(netloc).port`: `Some(None)` = no port, `Some(Some(p))` = port,
+/// `None` = ValueError (non-numeric or out of range).
+fn parsed_port(netloc: &str) -> Option<Option<u16>> {
+    let hostinfo = netloc.rsplit_once('@').map_or(netloc, |(_, h)| h);
+    let raw = if let Some(rest) = hostinfo.strip_prefix('[') {
+        let close = rest.find(']')?;
+        rest[close + 1..].split_once(':').map_or("", |(_, p)| p)
     } else {
-        None
+        hostinfo.split_once(':').map_or("", |(_, p)| p)
     };
-    Some((
-        scheme.clone(),
-        host,
-        port.or(match scheme.as_str() {
-            "http" => Some(80),
-            "https" => Some(443),
-            _ => None,
-        }),
-    ))
+    if raw.is_empty() {
+        Some(None)
+    } else {
+        raw.parse::<u16>().ok().map(Some)
+    }
 }
 
 /// Port of Python `_ssrf_block_cross_origin`, with DNS classification injected.
@@ -229,16 +209,33 @@ pub fn ssrf_block_cross_origin(
     if allow_internal || cyoa_core::allow_internal_hosts() {
         return false;
     }
-    let Some(asset) = origin(asset_url) else {
+    let a = py_urlparse(asset_url);
+    if !matches!(a.scheme.as_str(), "http" | "https") {
+        return false;
+    }
+    let a_host = py_hostname(a.netloc);
+    if a_host.is_empty() || !is_internal(&a_host) {
+        return false;
+    }
+    if base_url.is_empty() {
+        return true;
+    }
+    // Python compares (scheme, hostname, effective port); an unparseable port
+    // raises ValueError and the whole screen returns False.
+    let b = py_urlparse(base_url);
+    let (Some(a_port), Some(b_port)) = (parsed_port(a.netloc), parsed_port(b.netloc)) else {
         return false;
     };
-    if !is_internal(&asset.1) {
-        return false;
-    }
-    if !base_url.is_empty() && origin(base_url).as_ref() == Some(&asset) {
-        return false;
-    }
-    true
+    let eff_port = |scheme: &str, port: Option<u16>| {
+        port.or(match scheme {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        })
+    };
+    !(a.scheme == b.scheme
+        && a_host == py_hostname(b.netloc)
+        && eff_port(&a.scheme, a_port) == eff_port(&b.scheme, b_port))
 }
 
 /// Direct attempts before browser/gallery recovery.

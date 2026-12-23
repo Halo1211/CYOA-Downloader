@@ -880,6 +880,17 @@ mod tests {
     }
 
     #[test]
+    fn quoted_asset_scanner_retries_mismatched_quotes() {
+        // A quote that failed to close one span is retried as an opener, like
+        // Python's regex backtracking. The callback replaces the whole span
+        // (quotes included), like `_quoted_asset_re.sub`.
+        let got = sub_quoted_assets(r#"a="don't"; b='x.png'"#, |_, quote, inner| {
+            (inner == "x.png").then(|| format!("{quote}LOCAL{quote}"))
+        });
+        assert_eq!(got, r#"a="don't"; b='LOCAL'"#);
+    }
+
+    #[test]
     fn kind_matches_python() {
         let f = fixture();
         let bad: Vec<String> = f["kind"]

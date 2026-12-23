@@ -130,7 +130,12 @@ static ICC_MARKER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn read_text(path: &Path) -> std::io::Result<String> {
-    fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+    // Python `Path.read_text` opens in text mode: universal newlines.
+    fs::read(path).map(|b| {
+        String::from_utf8_lossy(&b)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+    })
 }
 
 fn is_link(p: &Path) -> bool {
@@ -1566,6 +1571,14 @@ pub fn modernize_collection_with_templates(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn read_text_matches_python_universal_newlines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.txt");
+        fs::write(&p, "a\r\nb\rc\n").unwrap();
+        assert_eq!(read_text(&p).unwrap(), "a\nb\nc\n");
+    }
 
     #[test]
     fn resource_loader_patch_matches_python() {

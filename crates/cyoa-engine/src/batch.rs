@@ -605,6 +605,12 @@ https://example.test/game,MyGame,zip
             serde_json::from_str(&fs::read_to_string(root.join("expected.json")).unwrap()).unwrap();
         let mut bad = Vec::new();
         for (name, want) in expected.as_object().unwrap() {
+            if name == "unknown.ext" {
+                // Documented difference (CHANGELOG v1.1.9): Rust reads an
+                // unknown extension as a URL list (CSV fallback); Python
+                // warns "Unsupported import file" and imports nothing.
+                continue;
+            }
             let path = if name == "__missing__" {
                 root.join("in/nope.txt")
             } else {

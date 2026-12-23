@@ -286,20 +286,32 @@ fn is_bare_styling_object(map: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn key_pattern(key: &str) -> Option<Regex> {
-    Regex::new(&format!(r#"["\\']?{}["\\']?\s*:"#, regex::escape(key))).ok()
+    // Python compiles this pattern with `re.IGNORECASE`.
+    Regex::new(&format!(r#"(?i)["\\']?{}["\\']?\s*:"#, regex::escape(key))).ok()
 }
 
-/// Emulates Python's `(?<![A-Za-z0-9_$])` lookbehind.
+/// Emulates Python's `(?<![A-Za-z0-9_$])` lookbehind. A failed lookbehind
+/// makes Python's engine retry one character later, so a rejected match is
+/// retried from `start + 1` instead of being skipped entirely.
 fn has_key_match(text: &str, key: &str) -> bool {
     let Some(re) = key_pattern(key) else {
         return false;
     };
-    re.find_iter(text).any(|m| {
-        text[..m.start()]
+    let mut from = 0;
+    while from <= text.len() {
+        let Some(m) = re.find_at(text, from) else {
+            return false;
+        };
+        let ok = text[..m.start()]
             .chars()
             .next_back()
-            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-    })
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
+        if ok {
+            return true;
+        }
+        from = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 pub fn looks_like_project_payload(text: &str) -> bool {
@@ -324,7 +336,9 @@ pub fn looks_like_project_payload(text: &str) -> bool {
             score += 3;
         }
     }
-    for key in &PROJECT_FIELDS[..23] {
+    // Python's payload heuristic scores only the first 21 keys (through
+    // `variables`); `_project_object_score` is the one that uses all of them.
+    for key in &PROJECT_FIELDS[..21] {
         if has_key_match(&sample, key) {
             score += 1;
         }
@@ -645,7 +659,7 @@ pub fn parse_jsonish_text(text: &str) -> Option<Value> {
 const JSON5_MAX_DEPTH: usize = 128;
 
 /// `json5::from_str`, refused for input nested deeper than
-/// [`JSON5_MAX_DEPTH`]. Strings and comments are skipped while counting.
+/// `JSON5_MAX_DEPTH`. Strings and comments are skipped while counting.
 pub fn json5_bounded(text: &str) -> Option<Value> {
     let b = text.as_bytes();
     let (mut i, mut depth) = (0usize, 0usize);

@@ -51,6 +51,6 @@ CASES = [
 ]
 
 out = [{"args": c, "text": reports.format_backup_report_text(**c)} for c in CASES]
-path = ROOT / "rust" / "fixtures" / "backup_report.json"
+path = ROOT / "fixtures" / "backup_report.json"
 path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", path)

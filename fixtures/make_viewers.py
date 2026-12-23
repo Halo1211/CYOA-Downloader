@@ -81,6 +81,10 @@ projects = {
     "original": {"rows": [], "pointTypes": [], "styling": {}, "version": "1.8"},
     "missing": {"rows": [], "pointTypes": []},
     "styling_list": {"rows": [], "pointTypes": [], "styling": []},
+    # Regression (differential review): Python's `or` treats [] as falsy, so
+    # the app version wins.
+    "empty_version_falls_back": {"version": [], "app": {"version": "2.0", "rows": [],
+                                                        "pointTypes": [], "styling": {}}},
 }
 htmls = {
     "empty": "",
@@ -147,7 +151,8 @@ doc = {
     "safe_archive_name": [[v, r._safe_viewer_archive_name(v)] for v in
                           ["a.zip", "A.RAR", " x.zip ", "", ".", "..", "a/b.zip", "a\\b.zip", "c:x.zip", "x.7z", None, 5]],
     "safe_rel_path": [[v, r._safe_viewer_relative_path(v)] for v in
-                      ["index.html", "a/../b", "./a/b", "a\\b", "/abs", "C:/x", "", None, "a//b", "con.html"]],
+                      ["index.html", "a/../b", "./a/b", "a\\b", "/abs", "C:/x", "", None, "a//b", "con.html",
+                       "a%2Fb", "caf%C3%A9/index.html"]],
     "selections": selections,
     "recommendations": r.get_viewer_recommendations(),
     "iccplus_assets": [[a, r.select_offline_iccplus_asset(a)] for a in assets],

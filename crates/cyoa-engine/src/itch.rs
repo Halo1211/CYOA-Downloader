@@ -364,50 +364,53 @@ pub fn run_itch_process(
         );
     };
     let (path, output) = temp_output()?;
-    let mut child_command = Command::new(program);
-    child_command
-        .args(&command[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(output.try_clone()?))
-        .stderr(Stdio::from(output));
-    no_window(&mut child_command);
-    let mut child = child_command.spawn()?;
-    let started = Instant::now();
-    let status = loop {
-        if cancel.is_cancelled() {
-            terminate(&mut child);
-            let _ = fs::remove_file(&path);
-            return Err(RunError::Cancelled);
+    // Every early return below must still remove the temp log (Python uses a
+    // TemporaryFile, which is deleted automatically).
+    let outcome = (|| -> Result<(i32, String), RunError> {
+        let mut child_command = Command::new(program);
+        child_command
+            .args(&command[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(output.try_clone()?))
+            .stderr(Stdio::from(output));
+        no_window(&mut child_command);
+        let mut child = child_command.spawn()?;
+        let started = Instant::now();
+        let status = loop {
+            if cancel.is_cancelled() {
+                terminate(&mut child);
+                return Err(RunError::Cancelled);
+            }
+            if started.elapsed() >= Duration::from_secs(3600) {
+                terminate(&mut child);
+                return Err(RunError::Timeout);
+            }
+            match child.try_wait()? {
+                Some(status) => break status,
+                None => thread::sleep(Duration::from_millis(250)),
+            }
+        };
+        let mut file = File::open(&path)?;
+        let len = file.metadata()?.len();
+        let start = len.saturating_sub(4096);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if start > 0 {
+            // The leading line may start in the middle of a signed URL.
+            let skip = bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |i| i + 1);
+            bytes.drain(..skip);
         }
-        if started.elapsed() >= Duration::from_secs(3600) {
-            terminate(&mut child);
-            let _ = fs::remove_file(&path);
-            return Err(RunError::Timeout);
-        }
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => thread::sleep(Duration::from_millis(250)),
-        }
-    };
-    let mut file = File::open(&path)?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(4096);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if start > 0 {
-        // The leading line may start in the middle of a signed URL.
-        let skip = bytes
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |i| i + 1);
-        bytes.drain(..skip);
-    }
+        Ok((
+            status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    })();
     let _ = fs::remove_file(&path);
-    Ok((
-        status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&bytes).into_owned(),
-    ))
+    outcome
 }
 
 pub trait ItchBackend: Send + Sync {
@@ -825,6 +828,27 @@ pub async fn itch_test_connection(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn spawn_failure_does_not_leak_temp_log() {
+        let prefix = format!("cyoa-itch-{}-", std::process::id());
+        let count = || {
+            fs::read_dir(std::env::temp_dir())
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count();
+        let result = run_itch_process(
+            &["definitely-not-an-itchdl-executable".into()],
+            &CancellationToken::new(),
+        );
+        assert!(result.is_err());
+        assert_eq!(count(), before);
+    }
 
     #[test]
     fn redacts_signed_urls_in_command_and_subprocess_output() {

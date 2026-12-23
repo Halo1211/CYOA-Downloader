@@ -19,7 +19,8 @@ BASES = ["https://example.test/game/", "https://example.test/game/index.html",
 PATHS = ["img/a.png", "/abs/b.jpg", "../up.png", "./x/./y/../z.gif", "//cdn.test/c.png",
          "https:/cdn.test/d.png", "HTTPS:/cdn.test/e.png", "http:/x.test/f", "?v=2", "#frag",
          "https://ok.test/g.png", "HTTP://up.test/h.png", "a;p=1/b.png", "", "..", "../../../../r.png",
-         "ünï/ç ode.png", "data/%20sp.png", "mailto:x@y"]
+         "ünï/ç ode.png", "data/%20sp.png", "mailto:x@y", "img//../x.png", "a//../b.png", "?", "#",
+         "//cdn.test/a/../b.png"]
 resolve = []
 for b in BASES:
     for p in PATHS:
@@ -32,8 +33,10 @@ ai_core._host_resolves_internal = lambda h: h.lower() in INTERNAL
 ai_core._allow_internal_hosts = False
 ASSETS = ["http://127.0.0.1:8000/x.png", "http://127.0.0.1/x.png", "http://127.0.0.1:80/x",
           "https://LOCALHOST/x", "http://169.254.169.254/meta", "https://public.test/x",
-          "ftp://127.0.0.1/x", "http://[::1]:8000/x", "http://10.0.0.5:443/x", "https:///nohost"]
-SBASES = ["http://127.0.0.1:8000/", "http://localhost/", "https://localhost:443/g", "", "HTTP://127.0.0.1/"]
+          "ftp://127.0.0.1/x", "http://[::1]:8000/x", "http://10.0.0.5:443/x", "https:///nohost",
+          "http://127.0.0.1:/x", "http://[::1]:/x", "http://127.0.0.1:8080:90/x"]
+SBASES = ["http://127.0.0.1:8000/", "http://localhost/", "https://localhost:443/g", "", "HTTP://127.0.0.1/",
+          "http://127.0.0.1:/", "http://127.0.0.1:80/"]
 ssrf = [{"asset": a, "base": b, "block": ai_core._ssrf_block_cross_origin(a, b)}
         for a in ASSETS for b in SBASES]
 
@@ -48,7 +51,7 @@ for u in ATT:
             att.append({"url": u, "img": img, "pre": pre,
                         "n": 0 if pre else (1 if page_like else 4)})
 
-out = os.path.join("rust", "fixtures", "fetch_plan")
+out = os.path.join("fixtures", "fetch_plan")
 os.makedirs(out, exist_ok=True)
 with open(os.path.join(out, "cases.json"), "w", encoding="utf-8", newline="\n") as f:
     json.dump({"resolve": resolve, "ssrf": ssrf, "attempts": att}, f, ensure_ascii=False, indent=1)

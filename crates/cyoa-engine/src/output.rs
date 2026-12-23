@@ -66,6 +66,12 @@ pub fn build_output_name(raw_url: &str) -> String {
         "game", "viewer", "view", "public", "static", "v1", "v2", "v3", "v4", "v5", "beta", "test",
         "demo", "page", "cyoas",
     ];
+    // Python urlsplit removes \t\r\n anywhere and lstrips C0 controls/space.
+    let cleaned: String = raw_url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let raw_url = cleaned.trim_start_matches(|c: char| c <= '\u{20}');
     let parsed = crate::localize::py_urlparse(raw_url);
     let parts: Vec<&str> = parsed
         .path

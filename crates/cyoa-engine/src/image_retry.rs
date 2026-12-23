@@ -215,7 +215,10 @@ async fn fetch_data_uri(
 /// Characters that continue a URL: a match followed by one is a prefix of
 /// a longer URL (`a.png` in `a.png?size=2`), not a reference to it.
 fn continues_url(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "?&=._~%/-+#".contains(c)
+    // Characters that keep a URL going inside a JSON string (`@2x.png`,
+    // `:8080`, `;v=1`), plus the original set. Prose delimiters such as `)`
+    // and `,` stay terminators so `url(https://x/a.png)` still patches.
+    c.is_ascii_alphanumeric() || "?&=._~%/-+#:@;".contains(c)
 }
 
 fn find_bounded(text: &str, needle: &str) -> Option<usize> {
@@ -351,6 +354,17 @@ mod tests {
             replace_bounded(text, "https://x/a.png", "data:"),
             r#"{"a":"data:","b":"https://x/a.png?size=2","c":"url(data:)"}"#
         );
+    }
+
+    #[test]
+    fn bounded_replace_skips_retina_and_matrix_suffixes() {
+        for text in [
+            r#"{"a":"https://x/a.png@2x.png"}"#,
+            r#"{"a":"https://x/a.png;v=2"}"#,
+            r#"{"a":"https://x/a.png:8080/x"}"#,
+        ] {
+            assert_eq!(replace_bounded(text, "https://x/a.png", "data:"), text);
+        }
     }
 
     #[test]

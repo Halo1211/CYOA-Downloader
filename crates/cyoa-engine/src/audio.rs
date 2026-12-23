@@ -20,10 +20,10 @@ pub fn audio_id_for(url: &str) -> String {
     if let Some(c) = re.captures(url) {
         return c[1].to_owned();
     }
-    let path = url
-        .split_once("://")
-        .map(|(_, x)| x.split_once('/').map_or("", |(_, p)| p))
-        .unwrap_or("");
+    // Python `urlparse(url).path`: drop the scheme and any query/fragment.
+    let rest = url.split_once("://").map_or(url, |(_, x)| x);
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let path = path.split_once('/').map_or("", |(_, p)| p);
     let slug = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let clean = Regex::new(r"[^A-Za-z0-9._-]+")
         .map(|r| r.replace_all(slug, "-").into_owned())
@@ -248,24 +248,52 @@ pub fn patch_youtube_refs_in_json(project: &str, yt_map: &[(String, String)]) ->
             o.insert("useAudioURL".into(), Value::Bool(true));
         }
     }
-    serde_json::to_string(&root).unwrap_or_else(|_| project.into())
+    // Python `json.dumps(obj, ensure_ascii=False, separators=(",", ":"))`:
+    // serde_json formats floats differently (1e100 vs 1e+100).
+    crate::offline_viewer::py_json(&root, true)
 }
 fn patch_raw(project: &str, map: &[(String, String)]) -> String {
     let mut out = project.to_owned();
     let mut any = false;
+    let replace = |out: &mut String, any: &mut bool, re: &Regex, rep: &str| {
+        let replaced = re.replace_all(out, rep).into_owned();
+        *any |= replaced != *out;
+        *out = replaced;
+    };
     for (u, p) in map {
+        // Python: the video id (when present), then the full URL, then an
+        // already-local path that is missing the flag.
+        let mut targets = vec![u.clone()];
         if let Some(id) = video_id(u) {
-            for target in [id, u.clone()] {
-                if let Ok(re) =
-                    Regex::new(&format!(r#""bgmId"\s*:\s*"{}""#, regex::escape(&target)))
-                {
-                    let replaced = re
-                        .replace_all(&out, format!("\"bgmId\":\"{p}\",\"useAudioURL\":true"))
-                        .into_owned();
-                    any |= replaced != out;
-                    out = replaced;
-                }
+            targets.insert(0, id);
+        }
+        for target in targets {
+            if let Ok(re) = Regex::new(&format!(r#""bgmId"\s*:\s*"{}""#, regex::escape(&target))) {
+                replace(
+                    &mut out,
+                    &mut any,
+                    &re,
+                    &format!("\"bgmId\":\"{p}\",\"useAudioURL\":true"),
+                );
             }
+        }
+        // `(?!,\s*"useAudioURL")`: keep text that already carries the flag.
+        if let Ok(re) = Regex::new(&format!(
+            r#""bgmId"\s*:\s*"{}"(,\s*"useAudioURL")?"#,
+            regex::escape(p)
+        )) {
+            let replacement = format!("\"bgmId\":\"{p}\",\"useAudioURL\":true");
+            let replaced = re
+                .replace_all(&out, |c: &regex::Captures<'_>| {
+                    if c.get(1).is_some() {
+                        c[0].to_owned()
+                    } else {
+                        replacement.clone()
+                    }
+                })
+                .into_owned();
+            any |= replaced != out;
+            out = replaced;
         }
     }
     // Python `out[:200]` counts characters; slicing bytes could split one.
@@ -661,21 +689,177 @@ fn any_audio(dir: &Path, id: &str) -> Option<String> {
     files.sort();
     files.into_iter().next()
 }
+fn ffmpeg_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
+/// First directory that contains the ffmpeg executable.
+fn first_with_ffmpeg(dirs: impl IntoIterator<Item = PathBuf>, exe: &str) -> Option<PathBuf> {
+    dirs.into_iter().find(|d| d.join(exe).is_file())
+}
+
+fn quiet_output(program: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.output().ok()
+}
+
+/// Python `_find_ffmpeg`: PATH, then the running executable, registry PATHs
+/// and common install folders (a GUI started before winget updated PATH must
+/// still find ffmpeg).
 fn ffmpeg_path() -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    for d in env::split_paths(&path) {
-        for name in if cfg!(windows) {
-            vec!["ffmpeg.exe", "ffmpeg"]
-        } else {
-            vec!["ffmpeg"]
-        } {
-            let p = d.join(name);
-            if p.is_file() {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(find_ffmpeg).clone()
+}
+
+fn find_ffmpeg() -> Option<PathBuf> {
+    let exe = ffmpeg_exe_name();
+    // 1. PATH.
+    if let Some(path) = env::var_os("PATH") {
+        for d in env::split_paths(&path) {
+            if d.join(exe).is_file() {
                 return Some(d);
             }
         }
     }
-    None
+    // 2. It may still run with a stale PATH; ask the system where it is.
+    if quiet_output("ffmpeg", &["-version"]).is_some_and(|o| o.status.success()) {
+        let locator = if cfg!(windows) { "where" } else { "which" };
+        if let Some(out) = quiet_output(locator, &["ffmpeg"])
+            && out.status.success()
+            && let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next()
+            && let Some(dir) = Path::new(line.trim()).parent()
+        {
+            return Some(dir.to_path_buf());
+        }
+        // Python returns "" here: yt-dlp does its own lookup.
+        return None;
+    }
+    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        // 3. User and system PATH from the registry.
+        for key in [
+            r"HKCU\Environment",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ] {
+            let Some(out) = quiet_output("reg", &["query", key, "/v", "Path"]) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            for line in text.lines() {
+                let Some((_, value)) = line
+                    .split_once("REG_EXPAND_SZ")
+                    .or_else(|| line.split_once("REG_SZ"))
+                else {
+                    continue;
+                };
+                let system_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                for part in value
+                    .trim()
+                    .replace("%SystemRoot%", &system_root)
+                    .split(';')
+                {
+                    let part = part.trim().trim_matches('"');
+                    if !part.is_empty() {
+                        dirs.push(PathBuf::from(part));
+                    }
+                }
+            }
+        }
+        // 4. winget installs nest the binary several levels down.
+        if let Some(local) = &local {
+            let winget = local.join("Microsoft").join("WinGet").join("Packages");
+            let mut found = Vec::new();
+            collect_ffmpeg_dirs(&winget, exe, &mut found);
+            found.sort();
+            dirs.extend(found);
+        }
+        // 5. Common locations.
+        dirs.extend(
+            [
+                r"C:\ffmpeg\bin",
+                r"C:\Program Files\ffmpeg\bin",
+                r"C:\Program Files (x86)\ffmpeg\bin",
+                r"C:\tools\ffmpeg\bin",
+                r"D:\ffmpeg\bin",
+                r"C:\ProgramData\chocolatey\bin",
+            ]
+            .map(PathBuf::from),
+        );
+        dirs.push(home.join("scoop").join("shims"));
+        dirs.push(
+            home.join("scoop")
+                .join("apps")
+                .join("ffmpeg")
+                .join("current")
+                .join("bin"),
+        );
+        if let Some(local) = &local {
+            dirs.push(local.join("Programs").join("yt-dlp"));
+            dirs.push(local.join("yt-dlp"));
+        }
+        if let Ok(exe_path) = env::current_exe()
+            && let Some(dir) = exe_path.parent()
+        {
+            dirs.push(dir.join("Scripts"));
+        }
+        for sub in [
+            ["Downloads", "ffmpeg", "bin"],
+            ["Downloads", "ffmpeg-release-essentials", "bin"],
+            ["Downloads", "ffmpeg-master-latest-win64-gpl", "bin"],
+            ["Desktop", "ffmpeg", "bin"],
+        ] {
+            dirs.push(sub.iter().fold(home.clone(), |p, s| p.join(s)));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.extend(
+            [
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/usr/bin",
+                "/usr/local/sbin",
+            ]
+            .map(PathBuf::from),
+        );
+        dirs.push(home.join(".local").join("bin"));
+    }
+    first_with_ffmpeg(dirs, exe)
+}
+
+/// Every directory under `dir` that contains the ffmpeg executable.
+fn collect_ffmpeg_dirs(dir: &Path, exe: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ffmpeg_dirs(&path, exe, out);
+        } else if path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(exe))
+            && let Some(parent) = path.parent()
+        {
+            out.push(parent.to_path_buf());
+        }
+    }
 }
 fn cookies(cfg: &AudioConfig, out: &Path, log: &Path) -> Vec<PathBuf> {
     let mut c = Vec::new();
@@ -1014,7 +1198,74 @@ mod tests {
             audio_id_for("https://soundcloud.com/artist/some-track"),
             "some-track-89f2d61b"
         );
+        // Python `urlparse(url).path` ignores the query/fragment when building
+        // the readable slug (the hash still covers the full URL).
+        for url in [
+            "https://soundcloud.com/artist/some-track?si=abc",
+            "https://soundcloud.com/artist/some-track#t=30",
+        ] {
+            let id = audio_id_for(url);
+            assert_eq!(
+                id.rsplit_once('-').unwrap().0,
+                "some-track",
+                "{url} -> {id}"
+            );
+        }
     }
+    #[test]
+    fn ffmpeg_candidates_fall_back_to_common_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("ffmpeg").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join(ffmpeg_exe_name()), b"x").unwrap();
+        assert_eq!(
+            first_with_ffmpeg(vec![t.path().join("nope"), bin.clone()], ffmpeg_exe_name()),
+            Some(bin)
+        );
+    }
+
+    #[test]
+    fn valid_json_patch_keeps_python_float_text() {
+        // Python json.dumps(..., separators=(",", ":")): 1e+100, not ryu's 1e100.
+        let out = patch_youtube_refs_in_json(
+            r#"{"bgmId":"dQw4w9WgXcQ","score":1e100}"#,
+            &[(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+                "audio/x.mp3".to_owned(),
+            )],
+        );
+        assert_eq!(
+            out,
+            r#"{"bgmId":"audio/x.mp3","score":1e+100,"useAudioURL":true}"#
+        );
+    }
+
+    #[test]
+    fn raw_fallback_patches_full_urls_and_local_paths() {
+        // Expected values verified against audio_reports._patch_youtube_refs_in_json.
+        let map = |pair: (&str, &str)| vec![(pair.0.to_owned(), pair.1.to_owned())];
+        assert_eq!(
+            patch_raw(
+                r#"{"bgmId":"audio/dQw4w9WgXcQ.mp3", broken"#,
+                &map((
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "audio/dQw4w9WgXcQ.mp3"
+                )),
+            ),
+            r#"{"bgmId":"audio/dQw4w9WgXcQ.mp3","useAudioURL":true, broken"#
+        );
+        assert_eq!(
+            patch_raw(
+                r#"{"bgmId":"https://soundcloud.com/artist/some-track", broken"#,
+                &map((
+                    "https://soundcloud.com/artist/some-track",
+                    "audio/some-track.mp3"
+                )),
+            ),
+            r#"{"bgmId":"audio/some-track.mp3","useAudioURL":true, broken"#
+        );
+    }
+
     #[test]
     fn fixture_patch_cases() {
         let f: Value = serde_json::from_str(include_str!("../../../fixtures/audio.json")).unwrap();

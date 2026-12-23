@@ -90,11 +90,40 @@ cases = [
     ("runtime-prefetch", START, "index.html",
      '<script>var imgs=["img/r1.png","img/r2.png"];</script><img src="img/r1.png">'),
 ]
+import random as _random
+_rng = _random.Random(20261223)
+_UT = ["a.png", "/abs.png", "//cdn.example/x.js", "https://other.example/y.css",
+       "data:image/png;base64,AA", "#frag", "javascript:void(0)", "../up.png",
+       "missing.png", "a b.png?v=1#f", "", "q?x=1&y=2", "CON.png", "%E2%9C%93.png",
+       "https://host.example/cyoa/local.png", "sub/dir/"]
+_TOK = ['<img src="{u}">', '<script src="{u}"></script>', '<link rel=stylesheet href="{u}">',
+        '<link rel=icon href="{u}">', '<iframe src="{u}"></iframe>',
+        '<video src="{u}" poster="{u}"></video>', '<source srcset="{u} 1x">',
+        '<div data-src="{u}" style="background:url({u})">',
+        '<style>@import "{u}"; .a{background:url({u})}</style>',
+        '<object data="{u}"></object>', '<embed src="{u}">', '<input type=image src="{u}">',
+        '<svg><use href="{u}"></use></svg>', '<!-- {u} -->', '<a href="{u}">x</a>',
+        '<base href="{u}">', '<p>text</p>', '</div>', '<div>', '<table><tr><td>',
+        '<script>var x="{u}";</script>']
+for _n in range(80):
+    chunks = []
+    for _ in range(_rng.randint(1, 8)):
+        tok = _rng.choice(_TOK)
+        chunks.append(tok.replace("{u}", _rng.choice(_UT)) if "{u}" in tok else tok)
+    html = "".join(chunks)
+    if _rng.random() < 0.5:
+        html = "<!DOCTYPE html><html><body>" + html + "</body></html>"
+    cases.append((f"fuzz-{_n}", START, "index.html", html))
+
 result = []
 for name, url, local, html in cases:
-    d, out, calls = make()
-    d._download_html(url, local_html=os.path.join(out, local), html_text=html)
-    written = Path(out, local).read_text(encoding="utf-8")
+    try:
+        d, out, calls = make()
+        d._download_html(url, local_html=os.path.join(out, local), html_text=html)
+        written = Path(out, local).read_text(encoding="utf-8")
+    except Exception as exc:  # keep the corpus reproducible
+        print("skip", name, type(exc).__name__, exc)
+        continue
     result.append({"name": name, "url": url, "local": local, "html": html, "output": written, "calls": calls,
                    "custom_viewer_route": bool(getattr(d, "_custom_viewer_route", False))})
 data = {"start": START, "cases": result, "embedded": embedded_strings()}

@@ -268,5 +268,26 @@
     "safe_control_count": 1
    }
   }
+ },
+ {
+  "name": "downloaded_project_txt",
+  "start_url": "https://site.test/v/",
+  "files": {
+   "index.html": "<p>viewer</p>",
+   "data/project.txt": "{\"rows\": [{\"id\": \"r\", \"objects\": []}]}"
+  },
+  "profile": {
+   "detected_engine": "project_json",
+   "effective_strategy": "classic",
+   "reason": "structured project data already enumerates the authoritative assets",
+   "signals": {
+    "source_url": "https://site.test/v/",
+    "project_url": "",
+    "browser_needed": false
+   }
+  },
+  "downloaded": {
+   "https://site.test/v/data/project.txt?x=1": "data/project.txt"
+  }
  }
 ]

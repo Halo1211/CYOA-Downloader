@@ -119,6 +119,6 @@ for url in URLS:
         })
 
 out = {"contents": [c.hex() if c is not None else None for c in CONTENTS], "cases": cases, "ext_cases": ext_cases}
-target = ROOT / "rust" / "fixtures" / "deep_paths.json"
+target = ROOT / "fixtures" / "deep_paths.json"
 target.write_text(json.dumps(out, ensure_ascii=False, indent=0) + "\n", encoding="utf-8")
 print("wrote", target, len(cases), len(ext_cases))

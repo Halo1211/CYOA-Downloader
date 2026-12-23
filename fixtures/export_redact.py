@@ -35,6 +35,6 @@ CASES = [
 ]
 
 out = [{"in": c, "out": _redact_sensitive_text(c)} for c in CASES]
-path = ROOT / "rust" / "fixtures" / "redact.json"
+path = ROOT / "fixtures" / "redact.json"
 path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", path)

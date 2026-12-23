@@ -47,9 +47,9 @@ pub fn default_root() -> Result<PathBuf, CheckpointError> {
 /// keep the missing suffix, and drop the `\\?\` verbatim prefix Rust adds on Windows.
 pub fn py_realpath(path: &Path) -> Result<PathBuf, CheckpointError> {
     let absolute = if path.is_absolute() {
-        path.to_path_buf()
+        py_normpath(path)
     } else {
-        std::env::current_dir()?.join(path)
+        py_normpath(&std::env::current_dir()?.join(path))
     };
     let mut prefix = absolute.as_path();
     let mut suffix = Vec::new();
@@ -68,6 +68,48 @@ pub fn py_realpath(path: &Path) -> Result<PathBuf, CheckpointError> {
         result.push(part);
     }
     Ok(result)
+}
+
+/// `ntpath.normpath`: collapse separators, `.` and `..` lexically, keeping a
+/// drive or UNC prefix (Python's `abspath` does this before `realpath`).
+fn py_normpath(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let (prefix, rest) = if let Some(unc) = text.strip_prefix("\\\\") {
+        let mut it = unc.splitn(3, '\\');
+        let server = it.next().unwrap_or("");
+        let share = it.next().unwrap_or("");
+        let rest = it.next().unwrap_or("");
+        (format!("\\\\{server}\\{share}"), rest.to_owned())
+    } else if text.len() >= 2 && text.as_bytes()[1] == b':' {
+        (text[..2].to_owned(), text[2..].to_owned())
+    } else {
+        (String::new(), text.clone())
+    };
+    let rooted = rest.starts_with('\\');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = prefix;
+    if rooted || out.is_empty() {
+        out.push('\\');
+    }
+    out.push_str(&parts.join("\\"));
+    // Win32 GetFullPathName (what `abspath` uses) drops trailing spaces/dots.
+    while out.ends_with([' ', '.']) {
+        out.pop();
+    }
+    if out.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(out)
+    }
 }
 
 fn strip_verbatim(path: &Path) -> PathBuf {
@@ -215,6 +257,63 @@ fn unique_token() -> String {
     hex(&Sha256::digest(seed.as_bytes())[..16])
 }
 
+/// Python `repr(float)` (shortest round-trip digits, fixed for
+/// `-4 < decpt <= 16`, otherwise scientific with a signed 2-digit exponent).
+fn py_float_repr(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_owned();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    let shortest = serde_json::Number::from_f64(f)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| f.to_string());
+    let (sign, shortest) = match shortest.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", shortest.as_str()),
+    };
+    let (mantissa, exp) = shortest.split_once(['e', 'E']).unwrap_or((shortest, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let (int_part, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = format!("{int_part}{frac}");
+    let mut decpt = int_part.len() as i32 + exp;
+    let lead = digits.chars().take_while(|c| *c == '0').count();
+    digits.drain(..lead);
+    decpt -= lead as i32;
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        digits.push('0');
+        decpt = 1;
+    }
+    let body = if decpt <= -4 || decpt > 16 {
+        let mut o = String::new();
+        o.push(digits.chars().next().unwrap_or('0'));
+        if digits.len() > 1 {
+            o.push('.');
+            o.push_str(&digits[1..]);
+        }
+        let e = decpt - 1;
+        o.push('e');
+        o.push(if e < 0 { '-' } else { '+' });
+        o.push_str(&format!("{:02}", e.abs()));
+        o
+    } else if decpt <= 0 {
+        format!("0.{}{}", "0".repeat((-decpt) as usize), digits)
+    } else if decpt as usize >= digits.len() {
+        format!("{}{}.0", digits, "0".repeat(decpt as usize - digits.len()))
+    } else {
+        format!(
+            "{}.{}",
+            &digits[..decpt as usize],
+            &digits[decpt as usize..]
+        )
+    };
+    format!("{sign}{body}")
+}
+
 /// Python `json.dumps(obj)` defaults: ensure_ascii=True, ", " and ": " separators.
 pub fn python_json(value: &Value) -> String {
     fn quote(s: &str, out: &mut String) {
@@ -243,6 +342,9 @@ pub fn python_json(value: &Value) -> String {
         match value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) if n.is_f64() => {
+                out.push_str(&py_float_repr(n.as_f64().unwrap_or(0.0)))
+            }
             Value::Number(n) => out.push_str(&n.to_string()),
             Value::String(s) => quote(s, out),
             Value::Array(items) => {

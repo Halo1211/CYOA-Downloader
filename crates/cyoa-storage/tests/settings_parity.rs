@@ -25,7 +25,7 @@ fn fixture_case(index: usize) {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../../../fixtures/settings/cases.json"))
             .expect("Python fixtures are valid JSON");
-    assert_eq!(cases.len(), 30, "every baseline case must be covered");
+    assert!(cases.len() >= 30, "every baseline case must be covered");
     let case = &cases[index];
     let text = case["input"].as_str().expect("fixture input string");
     let input: Value =
@@ -116,8 +116,57 @@ fixture_tests! {
     case_27_broken_json: 27, case_28_integer_corrupt: 28, case_29_double_bom_corrupt: 29,
 }
 
+/// Differential fuzz cases appended after the fixed baseline (indices 30+).
+#[test]
+fn fuzz_cases_match_python() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../fixtures/settings/cases.json"))
+            .expect("Python fixtures are valid JSON");
+    for index in 30..cases.len() {
+        fixture_case(index);
+    }
+}
+
 fn settings(value: Value) -> Settings {
     value.as_object().expect("test object").clone()
+}
+
+struct RacingBackend {
+    path: std::path::PathBuf,
+}
+
+impl SecretBackend for RacingBackend {
+    fn get(&self, _account: &str) -> Result<Option<String>, SecretError> {
+        Ok(None)
+    }
+    fn set(&self, _account: &str, _value: &str) -> Result<(), SecretError> {
+        // Another instance saves while the migration runs (after load's read,
+        // before its write-back).
+        fs::write(&self.path, r#"{"ai_api_key":"A","language":"id"}"#)
+            .map_err(|e| SecretError::Backend(e.to_string()))
+    }
+    fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn load_migration_does_not_clobber_a_concurrent_save() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    fs::write(&path, r#"{"ai_api_key":"A","language":"en"}"#).expect("seed");
+    let backend = RacingBackend { path: path.clone() };
+    let mut store = SettingsStore::new(&path);
+    store.load_with_backend(&backend).expect("load");
+    let reloaded = SettingsStore::new(&path)
+        .load_with_backend(&MemoryBackend::default())
+        .expect("reload")
+        .clone();
+    assert_eq!(
+        reloaded["language"], "id",
+        "concurrent save was overwritten"
+    );
+    assert_eq!(reloaded["ai_api_key"], "");
 }
 
 #[test]

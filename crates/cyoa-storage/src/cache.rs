@@ -287,8 +287,15 @@ impl ImageCache {
         let Some(digest) = lock(&self.state).index.get(url).cloned() else {
             return Ok(None);
         };
-        match read_verified(&payload_path(&self.root, &digest), &digest) {
-            Ok(Some(bytes)) => Ok(Some(bytes)),
+        let path = payload_path(&self.root, &digest);
+        match read_verified(&path, &digest) {
+            Ok(Some(bytes)) => {
+                // Python `fpath.touch()`: eviction is LRU, not FIFO.
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+                Ok(Some(bytes))
+            }
             Ok(None) => {
                 self.invalidate(url, &digest);
                 Ok(None)
@@ -636,6 +643,40 @@ mod tests {
 
         assert!(smaller.stats().size_bytes <= 1024 * 1024);
         assert_eq!(load_index(&root.join(INDEX_FILE)).len(), 1);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn cache_hits_refresh_lru_order() {
+        let root = root();
+        let cache = ImageCache::open(&root, 1).expect("open 1 MB");
+        let (a, b, c) = (
+            vec![1u8; 400 * 1024],
+            vec![2u8; 400 * 1024],
+            vec![3u8; 400 * 1024],
+        );
+        cache.put("a", &a).expect("put a");
+        cache.put("b", &b).expect("put b");
+        // Age both payloads so eviction order is deterministic, then use `a`.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for data in [&a, &b] {
+            let path = payload_path(&root, &hex(&Sha256::digest(data)));
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open payload");
+            file.set_modified(old).expect("age payload");
+        }
+        assert!(cache.get("a").expect("get a").is_some());
+        cache.put("c", &c).expect("put c");
+        assert!(
+            cache.get("a").expect("get a again").is_some(),
+            "recently used entry was evicted"
+        );
+        assert!(
+            cache.get("b").expect("get b").is_none(),
+            "least recently used entry should be evicted"
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 

@@ -228,7 +228,6 @@ pub async fn probe_cyoap_vue_structure(
     let base =
         crate::fetch_plan::python_urljoin(&format!("{}/", base_url.trim_end_matches('/')), "");
     let mut texts = Vec::new();
-    let mut total = 0usize;
     for (path, obj) in [
         ("dist/platform.json", true),
         ("dist/nodes/list.json", false),
@@ -238,21 +237,21 @@ pub async fn probe_cyoap_vue_structure(
         if status != 200 || ct.to_ascii_lowercase().contains("text/html") {
             return None;
         }
-        let t = String::from_utf8_lossy(&b).into_owned();
+        // Python decodes with `response.encoding or "utf-8-sig"`.
+        let t = String::from_utf8_lossy(&b);
+        let t = t.strip_prefix('\u{feff}').unwrap_or(&t);
         let st = t.trim_start().to_ascii_lowercase();
         if st.starts_with("<!doctype html") || st.starts_with("<html") {
             return None;
         }
-        let v: Value = serde_json::from_str(&t).ok()?;
+        let v: Value = serde_json::from_str(t).ok()?;
         if obj && !v.is_object() || !obj && !v.is_array() {
             return None;
         }
-        total += b.len();
-        texts.push(t);
+        texts.push(t.to_owned());
     }
-    if total > 256 * 1024 {
-        return None;
-    }
+    // Python only bounds the optional payload-reuse dict at 256 KiB; larger
+    // pairs are still a valid CYOAP structure.
     Some((texts.remove(0), texts.remove(0)))
 }
 fn local(root: &Path, url: &str) -> Result<PathBuf, String> {
@@ -1678,6 +1677,42 @@ mod tests {
             assert_eq!(
                 fs::read_to_string(written.join("new/dist/nodes/list.json")).unwrap(),
                 "[]"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_accepts_large_and_bom_prefixed_payloads() {
+        // Python `_probe_cyoap_vue_structure` only bounds the optional reuse
+        // dict at 256 KiB and decodes with `utf-8-sig`, so both payloads are
+        // still a valid CYOAP structure.
+        let large_list = format!("[\"{}\"]", "a".repeat(300 * 1024));
+        for (platform, list) in [("{}", large_list.as_str()), ("\u{feff}{}", "\u{feff}[]")] {
+            let server = MockServer::start().await;
+            for (route, body) in [
+                ("/demo/dist/platform.json", platform),
+                ("/demo/dist/nodes/list.json", list),
+            ] {
+                Mock::given(path(route))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .mount(&server)
+                    .await;
+            }
+            let client = FetchClient::new(ClientConfig {
+                policy: DestinationPolicy {
+                    origin: Some(Url::parse(&server.uri()).unwrap()),
+                    allow_internal: true,
+                },
+                ..ClientConfig::default()
+            })
+            .unwrap();
+            let base = format!("{}/demo/", server.uri());
+            assert!(
+                probe_cyoap_vue_structure(&client, &base, &CancellationToken::new())
+                    .await
+                    .is_some(),
+                "platform={platform:?} list_len={}",
+                list.len()
             );
         }
     }

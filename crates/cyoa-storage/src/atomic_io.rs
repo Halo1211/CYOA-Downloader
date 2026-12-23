@@ -45,11 +45,16 @@ fn temp_path(target: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..128 {
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{prefix}.{}.{}.part", std::process::id(), id));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Python `tempfile.mkstemp` creates the file 0600; the rename keeps
+        // that mode, so settings with plaintext secrets stay owner-only.
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

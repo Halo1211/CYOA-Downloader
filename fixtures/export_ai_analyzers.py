@@ -78,6 +78,6 @@ for st in SETTINGS:
             url="https://site.test/game/index.html", html_text=html, api_key="k", provider="anthropic",
             ai_mode="auto_fallback")})
 
-path = ROOT / "rust" / "fixtures" / "ai_analyzers.json"
+path = ROOT / "fixtures" / "ai_analyzers.json"
 path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", path)

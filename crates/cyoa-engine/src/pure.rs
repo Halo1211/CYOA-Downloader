@@ -115,12 +115,7 @@ impl PureRun<'_> {
 
         // Auto: localize assets of a project.json the archive happened to save.
         if auto && !self.custom_fallback {
-            // Assets resolve against where project.json really came from
-            // (after redirects), not the URL the user entered.
-            let project_source = sink.source_for_local.get("project.json").cloned();
-            failed_assets = self
-                .recover_captured_project(&site, project_source.as_deref())
-                .await?;
+            failed_assets = self.recover_captured_project(&site).await?;
         }
 
         let manifest_site = site.clone();
@@ -282,9 +277,10 @@ impl PureRun<'_> {
     async fn recover_captured_project(
         &self,
         site: &Path,
-        project_source: Option<&str>,
     ) -> Result<Vec<pipeline::FailedAsset>, RunError> {
-        let source_url = project_source.unwrap_or(self.url);
+        // Python passes the viewer entry URL (`url`) as `source_url`; the
+        // captured project.json location is not the asset base.
+        let source_url = self.url;
         let project_path = site.join("project.json");
         if !project_path.is_file() {
             return Ok(Vec::new());

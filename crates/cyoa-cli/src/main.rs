@@ -101,7 +101,7 @@ struct Args {
     /// Viewer template collection used with --modernize-library.
     #[arg(long, value_name = "FOLDER")]
     viewer_collection: Option<PathBuf>,
-    /// Destination for --modernize-library (default: <library>/_edited). Must be empty or absent.
+    /// Destination for --modernize-library (default: `<library>/_edited`). Must be empty or absent.
     #[arg(long, value_name = "FOLDER")]
     modernize_output: Option<PathBuf>,
     /// Start local HTTP server for the output directory after download.
@@ -367,7 +367,19 @@ fn network_setting_updates(
 }
 
 fn valid_url(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://")) && !url.contains(' ')
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")) && !u.contains(' ')
+}
+
+/// Trim and lowercase the scheme (case-insensitive in URLs) so downstream
+/// string checks see the canonical form.
+fn normalize_input_url(url: &str) -> String {
+    let u = url.trim();
+    match u.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => u.to_owned(),
+    }
 }
 
 /// Batch row mode OR-ed with the global flags, like Python's CLI loop.
@@ -395,27 +407,56 @@ fn item_mode(args: &Args, mode: &str) -> Result<OutputMode, String> {
             ));
         }
     }
-    Ok(
-        if args.pure_website || matches!(mode, "pure_website" | "pure_website_zip") {
+    // cli.py: family flags are OR-ed (global or row), but the ZIP/folder
+    // choice follows the row when it names one (`_batch_website_zip_output`).
+    let row_folder = matches!(
+        mode,
+        "website_folder" | "cyoap_vue_folder" | "pure_website_folder"
+    );
+    let row_website = matches!(
+        mode,
+        "website"
+            | "website_zip"
+            | "website_folder"
+            | "cyoap_vue"
+            | "cyoap_vue_zip"
+            | "cyoap_vue_folder"
+    );
+    let row_pure = matches!(
+        mode,
+        "pure_website" | "pure_website_zip" | "pure_website_folder"
+    );
+    let pure = args.pure_website || args.pure_website_folder || row_pure;
+    let website = args.website
+        || args.website_folder
+        || args.cyoap_vue_website
+        || args.cyoap_vue_folder
+        || row_website;
+    let default_zip = !(args.website_folder || args.cyoap_vue_folder || args.pure_website_folder);
+    let website_zip = if mode.is_empty() || mode == "auto" {
+        default_zip
+    } else {
+        !row_folder
+    };
+    Ok(if pure {
+        if website_zip {
             OutputMode::PureZip
-        } else if args.pure_website_folder || mode == "pure_website_folder" {
-            OutputMode::PureFolder
-        } else if args.cyoap_vue_website || matches!(mode, "cyoap_vue" | "cyoap_vue_zip") {
-            OutputMode::IccZip
-        } else if args.cyoap_vue_folder || mode == "cyoap_vue_folder" {
-            OutputMode::IccFolder
-        } else if args.website || matches!(mode, "website" | "website_zip") {
-            OutputMode::IccZip
-        } else if args.website_folder || mode == "website_folder" {
-            OutputMode::IccFolder
-        } else if args.both || mode == "both" {
-            OutputMode::Both
-        } else if args.zip || mode == "zip" {
-            OutputMode::Zip
         } else {
-            OutputMode::Embed
-        },
-    )
+            OutputMode::PureFolder
+        }
+    } else if website {
+        if website_zip {
+            OutputMode::IccZip
+        } else {
+            OutputMode::IccFolder
+        }
+    } else if args.both || mode == "both" {
+        OutputMode::Both
+    } else if args.zip || mode == "zip" {
+        OutputMode::Zip
+    } else {
+        OutputMode::Embed
+    })
 }
 
 /// `--userscript-info`: what the Serve preview injects (native tools only).
@@ -449,7 +490,15 @@ fn parser_error(msg: &str) -> ExitCode {
 }
 
 fn absolute(p: &std::path::Path) -> PathBuf {
-    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    // Python: Path(...).expanduser() for the modernize paths.
+    let s = p.to_string_lossy();
+    let expanded = match s.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => dirs_home()
+            .map(|h| h.join(rest.trim_start_matches(['/', '\\'])))
+            .unwrap_or_else(|| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    };
+    let p = std::path::absolute(&expanded).unwrap_or(expanded);
     std::fs::canonicalize(&p)
         .map(|c| {
             let s = c.to_string_lossy();
@@ -1032,8 +1081,35 @@ async fn run_one(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // The deepest pipelines (CYOAP asset streams over the HTTP client) need
+    // more than the Windows main thread's 1 MiB stack in debug builds; a
+    // dedicated runtime thread keeps `cargo run` from overflowing it.
+    match std::thread::Builder::new()
+        .name("cyoa-runtime".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("error: could not start the async runtime: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(async_main())
+        }) {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(e) => {
+            eprintln!("error: could not start the runtime thread: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main() -> ExitCode {
     // Python `main()`: register bundled offline viewers (no-op when present).
     cyoa_engine::viewer_registry::auto_register_bundled_viewers_default();
     if std::env::args_os().len() == 1 {
@@ -1467,7 +1543,8 @@ async fn main() -> ExitCode {
         // cli.py: import_queue_items_from_source (local file or http(s) list,
         // including Google Sheets share links).
         let source = list.to_string_lossy().into_owned();
-        let remote = source.starts_with("http://") || source.starts_with("https://");
+        let lower_source = source.trim().to_ascii_lowercase();
+        let remote = lower_source.starts_with("http://") || lower_source.starts_with("https://");
         let imported = if list.is_file() {
             batch::import_batch_file(&list).map_err(|e| e.to_string())
         } else if !remote {
@@ -1526,7 +1603,7 @@ async fn main() -> ExitCode {
                 .filter(|p| !valid_url(p))
         });
         vec![BatchItem {
-            url,
+            url: normalize_input_url(&url),
             filename: filename.unwrap_or_default(),
             mode: String::new(),
         }]
@@ -1709,5 +1786,55 @@ async fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn args(argv: &[&str]) -> Args {
+        Args::try_parse_from(argv.iter().copied()).unwrap()
+    }
+
+    #[test]
+    fn url_validation_accepts_uppercase_scheme_and_surrounding_space() {
+        assert!(valid_url("HTTP://example.com/x"));
+        assert!(valid_url("  https://example.com/x "));
+        assert!(!valid_url("example.com"));
+        assert!(!valid_url("http://a b"));
+        assert_eq!(
+            normalize_input_url("  HTTP://Example.com/X "),
+            "http://Example.com/X"
+        );
+    }
+
+    #[test]
+    fn modernize_paths_expand_user() {
+        let home = dirs_home().expect("home");
+        let want = std::path::absolute(home.join("library")).unwrap();
+        assert_eq!(absolute(std::path::Path::new("~/library")), want);
+    }
+
+    #[test]
+    fn batch_row_folder_choice_overrides_global_family_flags() {
+        let a = args(&["cyoa-downloader", "-L", "rows.txt", "--icc"]);
+        assert_eq!(
+            item_mode(&a, "website_folder").unwrap(),
+            OutputMode::IccFolder
+        );
+        let a = args(&["cyoa-downloader", "-L", "rows.txt", "--icc-folder"]);
+        assert_eq!(item_mode(&a, "website").unwrap(), OutputMode::IccZip);
+        // `auto`/empty rows inherit the global folder choice.
+        assert_eq!(item_mode(&a, "auto").unwrap(), OutputMode::IccFolder);
+        assert_eq!(item_mode(&a, "").unwrap(), OutputMode::IccFolder);
+        // Row families still win over unrelated global flags.
+        let a = args(&["cyoa-downloader", "-L", "rows.txt", "--zip"]);
+        assert_eq!(
+            item_mode(&a, "pure_website_folder").unwrap(),
+            OutputMode::PureFolder
+        );
+        assert_eq!(item_mode(&a, "website_zip").unwrap(), OutputMode::IccZip);
     }
 }

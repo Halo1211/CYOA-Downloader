@@ -170,11 +170,16 @@ impl DownloaderApp {
                             .margin(Margin::symmetric(8, 7)),
                     );
                     if search.changed() {
-                        let query = self.dash.search.trim().to_owned();
+                        // Python: `search_entry.get().strip().lower()`.
+                        let query = self.dash.search.trim().to_lowercase();
                         match search_page(&query) {
                             Some(i) => {
                                 self.dash.page = i;
-                                self.dash.status = format!("Showing {} for ‘{query}’.", PAGES[i].0);
+                                self.dash.status = if crate::i18n::is_indonesian() {
+                                    format!("Menampilkan {} untuk ‘{query}’.", PAGES[i].0)
+                                } else {
+                                    format!("Showing {} for ‘{query}’.", PAGES[i].0)
+                                };
                             }
                             None if query.is_empty() => {
                                 self.dash.page = 0;

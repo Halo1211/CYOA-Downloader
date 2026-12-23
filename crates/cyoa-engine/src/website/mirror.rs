@@ -814,7 +814,13 @@ impl MirrorSink {
         self.mirror_classic(None)?;
         self.repair_missing_entry_scripts();
         tracing::info!("ICC package saved: {}/", self.root.display());
-        let profile = super::profile::profile_archive_target(&self.root, &self.start_url);
+        let downloaded: Vec<(String, String)> = self
+            .success
+            .iter()
+            .map(|(u, l, _)| (u.clone(), l.clone()))
+            .collect();
+        let profile =
+            super::profile::profile_archive_target(&self.root, &self.start_url, &downloaded);
         tracing::info!(
             "Auto archive profile: engine={} strategy={} ({})",
             profile.detected_engine,
@@ -939,6 +945,14 @@ impl MirrorSink {
                 .into_iter()
                 .map(|failure| (failure.url, failure.error)),
         );
+        // Python passes `self._source_for_local` itself, so the deep scan's
+        // effective (post-redirect) URLs persist. `sources` was only a copy.
+        for (path, url) in sources {
+            if let Ok(rel) = path.strip_prefix(&root) {
+                self.source_for_local
+                    .insert(rel.to_string_lossy().replace('\\', "/"), url);
+            }
+        }
         // `_register_deep_scan_results`.
         for (url, rel) in outcome.downloaded {
             let Some(full) = normalize_remote_url(&url, Some(&base), &self.start_url) else {
@@ -1950,9 +1964,9 @@ impl MirrorSink {
         let sheet = super::payload::google_fonts_stylesheet(&text, &mut |url| {
             self.download(url, "css", Some(&start))
         });
-        // A sheet with no font face (every request failed) would replace the
-        // viewer's working online loader with nothing.
-        if let Some(sheet) = sheet.filter(|s| s.contains("@font-face")) {
+        // Python writes the `@import` sheet (even when it is empty) whenever
+        // the project has a googleFonts list, then patches the JS loaders.
+        if let Some(sheet) = sheet {
             self.write("css/offline-google-fonts.css", sheet.as_bytes())?;
             super::payload::patch_google_fonts_loaders(&self.root);
         }

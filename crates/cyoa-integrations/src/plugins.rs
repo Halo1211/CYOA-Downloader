@@ -207,6 +207,10 @@ impl PluginRegistry {
             .iter()
             .filter(|p| p.kind == PluginKind::EngineDetector)
         {
+            // Like the scanner loop: cancellation skips the rest.
+            if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                break;
+            }
             match self.call(p, &request) {
                 Ok(reply) => match reply.get("result") {
                     Some(Value::Object(o)) if !o.is_empty() => return Some(o.clone()),

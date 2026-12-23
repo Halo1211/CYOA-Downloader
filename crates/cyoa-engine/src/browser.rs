@@ -451,7 +451,7 @@ impl Live {
     async fn new_page(
         &self,
         agent: &str,
-        cookies: &[(String, String, String)],
+        cookies: &[cyoa_net::cookies::BrowserCookie],
     ) -> Result<Page, String> {
         let page = self
             .browser
@@ -464,9 +464,11 @@ impl Live {
         if !cookies.is_empty() {
             let params = cookies
                 .iter()
-                .map(|(name, value, url)| {
-                    let mut cookie = cdp_net::CookieParam::new(name.clone(), value.clone());
-                    cookie.url = Some(url.clone());
+                .map(|c| {
+                    let mut cookie = cdp_net::CookieParam::new(c.name.clone(), c.value.clone());
+                    cookie.domain = Some(c.domain.clone());
+                    cookie.path = Some(c.path.clone());
+                    cookie.secure = Some(c.secure);
                     cookie
                 })
                 .collect();

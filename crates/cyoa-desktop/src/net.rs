@@ -162,7 +162,8 @@ pub fn update_shared(
 }
 
 /// CYOA Manager registration preferences (Python keys `cyoa_mgr_enabled`,
-/// `cyoa_mgr_db_path`; `None`/missing enabled reads as off).
+/// `cyoa_mgr_db_path`; `None`/missing enabled means "on when a library DB is
+/// found", like Python's `bool(_find_cyoa_manager_db())`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManagerPrefs {
     pub enabled: bool,
@@ -171,17 +172,16 @@ pub struct ManagerPrefs {
 
 impl ManagerPrefs {
     pub fn from_python(map: &serde_json::Map<String, serde_json::Value>) -> Self {
-        Self {
-            enabled: map
-                .get("cyoa_mgr_enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            db_path: map
-                .get("cyoa_mgr_db_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned(),
-        }
+        let db_path = map
+            .get("cyoa_mgr_db_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let enabled = match map.get("cyoa_mgr_enabled").and_then(|v| v.as_bool()) {
+            Some(v) => v,
+            None => cyoa_integrations::cyoa_manager::resolve_db(&db_path).is_some(),
+        };
+        Self { enabled, db_path }
     }
 
     pub fn write_python(&self, map: &mut serde_json::Map<String, serde_json::Value>) {
@@ -301,10 +301,19 @@ mod tests {
 
     #[test]
     fn manager_prefs_python_keys() {
-        // Python default is None (unset): off.
+        // Python default for None (unset): bool(_find_cyoa_manager_db()).
         let map: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"cyoa_mgr_enabled": null, "cyoa_mgr_db_path": ""}"#).unwrap();
-        assert_eq!(ManagerPrefs::from_python(&map), ManagerPrefs::default());
+        let prefs = ManagerPrefs::from_python(&map);
+        assert_eq!(
+            prefs.enabled,
+            cyoa_integrations::cyoa_manager::resolve_db("").is_some()
+        );
+        assert_eq!(prefs.db_path, "");
+        // An explicit false is honoured even when a DB exists.
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"cyoa_mgr_enabled": false, "cyoa_mgr_db_path": ""}"#).unwrap();
+        assert!(!ManagerPrefs::from_python(&map).enabled);
         let prefs = ManagerPrefs {
             enabled: true,
             db_path: "C:/x/library.sqlite3".into(),

@@ -20,6 +20,7 @@ fn looks_like_custom_viewer_html(text: &str) -> bool {
     .any(|(a, b)| lower.contains(a) && lower.contains(b))
 }
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use regex::Regex;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -37,6 +38,20 @@ const FIELDS: &[&str] = &[
     "project_url",
     "game_url",
 ];
+/// Python `_html_candidates`' `["\']field["\']\s*:\s*["\'](https?://[^"\']+)["\']`
+/// scan of inline script text, one per [`FIELDS`] entry.
+static SCRIPT_FIELD_RES: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
+    FIELDS
+        .iter()
+        .map(|f| {
+            Regex::new(&format!(
+                r#"(?i)["']{}["']\s*:\s*["'](https?://[^"']+)["']"#,
+                regex::escape(f)
+            ))
+            .ok()
+        })
+        .collect()
+});
 const TTL: Duration = Duration::from_secs(6 * 3600);
 const MISS_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE: usize = 256;
@@ -429,22 +444,55 @@ impl<'a> CafeResolver<'a> {
         let mut els = Vec::new();
         walk(&doc, &mut els);
         let mut out = Vec::new();
-        for e in els {
-            let value = match e.name.as_str() {
-                "iframe" => e.attr("src").map(|x| (x, "HTML iframe")),
-                "meta" if e.attr("property") == Some("og:url") => {
-                    e.attr("content").map(|x| (x, "og:url"))
+        for e in els.iter().filter(|e| e.name == "iframe") {
+            let v = e.attr("src").unwrap_or("").trim();
+            if !v.is_empty() {
+                out.push((python_urljoin(n, v), "HTML iframe".into()));
+            }
+        }
+        for e in els.iter().filter(|e| e.name == "script") {
+            let text = element_text(e);
+            let ty = e.attr("type").unwrap_or("").to_ascii_lowercase();
+            let id = e.attr("id").unwrap_or("");
+            if ty == "application/json"
+                || ty == "application/ld+json"
+                || id == "__NEXT_DATA__"
+                || id == "__NUXT__"
+            {
+                if let Ok(data) = serde_json::from_str::<Value>(&text) {
+                    let mut cs = Vec::new();
+                    self.candidates_json(&data, 0, &mut cs);
+                    out.extend(cs.into_iter().map(|u| (u, "embedded JSON".into())));
                 }
-                "link" if e.attr("rel").is_some_and(|x| x.contains("canonical")) => {
-                    e.attr("href").map(|x| (x, "canonical"))
+            }
+            for (field, re) in FIELDS.iter().zip(SCRIPT_FIELD_RES.iter()) {
+                let Some(re) = re else { continue };
+                for c in re.captures_iter(&text) {
+                    if let Some(u) = c.get(1) {
+                        out.push((
+                            u.as_str().replace("\\/", "/"),
+                            format!("script field {field}"),
+                        ));
+                    }
                 }
-                _ => None,
-            };
-            if let Some((v, m)) = value {
-                let v = v.trim();
-                if !v.is_empty() {
-                    out.push((python_urljoin(n, v), m.into()))
-                }
+            }
+        }
+        for e in els
+            .iter()
+            .filter(|e| e.name == "meta" && e.attr("property") == Some("og:url"))
+        {
+            let v = e.attr("content").unwrap_or("").trim();
+            if !v.is_empty() {
+                out.push((python_urljoin(n, v), "og:url".into()));
+            }
+        }
+        for e in els
+            .iter()
+            .filter(|e| e.name == "link" && e.attr("rel").is_some_and(|x| x.contains("canonical")))
+        {
+            let v = e.attr("href").unwrap_or("").trim();
+            if !v.is_empty() {
+                out.push((python_urljoin(n, v), "canonical".into()));
             }
         }
         out
@@ -720,6 +768,18 @@ impl<'a> CafeResolver<'a> {
         self.resolve_inner(url)
     }
 }
+/// BeautifulSoup `tag.get_text("", strip=False)`: all descendant text
+/// concatenated with no separator.
+fn element_text(e: &Element) -> String {
+    let mut s = String::new();
+    for n in &e.children {
+        match n {
+            Node::Text(_, t) => s.push_str(t),
+            Node::Element(ch) => s.push_str(&element_text(ch)),
+        }
+    }
+    s
+}
 fn walk<'a>(e: &'a Element, out: &mut Vec<&'a Element>) {
     for n in &e.children {
         if let Node::Element(ch) = n {
@@ -814,6 +874,31 @@ mod tests {
             assert!(CafeResolver::new(&mut fake).resolve(&game).is_err());
             assert!(!fake.requests.contains(&slug));
         }
+    }
+
+    #[test]
+    fn script_embedded_viewer_urls_are_discovered() {
+        clear_caches();
+        let page = "https://creator.cyoa.cafe/page";
+        let viewer = "https://viewer.cyoa.cafe/game/";
+        let mut fake = Fake {
+            site: serde_json::json!({
+                (page): {
+                    "status": 200,
+                    "ct": "text/html",
+                    "text": format!(
+                        "<html><body><script>window.__DATA__ = {{\"iframe_url\": \"{viewer}\"}};</script></body></html>"
+                    ),
+                },
+                (viewer): {
+                    "status": 200,
+                    "ct": "text/html",
+                    "text": "<html><body><div id=\"app\"></div></body></html>",
+                },
+            }),
+            requests: vec![],
+        };
+        assert_eq!(CafeResolver::new(&mut fake).resolve(page).unwrap(), viewer);
     }
 
     #[test]

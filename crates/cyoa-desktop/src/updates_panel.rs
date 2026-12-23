@@ -17,6 +17,7 @@ const PAGE_SIZE: usize = 12;
 enum Msg {
     App(Result<Option<UpdateInfo>, String>),
     History(Vec<HistoryCheck>),
+    HistoryCancelled,
 }
 
 pub struct UpdatesPanel {
@@ -144,6 +145,13 @@ impl UpdatesPanel {
                     summary(&results)
                 };
                 self.results = results;
+            }
+            Ok(Msg::HistoryCancelled) => {
+                self.rx = None;
+                self.history_status = crate::i18n::pick(
+                    "Update check cancelled.".to_owned(),
+                    "Pemeriksaan update dibatalkan.".to_owned(),
+                );
             }
             Err(TryRecvError::Disconnected) => self.rx = None,
             Err(TryRecvError::Empty) => {}
@@ -411,7 +419,7 @@ impl UpdatesPanel {
                                                                 &r.name
                                                             };
                                                             ui.label(
-                                                                theme::bold(
+                                                                theme::bold_raw(
                                                                     name.chars()
                                                                         .take(110)
                                                                         .collect::<String>(),
@@ -553,12 +561,14 @@ impl UpdatesPanel {
                                 done.store(d, Ordering::Relaxed);
                                 repaint.request_repaint();
                             };
-                            Msg::History(
-                                cyoa_engine::updates::batch_check_updates(
-                                    &c, &history, 4, &cancel, &progress,
-                                )
-                                .await,
+                            match cyoa_engine::updates::batch_check_updates(
+                                &c, &history, 4, &cancel, &progress,
                             )
+                            .await
+                            {
+                                Ok(v) => Msg::History(v),
+                                Err(_) => Msg::HistoryCancelled,
+                            }
                         });
                     }
                 }

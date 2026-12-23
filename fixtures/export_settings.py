@@ -25,8 +25,34 @@ DOCS = [
     {"settings": {"archive_strategy": "smart", "language": "id"}},
     {"ai_max_calls_per_download": 10**100},
 ]
+import random  # noqa: E402
+
+_rng = random.Random(20261223)
+_KEYS = ["archive_strategy", "archive_max_pages", "archive_max_depth", "dns", "dns_protocol",
+         "dns_port", "dns_timeout", "proxy", "proxy_mode", "http2_enabled", "theme_mode",
+         "language", "ai_enabled", "ai_temperature", "ai_max_calls_per_download",
+         "cyoa_mgr_enabled", "cyoa_mgr_db_path", "serve_enabled", "cheat_enabled",
+         "image_cache_max_mb", "offline_viewer_json_enabled", "offline_viewer_preferred_id",
+         "flaresolverr_timeout", "cloudflare_mode", "archive_strategy_extra", "_meta",
+         "unknown_key", "_section_02_fuzz", "discord_enabled", "itch_enabled"]
+_VALUES = ["classic", "smart", "auto", "browser", "AUTO", " AUTO ", 0, 1, -1, 5, 999999,
+           -999, 1.5, 6.8, True, False, None, "", " ", "yes", "no", "ON", "off", "id", "FR",
+           "Light", "dark", "SYSTEM", "NaN", "Infinity", "1_0", "1.5", [1], {"a": 1},
+           {"nested": [True, None]}, "x" * 300, "../../etc", "C:\\x\\y", "é😀", 10 ** 30,
+           "http://localhost:8080", "localhost,127.0.0.1", "udp", "tcp", "system"]
+FUZZ_DOCS = []
+for _ in range(60):
+    doc = {}
+    for _ in range(_rng.randint(1, 8)):
+        doc[_rng.choice(_KEYS)] = _rng.choice(_VALUES)
+    if _rng.random() < 0.15:
+        doc = {"settings": doc}
+    FUZZ_DOCS.append(doc)
+
+# The first 30 cases keep their fixed order (named tests map to indices).
 INPUTS = [json.dumps(x, ensure_ascii=False) for x in DOCS]
 INPUTS += ["[]", "null", "{broken", "1", "\ufeff{" + '"theme_mode":"Light"}']
+INPUTS += [json.dumps(x, ensure_ascii=False) for x in FUZZ_DOCS]
 
 class MissingKeyring:
     def get_password(self, *_args):

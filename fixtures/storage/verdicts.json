@@ -42,5 +42,15 @@
     "result": "error",
     "class": "ValueError",
     "message_prefix": "Archive contains too many members: 10001 > 10000"
+  },
+  "duplicate_dir.zip": {
+    "result": "error",
+    "class": "ValueError",
+    "message_prefix": "Archive contains duplicate paths: dir/"
+  },
+  "unsafe_before_symlink.zip": {
+    "result": "error",
+    "class": "ValueError",
+    "message_prefix": "Unsafe archive path rejected: './a'"
   }
 }

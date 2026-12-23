@@ -702,7 +702,7 @@ pub fn runtime_report_net(
     (all.join("\n"), counts)
 }
 
-/// GET https://www.google.com/generate_204 (8 s), on a private runtime.
+/// GET <https://www.google.com/generate_204> (8 s), on a private runtime.
 fn internet_probe(net: &DiagNet) -> Result<u16, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

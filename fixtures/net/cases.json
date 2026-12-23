@@ -171,6 +171,26 @@
     {
       "host": "3fff::1",
       "internal": true
+    },
+    {
+      "host": "127.0.0.1.",
+      "internal": true
+    },
+    {
+      "host": "10.0.0.1.",
+      "internal": true
+    },
+    {
+      "host": "::1.",
+      "internal": true
+    },
+    {
+      "host": "[::1]",
+      "internal": true
+    },
+    {
+      "host": "[::1].",
+      "internal": true
     }
   ],
   "ssrf": [

@@ -274,7 +274,7 @@ pub async fn batch_check_updates(
     max_workers: usize,
     cancel: &CancellationToken,
     progress: &(dyn Fn(usize, usize) + Sync),
-) -> Vec<HistoryCheck> {
+) -> Result<Vec<HistoryCheck>, crate::run::RunError> {
     let entries = checkable_entries(history);
     let total = entries.len();
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(max_workers.clamp(1, 32)));
@@ -289,15 +289,17 @@ pub async fn batch_check_updates(
     let mut out = Vec::new();
     while let Some(joined) = set.join_next().await {
         if cancel.is_cancelled() {
+            // Python `check_cancelled()` raises: a partial check must not be
+            // presented as a completed one.
             set.abort_all();
-            break;
+            return Err(crate::run::RunError::Cancelled);
         }
         if let Ok(r) = joined {
             out.push(r);
             progress(out.len(), total);
         }
     }
-    out
+    Ok(out)
 }
 
 async fn probe_entry(

@@ -23,8 +23,8 @@ mod tests {
     use super::app_version;
 
     #[test]
-    fn version_matches_python_reference() {
-        assert_eq!(app_version(), "1.1.9");
+    fn version_matches_release() {
+        assert_eq!(app_version(), "1.1.10");
     }
 }
 

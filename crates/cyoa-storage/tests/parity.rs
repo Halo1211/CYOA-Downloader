@@ -16,18 +16,13 @@ fn archive_verdicts_match_python_export() {
     let verdicts: Value =
         serde_json::from_slice(&fs::read(fixture("verdicts.json")).expect("fixtures generated"))
             .expect("valid verdicts");
-    let cases = [
-        "normal.zip",
-        "traversal.zip",
-        "absolute.zip",
-        "drive.zip",
-        "device.zip",
-        "case_duplicate.zip",
-        "symlink.zip",
-        "ratio_bomb.zip",
-        "too_many.zip",
-    ];
-    for name in cases {
+    let cases: Vec<String> = verdicts
+        .as_object()
+        .expect("verdicts object")
+        .keys()
+        .cloned()
+        .collect();
+    for name in &cases {
         let expected = &verdicts[name];
         let result = validate_zip_path(fixture("zips").join(name), ArchiveLimits::default());
         match expected["result"].as_str().expect("result") {

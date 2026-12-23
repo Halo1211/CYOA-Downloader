@@ -120,7 +120,7 @@ for name, (site, inputs) in SCENARIOS.items():
         results.append({"url": url, "requests": list(log), **value})
     out.append({"name": name, "site": site, "results": results})
 
-target = ROOT / "rust" / "fixtures" / "cafe.json"
+target = ROOT / "fixtures" / "cafe.json"
 target.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", target)
 for s in out:

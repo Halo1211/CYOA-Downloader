@@ -654,6 +654,22 @@
   {
    "in": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
    "out": null
+  },
+  {
+   "in": "http://[2002:7f00:1::]/x.json",
+   "out": null
+  },
+  {
+   "in": "http://[2001::1]/x.json",
+   "out": null
+  },
+  {
+   "in": "http://100.64.0.1/x.json",
+   "out": "http://100.64.0.1/x.json"
+  },
+  {
+   "in": "http://[fec0::1]/x.json",
+   "out": "http://[fec0::1]/x.json"
   }
  ],
  "int_setting": [
@@ -741,7 +757,7 @@
   },
   {
    "setting": 0,
-   "max_calls": 0
+   "max_calls": 3
   },
   {
    "setting": 2,

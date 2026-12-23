@@ -181,9 +181,16 @@ pub fn retry_audio_groups(
 ) -> (usize, usize) {
     let (mut downloaded, mut patched) = (0, 0);
     for (folder, group) in groups {
+        if cancel.is_cancelled() {
+            break;
+        }
         let urls: Vec<String> = group.urls.iter().cloned().collect();
         let result = download_youtube_audio(&urls, folder, folder, "", cfg, ytdlp, cancel);
         downloaded += result.len();
+        // Python re-raises DownloadCancelledError before patching or writing.
+        if cancel.is_cancelled() {
+            break;
+        }
         for (path, snapshot) in &group.projects {
             // yt-dlp can run for minutes: patch the file as it is now, not the
             // grouping-time snapshot, so edits made meanwhile survive.
@@ -249,5 +256,55 @@ mod tests {
         );
         assert!(groups[&b].projects.is_empty());
         assert!(skipped_audio_entries(&t.path().join("none")).is_none());
+    }
+
+    struct CancelOnSecondRun {
+        cancel: CancellationToken,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl YtDlp for CancelOnSecondRun {
+        fn available(&self) -> bool {
+            true
+        }
+        fn run(&self, a: &crate::audio::YtAttempt, _: &CancellationToken) -> Result<(), String> {
+            let p = PathBuf::from(a.outtmpl.to_string_lossy().replace("%(ext)s", "mp3"));
+            fs::write(p, "ID3fake").map_err(|e| e.to_string())?;
+            // First URL succeeds; cancelling on the second leaves a partial
+            // result that must not be written back.
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                self.cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancel_during_retry_does_not_patch_projects() {
+        let t = tempfile::tempdir().unwrap();
+        let project = t.path().join("My.json");
+        let first = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let second = "https://www.youtube.com/watch?v=AAAAAAAAAAA";
+        let original = format!(r#"{{"a":"{first}","b":"{second}"}}"#);
+        fs::write(&project, &original).unwrap();
+        let cancel = CancellationToken::new();
+        let fake = CancelOnSecondRun {
+            cancel: cancel.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut group = AudioGroup::default();
+        group.urls.insert(first.to_owned());
+        group.urls.insert(second.to_owned());
+        group.projects.insert(project.clone(), original.clone());
+        let groups = BTreeMap::from([(t.path().to_path_buf(), group)]);
+        let cfg = AudioConfig {
+            enabled: true,
+            ..AudioConfig::default()
+        };
+        let (downloaded, patched) = retry_audio_groups(&groups, &cfg, &fake, &cancel);
+        assert!(cancel.is_cancelled());
+        assert_eq!(downloaded, 1);
+        assert_eq!(patched, 0);
+        assert_eq!(fs::read_to_string(&project).unwrap(), original);
     }
 }

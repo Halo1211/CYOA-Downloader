@@ -11,20 +11,46 @@ struct Parsed {
     scheme: String,
     netloc: String,
     host: String,
-    port: Option<u16>,
+    /// Raw port text, validated lazily by [`Parsed::port`] like
+    /// `urllib.parse`'s `.port` property.
+    port: Option<String>,
     path: String,
     params: String,
     query: String,
     fragment: String,
 }
+impl Parsed {
+    /// Python `urlparse(...).port`: empty is None, non-digit or out-of-range
+    /// raises ValueError.
+    fn port(&self) -> Result<Option<u16>, UrlError> {
+        let Some(raw) = &self.port else {
+            return Ok(None);
+        };
+        if !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(UrlError::ValueError);
+        }
+        let n: u32 = raw.parse().map_err(|_| UrlError::ValueError)?;
+        u16::try_from(n).map(Some).map_err(|_| UrlError::ValueError)
+    }
+}
 fn parse(s: &str) -> Result<Parsed, UrlError> {
+    // Python `urlsplit`: lstrip C0 controls/space, remove \t\r\n everywhere.
+    let s = s.trim_start_matches(|c: char| c <= '\u{20}');
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let s = cleaned.as_str();
     let mut p = Parsed::default();
     let mut rest = s;
-    if let Some(i) = s
-        .find(':')
-        .filter(|i| !s[..*i].contains('/') && !s[..*i].contains('?') && !s[..*i].contains('#'))
+    if let Some(i) = s.find(':')
+        && i > 0
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s[..i]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
-        p.scheme = s[..i].to_lowercase();
+        p.scheme = s[..i].to_ascii_lowercase();
         rest = &s[i + 1..];
     }
     if rest.starts_with("//") {
@@ -32,25 +58,34 @@ fn parse(s: &str) -> Result<Parsed, UrlError> {
         let n = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         p.netloc = rest[..n].to_owned();
         rest = &rest[n..];
-        let auth = p.netloc.rsplit('@').next().unwrap_or("");
-        let (h, pt) = if auth.starts_with('[') {
-            let e = auth.find(']').ok_or(UrlError::ValueError)?;
-            (&auth[1..e], auth.get(e + 1..).unwrap_or(""))
+        let netloc = p.netloc.as_str();
+        // urlsplit's bracket checks.
+        if (netloc.contains('[') && !netloc.contains(']'))
+            || (netloc.contains(']') && !netloc.contains('['))
+        {
+            return Err(UrlError::ValueError);
+        }
+        if let (Some(open), Some(close)) = (netloc.find('['), netloc.find(']'))
+            && open < close
+            && netloc[open + 1..close]
+                .parse::<std::net::Ipv6Addr>()
+                .is_err()
+        {
+            return Err(UrlError::ValueError);
+        }
+        // `hostname` / `_hostinfo`: drop the last userinfo '@', then the host
+        // ends at the first ':' (or the closing IPv6 bracket).
+        let auth = netloc.rsplit('@').next().unwrap_or("");
+        let (h, pt) = if let Some(bracketed) = auth.strip_prefix('[') {
+            match bracketed.split_once(']') {
+                Some((h, after)) => (h, after.split_once(':').map_or("", |(_, p)| p)),
+                None => (auth, ""),
+            }
         } else {
-            auth.rsplit_once(':')
-                .filter(|(h, _)| !h.contains(':'))
-                .map(|(h, pt)| (h, &auth[auth.len() - pt.len() - 1..]))
-                .unwrap_or((auth, ""))
+            auth.split_once(':').map_or((auth, ""), |(h, p)| (h, p))
         };
         p.host = h.to_lowercase();
-        if !pt.is_empty() {
-            let n = pt
-                .strip_prefix(':')
-                .ok_or(UrlError::ValueError)?
-                .parse::<u16>()
-                .map_err(|_| UrlError::ValueError)?;
-            p.port = Some(n);
-        }
+        p.port = (!pt.is_empty()).then(|| pt.to_owned());
     }
     let (without_frag, frag) = rest.split_once('#').unwrap_or((rest, ""));
     p.fragment = frag.to_owned();
@@ -93,16 +128,26 @@ fn urlunparse(p: &Parsed) -> String {
 }
 fn resolve_path(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
+    // RFC 3986 dot-segment removal keeps a trailing empty segment when the
+    // path ends in `.` or `..` (`/a/b/..` -> `/a/`), like Python's urljoin.
+    let mut trailing = false;
     for x in path.split('/') {
         match x {
-            "." => {}
+            "." => trailing = true,
             ".." => {
                 if out.len() > 1 {
                     out.pop();
                 }
+                trailing = true;
             }
-            _ => out.push(x),
+            _ => {
+                out.push(x);
+                trailing = false;
+            }
         }
+    }
+    if trailing {
+        out.push("");
     }
     let v = out.join("/");
     if v.is_empty() { "/".into() } else { v }
@@ -125,16 +170,17 @@ pub fn canonicalize_url(input: &str) -> Result<String, UrlError> {
     if p.scheme != "http" && p.scheme != "https" {
         return Err(UrlError::ValueError);
     }
+    let port = p.port()?;
+    p.host = p.host.trim_end_matches('.').to_owned();
     if p.host.is_empty() {
         return Err(UrlError::ValueError);
     }
-    p.host = p.host.trim_end_matches('.').to_owned();
     if p.host.contains(':') {
         p.netloc = format!("[{}]", p.host)
     } else {
         p.netloc = p.host.clone()
     }
-    if let Some(port) = p.port
+    if let Some(port) = port
         && !((p.scheme == "http" && port == 80) || (p.scheme == "https" && port == 443))
     {
         p.netloc.push_str(&format!(":{port}"));
@@ -157,7 +203,7 @@ pub fn is_probable_url(v: &str) -> bool {
 pub fn same_origin(a: &str, b: &str) -> bool {
     fn key(s: &str) -> Option<(String, String, Option<u16>)> {
         let p = parse(s).ok()?;
-        let port = p.port.or(match p.scheme.as_str() {
+        let port = p.port().ok()?.or(match p.scheme.as_str() {
             "http" => Some(80),
             "https" => Some(443),
             _ => None,
@@ -197,6 +243,8 @@ pub fn truncate_display_url(url: &str, max: usize) -> String {
     if max < 12 || url.chars().count() <= max {
         return url.to_owned();
     }
+    // Python: prefix is netloc+path when there is a netloc, else the whole
+    // text; the query is appended as a suffix (again, when netloc is empty).
     let shown = match parse(url) {
         Ok(p) if !p.netloc.is_empty() => format!(
             "{}{}{}",
@@ -208,7 +256,15 @@ pub fn truncate_display_url(url: &str, max: usize) -> String {
                 format!("?{}", p.query)
             }
         ),
-        _ => url.to_owned(),
+        Ok(p) => {
+            let mut s = url.to_owned();
+            if !p.query.is_empty() {
+                s.push('?');
+                s.push_str(&p.query);
+            }
+            s
+        }
+        Err(_) => url.to_owned(),
     };
     if shown.chars().count() <= max {
         return shown;
@@ -236,8 +292,9 @@ pub fn candidate_urls(base: &str, value: &str, kind: &str) -> Vec<String> {
     let explicit = v.starts_with("http://") || v.starts_with("https://") || v.starts_with("//");
     let host_like = v.contains('/') && v.split('/').next().unwrap_or("").contains('.');
     if explicit || host_like {
+        // Python: `urljoin(base_url, value) if value.startswith("//") else value`.
         let absolute = if v.starts_with("//") {
-            format!("https:{v}")
+            join(base, v)
         } else {
             v.to_owned()
         };
@@ -279,26 +336,78 @@ fn quote_path(value: &str) -> String {
     }
     out
 }
-fn join(base: &str, rel: &str) -> String {
-    if rel == "https://" {
-        return canonicalize_url(base).unwrap_or_else(|_| base.to_owned());
+/// CPython 3.12 `urllib.parse.urljoin` (on [`parse`]'s pieces).
+fn join(base: &str, reference: &str) -> String {
+    if base.is_empty() {
+        return reference.to_owned();
     }
-    let mut p =
-        parse(&canonicalize_url(base).unwrap_or_else(|_| base.to_owned())).unwrap_or_default();
-    let path = if rel.starts_with('/') {
-        rel.to_owned()
-    } else {
-        format!(
-            "{}/{}",
-            p.path.rsplit_once('/').map(|(a, _)| a).unwrap_or(""),
-            rel
-        )
+    if reference.is_empty() {
+        return base.to_owned();
+    }
+    let (Ok(b), Ok(mut r)) = (parse(base), parse(reference)) else {
+        return reference.to_owned();
     };
-    let path = path.replace("//", "/");
-    p.path = resolve_path(&path);
-    p.query.clear();
-    p.fragment.clear();
-    urlunparse(&p)
+    if !r.scheme.is_empty() && !r.scheme.eq_ignore_ascii_case(&b.scheme) {
+        return reference.to_owned();
+    }
+    r.scheme = b.scheme.clone();
+    if !r.netloc.is_empty() {
+        return urlunparse(&r);
+    }
+    r.netloc = b.netloc.clone();
+    if r.path.is_empty() {
+        r.path = b.path.clone();
+        if r.query.is_empty() {
+            r.query = b.query.clone();
+        }
+        return urlunparse(&r);
+    }
+    let path = {
+        let mut base_parts: Vec<&str> = b.path.split('/').collect();
+        if base_parts.last() != Some(&"") {
+            base_parts.pop();
+        }
+        let segments: Vec<&str> = if r.path.starts_with('/') {
+            r.path.split('/').collect()
+        } else {
+            let mut v = base_parts;
+            v.extend(r.path.split('/'));
+            if v.len() >= 2 {
+                let last = v.len() - 1;
+                let mid: Vec<&str> = v[1..last]
+                    .iter()
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut filtered = vec![v[0]];
+                filtered.extend(mid);
+                filtered.push(v[last]);
+                v = filtered;
+            }
+            v
+        };
+        let mut resolved: Vec<&str> = Vec::new();
+        for seg in &segments {
+            match *seg {
+                ".." => {
+                    resolved.pop();
+                }
+                "." => {}
+                s => resolved.push(s),
+            }
+        }
+        if matches!(segments.last(), Some(&".") | Some(&"..")) {
+            resolved.push("");
+        }
+        let joined = resolved.join("/");
+        if joined.is_empty() {
+            "/".to_owned()
+        } else {
+            joined
+        }
+    };
+    r.path = path;
+    urlunparse(&r)
 }
 /// Python counterpart for filesystem-safe CYOAP path mapping.
 pub fn cyoap_local_path(root: &str, remote: &str) -> Result<std::path::PathBuf, PathError> {

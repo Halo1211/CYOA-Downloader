@@ -826,6 +826,15 @@
    "rows": [],
    "pointTypes": [],
    "styling": []
+  },
+  "empty_version_falls_back": {
+   "version": [],
+   "app": {
+    "version": "2.0",
+    "rows": [],
+    "pointTypes": [],
+    "styling": {}
+   }
   }
  },
  "project_family": {
@@ -838,7 +847,8 @@
   "legacy": "icc_plus_legacy",
   "original": "icc_original",
   "missing": "",
-  "styling_list": ""
+  "styling_list": "",
+  "empty_version_falls_back": "icc_plus2"
  },
  "htmls": {
   "empty": "",
@@ -974,6 +984,14 @@
   [
    "con.html",
    ""
+  ],
+  [
+   "a%2Fb",
+   "a/b"
+  ],
+  [
+   "caf%C3%A9/index.html",
+   "café/index.html"
   ]
  ],
  "selections": [

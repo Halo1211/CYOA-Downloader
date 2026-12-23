@@ -60,7 +60,7 @@ for sources in CASES:
     joined = sorted(_infer_generated_entry_images({str(i): s for i, s in enumerate(sources)}))
     out.append({"sources": sources, "steps": steps, "joined": joined})
 
-target = ROOT / "rust" / "fixtures" / "entry_images.json"
+target = ROOT / "fixtures" / "entry_images.json"
 target.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", target)
 for c in out:

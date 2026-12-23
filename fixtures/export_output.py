@@ -20,6 +20,9 @@ urls = [
     "https://x.y.github.io/cyoa/", "https://foo.blogspot.com/", "https://www.example.com/",
     "https://www.sub.example.com/", "https://[::1]:8080/", "https://example.notatld/",
     "https://a.b.notatld/", "https://user:pw@sub.example.com/", "https://sub.example.com./", "https://example.co.uk/v1/", "http://127.0.0.1/v1/", "https://example.notatld/v1/", "https://a.github.io/v2/", "https://example.com:8080/v1/",
+    # Regression (differential fuzz): urlsplit removes \t\r\n from the URL.
+    "file:///a\tb/trailing./a%2Fb/a;b=c?a=b#c",
+    "HTTP://[::1]:80/project.json/a:b*c/a\tb#f",
 ]
 comps = ["hello%20world", "CON.txt", "a%2Fb", "con", "nul.json", "COM1", "lpt9.x", "a<b>c",
          "  spaced  ", "trailing.", "trailing ", "%E2%9C%93", "%ZZ", "", "x" * 300, "a/b\c",

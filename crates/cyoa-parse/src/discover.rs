@@ -252,18 +252,9 @@ pub fn find_script_sources(
                     && !blocked(&src)
                 {
                     if let Some(content) = fetch(&src) {
+                        // Python appends only the fetched loader source. The
+                        // inline text is kept when the fetch fails (below).
                         results.push((src, content, None));
-                        // The inline loader may also carry the project payload.
-                        if script.value().attr("src").is_none() {
-                            let inline: String = script.text().collect();
-                            if !inline.trim().is_empty() {
-                                results.push((
-                                    format!("inline_script_{}", index + 1),
-                                    inline,
-                                    None,
-                                ));
-                            }
-                        }
                         continue;
                     }
                     failed_loader = Some(src);

@@ -63,6 +63,15 @@ settings.json
 .env
 .env.*
 !.env.example
+cookies.txt
+*cookies*.txt
+*.sqlite3
+*.sqlite3-*
+*.db
+*.pem
+*.key
+*.pfx
+*.p12
 
 # OS and editor files
 .DS_Store

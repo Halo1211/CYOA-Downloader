@@ -205,6 +205,15 @@ pub fn defaults() -> Settings {
     serde_json::from_str(DEFAULTS).unwrap_or_default()
 }
 
+/// Allowed numeric range of a bounded integer setting (the schema is the
+/// single source of truth for UI validation).
+pub fn setting_range(key: &str) -> Option<(i64, i64)> {
+    RANGES
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, lo, hi)| (*lo, *hi))
+}
+
 fn clean_key(key: &str) -> bool {
     key != "_meta"
         && !key.starts_with("_section_")
@@ -546,8 +555,21 @@ impl SettingsStore {
         migrate_legacy_json(&mut migrated, backend)?;
         self.baseline.set(self.values.clone());
         if migrated != self.values {
-            self.write_values(&migrated)?;
-            self.values = migrated;
+            // The read above was unlocked and migration can be slow (keyring):
+            // re-read under the write lock and apply only the migration's
+            // changes, so a concurrent save is not overwritten.
+            let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
+            let disk = match read(&self.path) {
+                Ok(Some(values)) => values,
+                Ok(None) => Settings::new(),
+                Err(_) => self.values.clone(),
+            };
+            let mut merged = merge_changes(&disk, &self.values, &migrated);
+            merged = normalize_loaded_settings(&merged, false);
+            migrate_legacy_json(&mut merged, backend)?;
+            self.write_locked(&merged)?;
+            self.baseline.set(merged.clone());
+            self.values = merged;
         }
         Ok(&self.values)
     }
@@ -568,11 +590,6 @@ impl SettingsStore {
         let mut values = normalize_loaded_settings(&ours, false);
         migrate_legacy_json(&mut values, backend)?;
         self.write_locked(&values)
-    }
-
-    fn write_values(&self, values: &Settings) -> Result<(), SettingsError> {
-        let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
-        self.write_locked(values)
     }
 
     fn write_locked(&self, values: &Settings) -> Result<(), SettingsError> {

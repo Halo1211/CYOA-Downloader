@@ -19,6 +19,11 @@ texts = [
     "{\"rows\": [], // comment }\n \"image\": \"a}b\" }", "x" * 50 + "\"rows\": [{\"image\":\"1\",\"title\":\"t\"}]" + "y" * 50,
     "{'rows': [1,2], 'backpack': [], \"title\": \"Q\"}", "prefix {\"title\": \"no\"} suffix", "日本語 " + proj_json,
     "{\"rows\":[],\"image\":\"x\",\"big\":12345678901234567890,\"f\":1e400}",
+    "app({defaultRowTitle: f(), defaultChoiceTitle: g(), name: h(), title: i()})",
+    "const ICONS = {IMAGE: f(), ROWS: g(), BACKPACK: h(), GROUPS: i()}",
+    # The lookbehind can fail at a quote and succeed one character later,
+    # like Python's regex engine (meta:0'objects -> objects matches).
+    "x 0'objects :1 other:2 image:z",
 ]
 cases = []
 for t in texts:

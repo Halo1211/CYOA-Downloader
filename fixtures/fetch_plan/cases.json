@@ -96,6 +96,31 @@
    "url": "mailto:x@y"
   },
   {
+   "base": "https://example.test/game/",
+   "path": "img//../x.png",
+   "url": "https://example.test/game/x.png"
+  },
+  {
+   "base": "https://example.test/game/",
+   "path": "a//../b.png",
+   "url": "https://example.test/game/b.png"
+  },
+  {
+   "base": "https://example.test/game/",
+   "path": "?",
+   "url": "https://example.test/game/"
+  },
+  {
+   "base": "https://example.test/game/",
+   "path": "#",
+   "url": "https://example.test/game/"
+  },
+  {
+   "base": "https://example.test/game/",
+   "path": "//cdn.test/a/../b.png",
+   "url": "https://cdn.test/a/../b.png"
+  },
+  {
    "base": "https://example.test/game/index.html",
    "path": "img/a.png",
    "url": "https://example.test/game/index.html/img/a.png"
@@ -189,6 +214,31 @@
    "base": "https://example.test/game/index.html",
    "path": "mailto:x@y",
    "url": "mailto:x@y"
+  },
+  {
+   "base": "https://example.test/game/index.html",
+   "path": "img//../x.png",
+   "url": "https://example.test/game/index.html/x.png"
+  },
+  {
+   "base": "https://example.test/game/index.html",
+   "path": "a//../b.png",
+   "url": "https://example.test/game/index.html/b.png"
+  },
+  {
+   "base": "https://example.test/game/index.html",
+   "path": "?",
+   "url": "https://example.test/game/index.html/"
+  },
+  {
+   "base": "https://example.test/game/index.html",
+   "path": "#",
+   "url": "https://example.test/game/index.html/"
+  },
+  {
+   "base": "https://example.test/game/index.html",
+   "path": "//cdn.test/a/../b.png",
+   "url": "https://cdn.test/a/../b.png"
   },
   {
    "base": "https://example.test",
@@ -286,6 +336,31 @@
    "url": "mailto:x@y"
   },
   {
+   "base": "https://example.test",
+   "path": "img//../x.png",
+   "url": "https://example.test/x.png"
+  },
+  {
+   "base": "https://example.test",
+   "path": "a//../b.png",
+   "url": "https://example.test/b.png"
+  },
+  {
+   "base": "https://example.test",
+   "path": "?",
+   "url": "https://example.test/"
+  },
+  {
+   "base": "https://example.test",
+   "path": "#",
+   "url": "https://example.test/"
+  },
+  {
+   "base": "https://example.test",
+   "path": "//cdn.test/a/../b.png",
+   "url": "https://cdn.test/a/../b.png"
+  },
+  {
    "base": "http://127.0.0.1:8000/a/b/",
    "path": "img/a.png",
    "url": "http://127.0.0.1:8000/a/b/img/a.png"
@@ -381,6 +456,31 @@
    "url": "mailto:x@y"
   },
   {
+   "base": "http://127.0.0.1:8000/a/b/",
+   "path": "img//../x.png",
+   "url": "http://127.0.0.1:8000/a/b/x.png"
+  },
+  {
+   "base": "http://127.0.0.1:8000/a/b/",
+   "path": "a//../b.png",
+   "url": "http://127.0.0.1:8000/a/b/b.png"
+  },
+  {
+   "base": "http://127.0.0.1:8000/a/b/",
+   "path": "?",
+   "url": "http://127.0.0.1:8000/a/b/"
+  },
+  {
+   "base": "http://127.0.0.1:8000/a/b/",
+   "path": "#",
+   "url": "http://127.0.0.1:8000/a/b/"
+  },
+  {
+   "base": "http://127.0.0.1:8000/a/b/",
+   "path": "//cdn.test/a/../b.png",
+   "url": "http://cdn.test/a/../b.png"
+  },
+  {
    "base": "https://h.test/a/b?q=1#f",
    "path": "img/a.png",
    "url": "https://h.test/a/img/a.png"
@@ -474,6 +574,31 @@
    "base": "https://h.test/a/b?q=1#f",
    "path": "mailto:x@y",
    "url": "mailto:x@y"
+  },
+  {
+   "base": "https://h.test/a/b?q=1#f",
+   "path": "img//../x.png",
+   "url": "https://h.test/a/x.png"
+  },
+  {
+   "base": "https://h.test/a/b?q=1#f",
+   "path": "a//../b.png",
+   "url": "https://h.test/a/b.png"
+  },
+  {
+   "base": "https://h.test/a/b?q=1#f",
+   "path": "?",
+   "url": "https://h.test/a/b?q=1"
+  },
+  {
+   "base": "https://h.test/a/b?q=1#f",
+   "path": "#",
+   "url": "https://h.test/a/b?q=1"
+  },
+  {
+   "base": "https://h.test/a/b?q=1#f",
+   "path": "//cdn.test/a/../b.png",
+   "url": "https://cdn.test/a/../b.png"
   }
  ],
  "ssrf": [
@@ -503,6 +628,16 @@
    "block": true
   },
   {
+   "asset": "http://127.0.0.1:8000/x.png",
+   "base": "http://127.0.0.1:/",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:8000/x.png",
+   "base": "http://127.0.0.1:80/",
+   "block": true
+  },
+  {
    "asset": "http://127.0.0.1/x.png",
    "base": "http://127.0.0.1:8000/",
    "block": true
@@ -525,6 +660,16 @@
   {
    "asset": "http://127.0.0.1/x.png",
    "base": "HTTP://127.0.0.1/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1/x.png",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1/x.png",
+   "base": "http://127.0.0.1:80/",
    "block": false
   },
   {
@@ -553,6 +698,16 @@
    "block": false
   },
   {
+   "asset": "http://127.0.0.1:80/x",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:80/x",
+   "base": "http://127.0.0.1:80/",
+   "block": false
+  },
+  {
    "asset": "https://LOCALHOST/x",
    "base": "http://127.0.0.1:8000/",
    "block": true
@@ -575,6 +730,16 @@
   {
    "asset": "https://LOCALHOST/x",
    "base": "HTTP://127.0.0.1/",
+   "block": true
+  },
+  {
+   "asset": "https://LOCALHOST/x",
+   "base": "http://127.0.0.1:/",
+   "block": true
+  },
+  {
+   "asset": "https://LOCALHOST/x",
+   "base": "http://127.0.0.1:80/",
    "block": true
   },
   {
@@ -603,6 +768,16 @@
    "block": true
   },
   {
+   "asset": "http://169.254.169.254/meta",
+   "base": "http://127.0.0.1:/",
+   "block": true
+  },
+  {
+   "asset": "http://169.254.169.254/meta",
+   "base": "http://127.0.0.1:80/",
+   "block": true
+  },
+  {
    "asset": "https://public.test/x",
    "base": "http://127.0.0.1:8000/",
    "block": false
@@ -625,6 +800,16 @@
   {
    "asset": "https://public.test/x",
    "base": "HTTP://127.0.0.1/",
+   "block": false
+  },
+  {
+   "asset": "https://public.test/x",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "https://public.test/x",
+   "base": "http://127.0.0.1:80/",
    "block": false
   },
   {
@@ -653,6 +838,16 @@
    "block": false
   },
   {
+   "asset": "ftp://127.0.0.1/x",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "ftp://127.0.0.1/x",
+   "base": "http://127.0.0.1:80/",
+   "block": false
+  },
+  {
    "asset": "http://[::1]:8000/x",
    "base": "http://127.0.0.1:8000/",
    "block": true
@@ -678,6 +873,16 @@
    "block": true
   },
   {
+   "asset": "http://[::1]:8000/x",
+   "base": "http://127.0.0.1:/",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:8000/x",
+   "base": "http://127.0.0.1:80/",
+   "block": true
+  },
+  {
    "asset": "http://10.0.0.5:443/x",
    "base": "http://127.0.0.1:8000/",
    "block": true
@@ -703,6 +908,16 @@
    "block": true
   },
   {
+   "asset": "http://10.0.0.5:443/x",
+   "base": "http://127.0.0.1:/",
+   "block": true
+  },
+  {
+   "asset": "http://10.0.0.5:443/x",
+   "base": "http://127.0.0.1:80/",
+   "block": true
+  },
+  {
    "asset": "https:///nohost",
    "base": "http://127.0.0.1:8000/",
    "block": false
@@ -725,6 +940,121 @@
   {
    "asset": "https:///nohost",
    "base": "HTTP://127.0.0.1/",
+   "block": false
+  },
+  {
+   "asset": "https:///nohost",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "https:///nohost",
+   "base": "http://127.0.0.1:80/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "http://127.0.0.1:8000/",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "http://localhost/",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "https://localhost:443/g",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "HTTP://127.0.0.1/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:/x",
+   "base": "http://127.0.0.1:80/",
+   "block": false
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "http://127.0.0.1:8000/",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "http://localhost/",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "https://localhost:443/g",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "HTTP://127.0.0.1/",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "http://127.0.0.1:/",
+   "block": true
+  },
+  {
+   "asset": "http://[::1]:/x",
+   "base": "http://127.0.0.1:80/",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "http://127.0.0.1:8000/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "http://localhost/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "https://localhost:443/g",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "",
+   "block": true
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "HTTP://127.0.0.1/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "http://127.0.0.1:/",
+   "block": false
+  },
+  {
+   "asset": "http://127.0.0.1:8080:90/x",
+   "base": "http://127.0.0.1:80/",
    "block": false
   }
  ],

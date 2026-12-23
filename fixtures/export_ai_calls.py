@@ -104,6 +104,6 @@ for provider, replies in REPLIES.items():
                             "reply": {"status": status, "body": payload},
                             "requests": rec.calls, "result": result})
 
-path = ROOT / "rust" / "fixtures" / "ai_calls.json"
+path = ROOT / "fixtures" / "ai_calls.json"
 path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", path, len(out), "cases")

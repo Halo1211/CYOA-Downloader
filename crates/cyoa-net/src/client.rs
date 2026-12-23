@@ -253,7 +253,7 @@ impl Resolve for PolicyResolver {
 pub struct FetchClient {
     http: reqwest::Client,
     cfg: ClientConfig,
-    jar: Arc<reqwest::cookie::Jar>,
+    jar: Arc<crate::cookies::SessionJar>,
     /// Solved FlareSolverr user agents, per origin (scheme://host:port).
     user_agent: Arc<std::sync::RwLock<std::collections::HashMap<String, HeaderValue>>>,
     cloudscraper_logged: Arc<std::sync::atomic::AtomicBool>,
@@ -364,7 +364,7 @@ impl FetchResponse {
 
 impl FetchClient {
     pub fn new(cfg: ClientConfig) -> Result<Self, E> {
-        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let jar = Arc::new(crate::cookies::SessionJar::default());
         Ok(Self {
             http: Self::build_http(&cfg, &jar, None)?,
             cfg,
@@ -461,7 +461,7 @@ impl FetchClient {
     /// host-level origin exemption cannot judge).
     fn build_http(
         cfg: &ClientConfig,
-        jar: &Arc<reqwest::cookie::Jar>,
+        jar: &Arc<crate::cookies::SessionJar>,
         pin: Option<(&str, &[SocketAddr])>,
     ) -> Result<reqwest::Client, E> {
         // Rebuild with an explicit jar so solved cookies can be installed.
@@ -518,9 +518,11 @@ impl FetchClient {
 
     /// Python `_browser_session_state(urls)`: the solved (FlareSolverr) user
     /// agent of the first matching origin ("" when none) and this client's
-    /// cookies for each URL, as `(name, value, url)` triples.
-    pub fn browser_session_state(&self, urls: &[Url]) -> (String, Vec<(String, String, String)>) {
-        use reqwest::cookie::CookieStore;
+    /// cookies (with domain/path/secure) for the requested hosts.
+    pub fn browser_session_state(
+        &self,
+        urls: &[Url],
+    ) -> (String, Vec<crate::cookies::BrowserCookie>) {
         let agent = self
             .user_agent
             .read()
@@ -528,24 +530,11 @@ impl FetchClient {
             .and_then(|map| urls.iter().find_map(|u| map.get(&origin_key(u)).cloned()))
             .and_then(|v| v.to_str().ok().map(str::to_owned))
             .unwrap_or_default();
-        let mut cookies = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for url in urls {
-            let Some(header) = self.jar.cookies(url) else {
-                continue;
-            };
-            let Ok(text) = header.to_str() else { continue };
-            for pair in text.split(';') {
-                let Some((name, value)) = pair.trim().split_once('=') else {
-                    continue;
-                };
-                let origin = format!("{}://{}/", url.scheme(), url.host_str().unwrap_or_default());
-                if seen.insert((name.to_owned(), origin.clone())) {
-                    cookies.push((name.to_owned(), value.to_owned(), origin));
-                }
-            }
-        }
-        (agent, cookies)
+        let hosts: Vec<String> = urls
+            .iter()
+            .filter_map(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .collect();
+        (agent, self.jar.browser_cookies(&hosts))
     }
 
     /// POST a JSON body (Discord attachment refresh). Same destination,
@@ -926,12 +915,7 @@ impl FetchClient {
         self.flaresolverr
             .get_or_init(|| {
                 let proxy = active_proxy(&self.cfg.proxy);
-                match crate::cloudflare::FlareSolverr::new(
-                    cf,
-                    proxy,
-                    self.cfg.proxy.mode,
-                    &self.cfg.proxy.no_proxy,
-                ) {
+                match crate::cloudflare::FlareSolverr::new(cf, proxy, self.cfg.proxy.clone()) {
                     Ok(fs) => Some(Arc::new(fs)),
                     Err(e) => {
                         tracing::warn!("[FlareSolverr] client could not be created: {e}");

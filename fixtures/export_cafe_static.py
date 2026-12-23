@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as tmp:
             data = p.read_bytes()
             outputs[rel] = {"hex": data.hex()} if rel.startswith("images/") else {"text": data.decode("utf-8")}
 
-target = ROOT / "rust" / "fixtures" / "cafe_static.json"
+target = ROOT / "fixtures" / "cafe_static.json"
 target.write_text(json.dumps({"record": RECORD, "files": FILES, "outputs": outputs},
                              ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", target, sorted(outputs))

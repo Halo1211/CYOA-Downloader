@@ -127,6 +127,20 @@ fn offline_viewer_config() -> Option<cyoa_engine::run::OfflineViewerOptions> {
         .and_then(cyoa_engine::run::OfflineViewerOptions::from_settings)
 }
 
+/// Python setting `image_cache_max_mb` (same bounds as the settings store).
+fn image_cache_limit_mb(path: &std::path::Path) -> u64 {
+    cyoa_storage::settings::SettingsStore::new(path)
+        .load()
+        .ok()
+        .and_then(|s| {
+            s.get("image_cache_max_mb")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .map_or(cyoa_engine::run::DEFAULT_CACHE_LIMIT_MB, |mb| {
+            mb.clamp(1, 1_048_576)
+        })
+}
+
 fn archive_policy() -> Result<cyoa_engine::icc::ArchivePolicy, String> {
     let mut store =
         cyoa_storage::settings::SettingsStore::new(cyoa_storage::settings::default_path());
@@ -243,7 +257,20 @@ struct RunToggles {
     deep_scan: bool,
     /// `cyoap_vue_first`: probe CYOAP Vue `dist/` sites before the standard flow.
     cyoap_vue_first: bool,
+    /// Raw saved `ytdlp_cookies` (validated before a run starts).
+    ytdlp_cookies: String,
     integrations: cyoa_engine::run::Integrations,
+}
+
+/// Python `_prepare_ytdlp_cookies` error text for a selected file that is gone.
+fn cookie_file_error(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() || std::path::Path::new(path).is_file() {
+        return None;
+    }
+    Some(format!(
+        "Cookie file was not found: {path}\nChoose a valid Netscape cookies.txt file."
+    ))
 }
 
 fn saved_run_toggles(path: Option<&std::path::Path>) -> RunToggles {
@@ -292,6 +319,7 @@ fn saved_run_toggles(path: Option<&std::path::Path>) -> RunToggles {
                 .then(|| std::path::PathBuf::from(&cookies)),
             ..defaults
         },
+        ytdlp_cookies: cookies,
     }
 }
 
@@ -818,6 +846,14 @@ impl DownloaderApp {
             );
             return;
         }
+        // Python `_prepare_ytdlp_cookies`: a selected cookie file that no
+        // longer exists blocks the run instead of being silently dropped.
+        let cookies =
+            saved_run_toggles(self.shared.as_ref().map(|(p, _)| p.as_path())).ytdlp_cookies;
+        if let Some(err) = cookie_file_error(&cookies) {
+            self.log.push(err);
+            return;
+        }
         let pending = self.pending_indices(checked);
 
         if pending.is_empty() {
@@ -867,6 +903,11 @@ impl DownloaderApp {
             (Ok(mode), Ok(net), Ok(archive_auto)) => {
                 let saved_toggles =
                     saved_run_toggles(self.shared.as_ref().map(|(p, _)| p.as_path()));
+                let shared_settings_path = self
+                    .shared
+                    .as_ref()
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_else(cyoa_storage::settings::default_path);
                 let opts = RunOptions {
                     url,
                     output_dir: PathBuf::from(&self.settings.output_dir),
@@ -887,9 +928,11 @@ impl DownloaderApp {
                     fonts: self.settings.fonts,
                     bandwidth_kbps: self.settings.bandwidth_kbps,
                     cloudflare: Some(cloudflare_config()),
-                    // CLI semantics: analyse without Fonts = analysis only.
-                    analyse_fonts: self.settings.analyse_fonts || self.settings.fonts,
-                    analysis_only: self.settings.analyse_fonts && !self.settings.fonts,
+                    // The GUI passes the two checkboxes independently and is
+                    // never analysis-only (Python gui/app.py run_download call).
+                    analyse_fonts: self.settings.analyse_fonts,
+                    analysis_only: false,
+                    cache_limit_mb: image_cache_limit_mb(&shared_settings_path),
                     offline_viewer: offline_viewer_config(),
                     ai: crate::ai_panel::run_config(
                         self.shared.as_ref().map(|(p, _)| p.as_path()),
@@ -1120,6 +1163,7 @@ impl eframe::App for DownloaderApp {
                 self.preflight = Some(crate::preflight_panel::PreflightPanel::start(
                     vec![(0, "http://127.0.0.1:9/game/".to_owned())],
                     net,
+                    Some(cloudflare_config()),
                     ui.ctx(),
                 ));
             }
@@ -1279,8 +1323,34 @@ impl eframe::App for DownloaderApp {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_cookie_file_blocks_the_run() {
+        assert_eq!(cookie_file_error("  "), None);
+        assert!(cookie_file_error("Z:\\definitely\\missing\\cookies.txt").is_some());
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("cookies.txt");
+        std::fs::write(&p, "# Netscape HTTP Cookie File\n").unwrap();
+        assert_eq!(cookie_file_error(&p.display().to_string()), None);
+    }
+
+    #[test]
+    fn image_cache_limit_reads_and_clamps_the_shared_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("settings.json");
+        std::fs::write(&p, r#"{"image_cache_max_mb": 7}"#).unwrap();
+        assert_eq!(image_cache_limit_mb(&p), 7);
+        std::fs::write(&p, r#"{"image_cache_max_mb": 0}"#).unwrap();
+        assert_eq!(image_cache_limit_mb(&p), 1);
+        std::fs::write(&p, "{}").unwrap();
+        assert_eq!(
+            image_cache_limit_mb(&p),
+            cyoa_engine::run::DEFAULT_CACHE_LIMIT_MB
+        );
+    }
 
     #[test]
     fn url_validation() {

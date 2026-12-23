@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
             _rf.writelines(f"  {external}\n" for external in integrity["external"])
     data = Path(report_path).read_bytes().decode("utf-8")
 
-target = ROOT / "rust" / "fixtures" / "integrity_report.json"
+target = ROOT / "fixtures" / "integrity_report.json"
 target.write_text(
     json.dumps({"integrity": integrity, "bytes": data}, ensure_ascii=False, indent=1) + "\n",
     encoding="utf-8",

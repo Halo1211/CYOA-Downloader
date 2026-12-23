@@ -91,6 +91,8 @@ fn preflight(path: &Path, limits: ArchiveLimits) -> Result<(), ArchiveError> {
     }
 }
 
+/// Limits checks on the EOCD plus a replay of the member checks over the
+/// central directory (the `zip` crate hides exact duplicates by name).
 fn preflight_file(f: &mut File, limits: ArchiveLimits) -> Result<(), ArchiveError> {
     let meta = match f.metadata() {
         Ok(m) => m,
@@ -118,17 +120,27 @@ fn preflight_file(f: &mut File, limits: ArchiveLimits) -> Result<(), ArchiveErro
     let Some(pos) = eocd_pos(&tail) else {
         return Ok(());
     };
-    let disk = u16at(&tail, pos + 8);
+    let disk = u16at(&tail, pos + 4);
     let count = u16at(&tail, pos + 10);
-    let cd = u32at(&tail, pos + 12);
-    if count != u16::MAX && disk != u16::MAX {
+    let cd_size = u32at(&tail, pos + 12);
+    let cd = u32at(&tail, pos + 16);
+    if count != u16::MAX && cd != u32::MAX {
         if usize::from(count) > limits.max_members {
             return Err(too_many(count.into(), limits.max_members));
         }
-        if u64::from(cd) > limits.max_central_directory_size {
+        if u64::from(cd_size) > limits.max_central_directory_size {
             return Err(ArchiveError::Validation(
                 "Archive central directory exceeds configured limit".into(),
             ));
+        }
+        if disk == 0 {
+            replay_central_entries(
+                f,
+                u64::from(cd),
+                u64::from(cd_size),
+                u64::from(count),
+                limits,
+            )?;
         }
         return Ok(());
     }
@@ -139,14 +151,67 @@ fn preflight_file(f: &mut File, limits: ArchiveLimits) -> Result<(), ArchiveErro
         return Ok(());
     }
     let count64 = u64at(&tail, p64 + 32);
-    let cd64 = u64at(&tail, p64 + 40);
+    let cd_size64 = u64at(&tail, p64 + 40);
+    let cd64 = u64at(&tail, p64 + 48);
     if count64 > limits.max_members as u64 {
         return Err(too_many(count64, limits.max_members));
     }
-    if cd64 > limits.max_central_directory_size {
+    if cd_size64 > limits.max_central_directory_size {
         return Err(ArchiveError::Validation(
             "Archive central directory exceeds configured limit".into(),
         ));
+    }
+    if disk == 0 {
+        replay_central_entries(f, cd64, cd_size64, count64, limits)?;
+    }
+    Ok(())
+}
+
+/// The full Python member loop over the raw central directory, in stored
+/// order. The `zip` crate's by-name index keeps only the last entry of a
+/// duplicated name, so its loop alone can neither see duplicate paths nor
+/// the original per-entry error order.
+fn replay_central_entries(
+    f: &mut File,
+    offset: u64,
+    size: u64,
+    entries: u64,
+    limits: ArchiveLimits,
+) -> Result<(), ArchiveError> {
+    let Ok(meta) = f.metadata() else {
+        return Ok(());
+    };
+    if offset.saturating_add(size) > meta.len() || f.seek(SeekFrom::Start(offset)).is_err() {
+        return Ok(());
+    }
+    let mut state = MemberState::default();
+    let mut header = [0u8; 46];
+    for _ in 0..entries {
+        if f.read_exact(&mut header).is_err() || &header[..4] != b"PK\x01\x02" {
+            return Ok(());
+        }
+        let nlen = usize::from(u16::from_le_bytes([header[28], header[29]]));
+        let elen = u16::from_le_bytes([header[30], header[31]]);
+        let clen = u16::from_le_bytes([header[32], header[33]]);
+        let mut name = vec![0u8; nlen];
+        if f.read_exact(&mut name).is_err()
+            || f.seek(SeekFrom::Current(i64::from(elen) + i64::from(clen)))
+                .is_err()
+        {
+            return Ok(());
+        }
+        // ZipInfo normalizes the platform separator to '/'.
+        let name = String::from_utf8_lossy(&name).replace('\\', "/");
+        let is_dir = name.ends_with('/');
+        validate_member(
+            &mut state,
+            limits,
+            &name,
+            is_dir,
+            u32at(&header, 38) >> 16,
+            u64::from(u32at(&header, 24)),
+            u64::from(u32at(&header, 20)),
+        )?;
     }
     Ok(())
 }
@@ -217,85 +282,121 @@ pub fn validate_zip_archive<R: std::io::Read + std::io::Seek>(
     if zip.len() > limits.max_members {
         return Err(too_many(zip.len() as u64, limits.max_members));
     }
-    let (mut total, mut count) = (0_u64, 0_usize);
-    let (mut seen, mut files, mut dirs) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut state = MemberState::default();
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let name = entry.name()?.into_owned();
-        let is_dir = entry.is_dir();
-        let member = if is_dir {
-            name.trim_end_matches(['/', '\\'])
-        } else {
-            name.as_str()
-        };
-        let rel =
-            cyoa_core::paths::safe_archive_rel_path(member, limits.decode_url).map_err(|_| {
-                ArchiveError::Validation(format!(
-                    "Unsafe archive path rejected: {}",
-                    python_repr(member)
-                ))
-            })?;
-        let ident = rel.to_lowercase();
-        if !seen.insert(ident.clone()) {
-            return Err(ArchiveError::Validation(format!(
-                "Archive contains duplicate paths: {name}"
-            )));
-        }
-        // Linear bound before building ancestor prefixes (quadratic in depth).
-        if ident.len() > 4096 || ident.matches('/').count() > 128 {
-            return Err(ArchiveError::Validation(format!(
-                "Archive path too long or too deep: {}",
-                python_repr(member)
-            )));
-        }
-        let parts: Vec<&str> = ident.split('/').collect();
-        // NTFS (and most file systems) cannot create a component longer than
-        // 255 characters: reject it here instead of failing mid-extraction.
-        if parts.iter().any(|p| p.chars().count() > 255) {
-            return Err(ArchiveError::Validation(format!(
-                "Archive path component too long: {}",
-                python_repr(member)
-            )));
-        }
-        let parents: HashSet<String> = (1..parts.len()).map(|n| parts[..n].join("/")).collect();
-        if parents.iter().any(|p| files.contains(p)) || (!is_dir && dirs.contains(&ident)) {
-            return Err(ArchiveError::Validation(format!(
-                "Archive contains conflicting file and directory paths: {name}"
-            )));
-        }
-        dirs.extend(parents);
-        if (entry.external_attributes() >> 16) & 0o170000 == 0o120000 {
-            return Err(ArchiveError::Validation(format!(
-                "Archive contains a symbolic link: {name}"
-            )));
-        }
-        if is_dir {
-            dirs.insert(ident);
-            continue;
-        }
-        files.insert(ident);
-        count += 1;
-        let size = entry.size();
-        if size > limits.max_member_size {
-            return Err(ArchiveError::Validation(format!(
-                "Archive member too large: {name}"
-            )));
-        }
-        total = total.saturating_add(size);
-        if total > limits.max_total_size {
-            return Err(ArchiveError::Validation(
-                "Archive expanded size exceeds configured limit".into(),
-            ));
-        }
-        let ratio = size as f64 / entry.compressed_size().max(1) as f64;
-        if size > 1024 * 1024 && ratio > limits.max_ratio {
-            return Err(ArchiveError::Validation(format!(
-                "Suspicious archive compression ratio: {name}"
-            )));
-        }
+        validate_member(
+            &mut state,
+            limits,
+            &name,
+            entry.is_dir(),
+            entry.external_attributes() >> 16,
+            entry.size(),
+            entry.compressed_size(),
+        )?;
     }
     Ok(ArchiveSummary {
-        members: count,
-        total_size: total,
+        members: state.count,
+        total_size: state.total,
     })
+}
+
+/// Accumulated per-member state (Python locals of `validate_zip_archive`).
+#[derive(Default)]
+struct MemberState {
+    seen: HashSet<String>,
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+    total: u64,
+    count: usize,
+}
+
+/// One member in the Python check order. Shared by the `zip` crate's view and
+/// the raw central directory (where exact duplicates are still visible).
+fn validate_member(
+    state: &mut MemberState,
+    limits: ArchiveLimits,
+    name: &str,
+    is_dir: bool,
+    mode: u32,
+    size: u64,
+    compressed: u64,
+) -> Result<(), ArchiveError> {
+    let MemberState {
+        seen,
+        files,
+        dirs,
+        total,
+        count,
+    } = state;
+    let member = if is_dir {
+        name.trim_end_matches(['/', '\\'])
+    } else {
+        name
+    };
+    let rel = cyoa_core::paths::safe_archive_rel_path(member, limits.decode_url).map_err(|_| {
+        ArchiveError::Validation(format!(
+            "Unsafe archive path rejected: {}",
+            python_repr(member)
+        ))
+    })?;
+    let ident = rel.to_lowercase();
+    if !seen.insert(ident.clone()) {
+        return Err(ArchiveError::Validation(format!(
+            "Archive contains duplicate paths: {name}"
+        )));
+    }
+    // Linear bound before building ancestor prefixes (quadratic in depth).
+    if ident.len() > 4096 || ident.matches('/').count() > 128 {
+        return Err(ArchiveError::Validation(format!(
+            "Archive path too long or too deep: {}",
+            python_repr(member)
+        )));
+    }
+    let parts: Vec<&str> = ident.split('/').collect();
+    // NTFS (and most file systems) cannot create a component longer than
+    // 255 characters: reject it here instead of failing mid-extraction.
+    if parts.iter().any(|p| p.chars().count() > 255) {
+        return Err(ArchiveError::Validation(format!(
+            "Archive path component too long: {}",
+            python_repr(member)
+        )));
+    }
+    let parents: HashSet<String> = (1..parts.len()).map(|n| parts[..n].join("/")).collect();
+    if parents.iter().any(|p| files.contains(p)) || (!is_dir && dirs.contains(&ident)) {
+        return Err(ArchiveError::Validation(format!(
+            "Archive contains conflicting file and directory paths: {name}"
+        )));
+    }
+    dirs.extend(parents);
+    if mode & 0o170000 == 0o120000 {
+        return Err(ArchiveError::Validation(format!(
+            "Archive contains a symbolic link: {name}"
+        )));
+    }
+    if is_dir {
+        dirs.insert(ident);
+        return Ok(());
+    }
+    files.insert(ident);
+    *count += 1;
+    if size > limits.max_member_size {
+        return Err(ArchiveError::Validation(format!(
+            "Archive member too large: {name}"
+        )));
+    }
+    *total = total.saturating_add(size);
+    if *total > limits.max_total_size {
+        return Err(ArchiveError::Validation(
+            "Archive expanded size exceeds configured limit".into(),
+        ));
+    }
+    let ratio = size as f64 / compressed.max(1) as f64;
+    if size > 1024 * 1024 && ratio > limits.max_ratio {
+        return Err(ArchiveError::Validation(format!(
+            "Suspicious archive compression ratio: {name}"
+        )));
+    }
+    Ok(())
 }

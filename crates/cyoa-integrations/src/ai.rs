@@ -295,15 +295,8 @@ impl UsageBudget {
     }
 
     /// `AIUsageBudget()` from `ai_max_calls_per_download` (default 3, 0..50).
+    /// Python uses `... or default`, so a stored 0 also means 3.
     pub fn from_settings(settings: &Settings) -> Self {
-        // An explicit 0 means unlimited (int_setting treats a falsy 0 as unset).
-        if settings
-            .get("ai_max_calls_per_download")
-            .and_then(py_int)
-            .is_some_and(|v| v == 0)
-        {
-            return Self::new(0);
-        }
         Self::new(int_setting(settings, "ai_max_calls_per_download", 3, 0, 50))
     }
 
@@ -390,39 +383,50 @@ pub fn host_is_internal(hostname: &str) -> bool {
 }
 
 /// Python `ipaddress` private/loopback/link-local/reserved/multicast/unspecified.
+/// This mirrors CPython 3.12's tables and special cases (like
+/// `cyoa_net::policy`, but without the downloader's extra CGNAT block, which
+/// `ai_core._host_is_internal` does not have).
 fn ip_is_internal(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || o[0] >= 240
-                || o[0] == 0
-                || (o[0] == 100 && (64..128).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return ip_is_internal(IpAddr::V4(v4));
+        IpAddr::V4(v4) => v4_internal(v4),
+        IpAddr::V6(v6) => v6_internal(v6),
+    }
+}
+
+fn v4_internal(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    match a {
+        0 | 10 | 127 | 224..=255 => true,
+        169 => b == 254,
+        172 => (16..=31).contains(&b),
+        192 => (b == 0 && c == 0 && d != 9 && d != 10) || (b == 0 && c == 2) || b == 168,
+        198 => matches!(b, 18 | 19) || (b == 51 && c == 100),
+        203 => b == 0 && c == 113,
+        _ => false,
+    }
+}
+
+fn v6_internal(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return v4_internal(v4);
+    }
+    let s = ip.segments();
+    let [a, b, ..] = s;
+    match a {
+        0xfec0..=0xfeff => false,
+        0x2000..=0x3fff => {
+            if a == 0x2001 && b < 0x200 {
+                return !matches!(
+                    s,
+                    [0x2001, 1, 0, 0, 0, 0, 0, 1 | 2]
+                        | [0x2001, 3, ..]
+                        | [0x2001, 4, 0x112, ..]
+                        | [0x2001, 0x20..=0x3f, ..]
+                );
             }
-            let s = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] & 0xffc0) == 0xfec0
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-                || (s[0] & 0xff00) == 0
+            (a == 0x2001 && b == 0xdb8) || a == 0x2002 || (a == 0x3fff && b < 0x1000)
         }
+        _ => true,
     }
 }
 

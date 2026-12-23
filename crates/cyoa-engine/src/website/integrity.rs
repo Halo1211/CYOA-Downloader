@@ -422,7 +422,7 @@ pub fn validate_integrity(root: &Path) -> Integrity {
         if ext == ".css" && !reachable.contains(&normpath(&local_path)) {
             continue;
         }
-        let Some(text) = read_ignore(&local_path) else {
+        let Some(mut text) = read_ignore(&local_path) else {
             continue;
         };
         let mut refs = BTreeSet::new();
@@ -495,9 +495,11 @@ pub fn validate_integrity(root: &Path) -> Integrity {
                 }
             }
             ".css" => {
-                let css = strip_comments(&text);
+                // Python reassigns `text` here, so the shared inference pass
+                // below never sees CSS comments.
+                text = strip_comments(&text);
                 if let Some(re) = FONT_FACE_RE.as_ref() {
-                    for face in re.captures_iter(&css) {
+                    for face in re.captures_iter(&text) {
                         let body = face.name("body").map_or("", |m| m.as_str());
                         let local_refs: Vec<String> = captures_group1(&CSS_URL_RE, body)
                             .into_iter()
@@ -520,10 +522,10 @@ pub fn validate_integrity(root: &Path) -> Integrity {
                         }
                     }
                 }
-                for m in captures_group1(&CSS_URL_RE, &css) {
+                for m in captures_group1(&CSS_URL_RE, &text) {
                     record(&mut refs, Some(m));
                 }
-                for m in captures_group1(&CSS_IMPORT_RE, &css) {
+                for m in captures_group1(&CSS_IMPORT_RE, &text) {
                     record(&mut refs, Some(m));
                 }
             }

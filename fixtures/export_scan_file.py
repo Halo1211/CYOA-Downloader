@@ -107,6 +107,6 @@ for text, file_url, base_url, ext in cases:
         "file_url": file_url, "base_url": base_url, "ext": ext, "out": result,
     })
 
-target = ROOT / "rust" / "fixtures" / "scan_file.json"
+target = ROOT / "fixtures" / "scan_file.json"
 target.write_text(json.dumps(out, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", target, len(out), "cases;", sum(1 for o in out if o["out"]), "non-empty")

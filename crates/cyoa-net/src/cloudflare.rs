@@ -214,15 +214,15 @@ pub struct FlareSolverr {
     cfg: Arc<CloudflareConfig>,
     http: Client,
     sessions: Mutex<HashMap<String, String>>,
-    proxy: Option<String>,
+    proxies: crate::proxy::ProxyConfig,
 }
 impl FlareSolverr {
     pub fn new(
         cfg: Arc<CloudflareConfig>,
         proxy: Option<String>,
-        proxy_mode: crate::proxy::ProxyMode,
-        no_proxy: &str,
+        proxies: crate::proxy::ProxyConfig,
     ) -> Result<Self, reqwest::Error> {
+        let (proxy_mode, no_proxy) = (proxies.mode, proxies.no_proxy.as_str());
         let mut b = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs((cfg.timeout_s + 10).max(20)));
@@ -248,8 +248,15 @@ impl FlareSolverr {
             cfg,
             http: b.build()?,
             sessions: Mutex::new(HashMap::new()),
-            proxy,
+            proxies,
         })
+    }
+    /// Python `_flaresolverr_payload_proxy(target_url)`.
+    fn payload_proxy(&self, target_url: &str) -> Option<String> {
+        if self.cfg.proxy_mode != "inherit" {
+            return None;
+        }
+        self.proxies.proxy_for_url(target_url)
     }
     async fn post(&self, payload: Value, timeout: u64) -> Option<Value> {
         let body = match serde_json::to_vec(&payload) {
@@ -374,11 +381,7 @@ impl FlareSolverr {
             .ok()
             .and_then(|u| u.host_str().map(str::to_lowercase))
             .unwrap_or_else(|| "default".into());
-        let route = if self.cfg.proxy_mode == "inherit" {
-            self.proxy.as_deref().unwrap_or("direct")
-        } else {
-            "direct"
-        };
+        let route = self.payload_proxy(url).unwrap_or_else(|| "direct".into());
         let hash = Sha256::digest(route.as_bytes());
         let id = hash
             .iter()
@@ -406,9 +409,7 @@ impl FlareSolverr {
         // The session's browser is created here: it must use the selected
         // proxy from the start (later per-request proxies are ignored).
         let mut create = json!({"cmd":"sessions.create","session":key});
-        if self.cfg.proxy_mode == "inherit"
-            && let Some(proxy) = &self.proxy
-        {
+        if let Some(proxy) = self.payload_proxy(url) {
             create["proxy"] = json!({"url": proxy});
         }
         let d = self.post(create, 10).await?;
@@ -449,10 +450,8 @@ impl FlareSolverr {
                 .collect::<HashMap<_, _>>();
             p["headers"] = json!(h);
         }
-        if self.cfg.proxy_mode == "inherit" {
-            if let Some(proxy) = &self.proxy {
-                p["proxy"] = json!({"url":proxy});
-            }
+        if let Some(proxy) = self.payload_proxy(url) {
+            p["proxy"] = json!({"url":proxy});
         }
         tracing::info!("[FlareSolverr] Solving/fetching: {url}");
         let d = self.post(p, self.cfg.timeout_s).await?;
@@ -561,6 +560,33 @@ mod tests {
                 r[1].as_str().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn payload_proxy_follows_target_scheme_and_bypass() {
+        use crate::proxy::{ProxyConfig, ProxyMode};
+        let cfg = CloudflareConfig {
+            proxy_mode: "inherit".into(),
+            ..CloudflareConfig::default()
+        };
+        let proxies = ProxyConfig::new(
+            ProxyMode::Manual,
+            "",
+            "http://h1:1",
+            "http://h2:2",
+            "bypass.test",
+        )
+        .unwrap();
+        let fs = FlareSolverr::new(Arc::new(cfg), None, proxies).unwrap();
+        assert_eq!(
+            fs.payload_proxy("http://a.test/x").as_deref(),
+            Some("http://h1:1")
+        );
+        assert_eq!(
+            fs.payload_proxy("https://a.test/x").as_deref(),
+            Some("http://h2:2")
+        );
+        assert_eq!(fs.payload_proxy("http://bypass.test/x"), None);
     }
 }
 

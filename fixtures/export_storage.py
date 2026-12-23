@@ -37,6 +37,10 @@ cases = {
     "symlink.zip": [("link", b"target", 0o120777)],
     "ratio_bomb.zip": [("zeros.bin", b"\0" * (20 * 1024 * 1024), None)],
     "too_many.zip": [(f"f{i:05}.txt", b"", None) for i in range(10001)],
+    # Regression (differential fuzz): the zip crate hides exact duplicates.
+    "duplicate_dir.zip": [("dir/", b"", None), ("dir/", b"", None)],
+    # Regression: an unsafe member earlier than a symlink keeps Python's order.
+    "unsafe_before_symlink.zip": [("./a", b"x", None), ("link", b"t", 0o120777)],
 }
 for filename, entries in cases.items():
     make(filename, entries)

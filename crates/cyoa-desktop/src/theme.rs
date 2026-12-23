@@ -463,6 +463,13 @@ pub fn bold(text: impl Into<String>, size: f32) -> egui::RichText {
         .size(size)
 }
 
+/// Bold text for user data (project names, paths): never translated.
+pub fn bold_raw(text: impl Into<String>, size: f32) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .family(egui::FontFamily::Name("bold".into()))
+        .size(size)
+}
+
 /// Sidebar entries: `None` mode = section header; `Some(None)` = Auto,
 /// which the Rust port does not implement yet.
 pub struct ModeEntry {

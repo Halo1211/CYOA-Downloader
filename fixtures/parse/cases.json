@@ -143,6 +143,30 @@
       "normalize_project_payload_text": "{\"rows\":[],\"image\":\"x\",\"big\":12345678901234567890,\"f\":Infinity}",
       "extract_project_text_from_payload": "{\"rows\":[],\"image\":\"x\",\"big\":12345678901234567890,\"f\":Infinity}",
       "extract_embedded_project_from_js": null
+    },
+    {
+      "text": "app({defaultRowTitle: f(), defaultChoiceTitle: g(), name: h(), title: i()})",
+      "looks_like_project_payload": false,
+      "extract_json_like_block": "{defaultRowTitle: f(), defaultChoiceTitle: g(), name: h(), title: i()}",
+      "normalize_project_payload_text": null,
+      "extract_project_text_from_payload": null,
+      "extract_embedded_project_from_js": null
+    },
+    {
+      "text": "const ICONS = {IMAGE: f(), ROWS: g(), BACKPACK: h(), GROUPS: i()}",
+      "looks_like_project_payload": true,
+      "extract_json_like_block": "{IMAGE: f(), ROWS: g(), BACKPACK: h(), GROUPS: i()}",
+      "normalize_project_payload_text": null,
+      "extract_project_text_from_payload": null,
+      "extract_embedded_project_from_js": null
+    },
+    {
+      "text": "x 0'objects :1 other:2 image:z",
+      "looks_like_project_payload": true,
+      "extract_json_like_block": "",
+      "normalize_project_payload_text": null,
+      "extract_project_text_from_payload": null,
+      "extract_embedded_project_from_js": null
     }
   ],
   "braces": [

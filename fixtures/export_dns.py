@@ -110,6 +110,6 @@ out = {
         ]
     },
 }
-path = ROOT / "rust" / "fixtures" / "dns_pure.json"
+path = ROOT / "fixtures" / "dns_pure.json"
 path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", path)

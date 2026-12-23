@@ -405,6 +405,8 @@ async fn resolve_auto(opts: &mut RunOptions, pref: &str, cancel: &CancellationTo
         proxy: opts.proxy.clone(),
         dns: opts.dns.clone(),
         vpn: opts.vpn.clone(),
+        // Auto-detect must see a solved Cloudflare challenge like the run.
+        cloudflare: opts.cloudflare.clone(),
         ..Default::default()
     });
     let mode = match client {

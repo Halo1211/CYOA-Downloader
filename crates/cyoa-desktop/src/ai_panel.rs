@@ -69,6 +69,16 @@ pub fn run_config(
     settings_path: Option<&std::path::Path>,
     session: &AiSession,
 ) -> Option<cyoa_engine::ai_run::AiRunConfig> {
+    run_config_with_mode(settings_path, session, false)
+}
+
+/// `force_mode`: the provider test works even when AI mode is "off"
+/// (Python `_test` has no mode check).
+fn run_config_with_mode(
+    settings_path: Option<&std::path::Path>,
+    session: &AiSession,
+    force_mode: bool,
+) -> Option<cyoa_engine::ai_run::AiRunConfig> {
     if !session.enabled {
         return None;
     }
@@ -89,7 +99,7 @@ pub fn run_config(
     };
     let provider = ai::normalize_provider(&text("ai_provider"));
     let mode = ai::normalize_mode(&text("ai_mode"));
-    if mode == "off" {
+    if mode == "off" && !force_mode {
         return None;
     }
     let env = |name: &str| std::env::var(name).ok();
@@ -244,9 +254,16 @@ impl AiPanel {
                 Err(format!("{name} must be between {lo} and {hi}."))
             }
         };
-        let max_calls = int_field(0, crate::i18n::tr("Max AI calls per download"), 0, 50)?;
-        let max_html = int_field(1, crate::i18n::tr("Max HTML characters"), 1000, 50_000)?;
-        let max_js = int_field(2, crate::i18n::tr("Max JS characters"), 1000, 50_000)?;
+        // Bounds come from the settings schema, not the engine's use-time
+        // clamp: a value the app itself loaded must be saveable again.
+        let range =
+            |key: &str| cyoa_storage::settings::setting_range(key).unwrap_or((i64::MIN, i64::MAX));
+        let (lo, hi) = range("ai_max_calls_per_download");
+        let max_calls = int_field(0, crate::i18n::tr("Max AI calls per download"), lo, hi)?;
+        let (lo, hi) = range("ai_max_html_chars");
+        let max_html = int_field(1, crate::i18n::tr("Max HTML characters"), lo, hi)?;
+        let (lo, hi) = range("ai_max_js_chars");
+        let max_js = int_field(2, crate::i18n::tr("Max JS characters"), lo, hi)?;
         let temperature = match self.limits[3].trim() {
             "" => Value::Null,
             t => {
@@ -355,13 +372,9 @@ impl AiPanel {
             result = Err(e.to_string());
         }
         self.key.clear();
-        if self
-            .saved_session_key
-            .as_ref()
-            .is_some_and(|key| key.matches(prov, &self.custom_base))
-        {
-            self.saved_session_key = None;
-        }
+        // Python clears the session key unconditionally (`self._ai_api_key = ""`),
+        // even when the provider combo was changed but not saved.
+        self.saved_session_key = None;
         self.updated = Some(AiSession {
             enabled: self.enabled,
             credential: self.saved_session_key.clone(),
@@ -380,12 +393,13 @@ impl AiPanel {
             return;
         }
         let session = self.updated.clone().unwrap_or_default();
-        let Some(cfg) = run_config(
+        let Some(cfg) = run_config_with_mode(
             Some(&self.settings_path),
             &AiSession {
                 enabled: true,
                 credential: session.credential,
             },
+            true,
         ) else {
             self.status = "AI mode is off.".into();
             return;
@@ -694,6 +708,33 @@ fn test_provider(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_key_after_provider_switch_drops_the_session_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"ai_provider":"openai","ai_key_storage":"session","ai_mode":"auto_fallback"}"#,
+        )
+        .unwrap();
+        let session = AiSession {
+            enabled: true,
+            credential: Some(SessionKey {
+                provider: "openai",
+                endpoint: String::new(),
+                key: "k".into(),
+            }),
+        };
+        let mut panel = AiPanel::open(path, &session);
+        // Unsaved provider switch: the saved key belongs to another provider.
+        panel.provider = "ollama";
+        panel.clear_key();
+        assert!(
+            panel.updated.unwrap().credential.is_none(),
+            "the live session key must not survive Clear key"
+        );
+    }
 
     #[test]
     fn session_key_is_bound_to_custom_endpoint() {

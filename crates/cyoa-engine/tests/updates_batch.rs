@@ -58,7 +58,8 @@ async fn batch_check_compares_probe_with_history() {
         assert_eq!(t, 3);
         seen.store(d, std::sync::atomic::Ordering::Relaxed);
     })
-    .await;
+    .await
+    .unwrap();
     results.sort_by(|a, b| a.name.cmp(&b.name));
     let got: Vec<(&str, &str, &str)> = results
         .iter()

@@ -95,9 +95,17 @@ pub fn ip_is_internal(ip: IpAddr) -> bool {
 
 /// Python `ai_core._host_is_internal(hostname)` for a bare host string (no brackets).
 pub fn host_is_internal(host: &str) -> bool {
-    match host.trim().parse::<IpAddr>() {
+    // Python strips, lowercases, drops a trailing dot and IPv6 brackets
+    // before `ip_address(h)`.
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.trim_end_matches('.');
+    let h = h
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(h);
+    match h.parse::<IpAddr>() {
         Ok(ip) => ip_is_internal(ip),
-        Err(_) => name_internal(host),
+        Err(_) => name_internal(h),
     }
 }
 

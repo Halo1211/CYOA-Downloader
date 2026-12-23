@@ -60,6 +60,6 @@ for project_url in ("https://h.test/game/data.json", ""):
         cases.append({"project_url": project_url, "bytes": Path(path).read_bytes().decode("utf-8")})
 
 out = {"state": STATE, "cases": cases}
-target = ROOT / "rust" / "fixtures" / "website_manifest.json"
+target = ROOT / "fixtures" / "website_manifest.json"
 target.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", target)

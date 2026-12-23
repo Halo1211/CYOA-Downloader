@@ -87,7 +87,9 @@ lines = [
     "",
 ]
 out = ROOT / "docs" / "THIRD_PARTY_NOTICES.md"
-out.write_text("\n".join(lines), encoding="utf-8")
+# The repo keeps Markdown as LF (`*.md text eol=lf`); text mode would
+# write CRLF on Windows.
+out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 print(f"wrote {out} ({len(rows)} crates)", file=sys.stderr)
 for lic, n in counts.most_common():
     print(f"{n:4d}  {lic}", file=sys.stderr)

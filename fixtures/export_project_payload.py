@@ -88,6 +88,6 @@ for text in FONTS_PROJECTS:
         })
 
 out = {"js": JS, "custom_css": css_cases, "google_fonts": font_cases}
-target = ROOT / "rust" / "fixtures" / "project_payload.json"
+target = ROOT / "fixtures" / "project_payload.json"
 target.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 print("wrote", target)

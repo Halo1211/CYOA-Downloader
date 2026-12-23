@@ -45,6 +45,7 @@ impl PreflightPanel {
     pub fn start(
         jobs: Vec<(crate::worker::JobId, String)>,
         net: crate::net::NetRuntime,
+        cloudflare: Option<std::sync::Arc<cyoa_net::cloudflare::CloudflareConfig>>,
         ctx: &egui::Context,
     ) -> Self {
         let (job_ids, urls): (_, Vec<_>) = jobs.into_iter().unzip();
@@ -71,6 +72,7 @@ impl PreflightPanel {
                     proxy: net.proxy,
                     dns: net.dns,
                     vpn: net.vpn,
+                    cloudflare,
                     ..Default::default()
                 });
                 for (i, url) in urls.into_iter().enumerate() {

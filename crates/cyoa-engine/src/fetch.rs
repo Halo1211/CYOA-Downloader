@@ -623,10 +623,12 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
         }
     }
 
+    let mut gdl_pretried = false;
     if let Some(gdl) = &ctx.gallery_dl
         && ctx.image_paths.contains(asset_path)
         && let Some(site) = gdl.candidate(&asset_url)
     {
+        gdl_pretried = true;
         tracing::info!("  [gallery-dl] Trying ({site}): {asset_url}");
         let (g, url, cancel) = (gdl.clone(), asset_url.clone(), ctx.cancel.clone());
         match tokio::task::spawn_blocking(move || g.fetch(&url, &cancel)).await {
@@ -644,9 +646,11 @@ async fn fetch_one_direct(ctx: &FetchCtx, asset_path: &str) -> FetchOutcome {
     }
     // DEFERRED(F-XXX): browser cookie session retry is not implemented; attempt 2 marks it tried.
 
-    let attempts =
-        crate::fetch_plan::direct_attempts(ctx.image_paths.contains(asset_path), &asset_url, false)
-            as usize;
+    let attempts = crate::fetch_plan::direct_attempts(
+        ctx.image_paths.contains(asset_path),
+        &asset_url,
+        gdl_pretried,
+    ) as usize;
     let policy = MediaRetryPolicy::new(false, attempts == 1, ctx.wait_time);
     let attempts = attempts.min(policy.attempts);
     let mut last_error = String::new();
@@ -1281,6 +1285,32 @@ mod tests {
         let second = fetch_one(&context, "/asset.png").await;
         assert_eq!(second.data.unwrap().read_all().unwrap(), data);
         assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gallery_dl_attempt_skips_direct_http() {
+        let server = MockServer::start().await;
+        Mock::given(path("/artworks/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"IMG".to_vec()))
+            .mount(&server)
+            .await;
+        let mut context = ctx(&server, None, CancellationToken::new());
+        let url = format!("{}/artworks/1", server.uri());
+        context.image_paths.insert(url.clone());
+        context.gallery_dl = Some(Arc::new(crate::gallery_dl::GalleryDl::new(
+            "force",
+            "definitely-not-gallery-dl",
+            "",
+        )));
+        let _ = fetch_one(&context, &url).await;
+        // gallery-dl was tried and failed: no direct HTTP attempt follows.
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
     }
 
     fn spool_entries(dir: &Path) -> usize {

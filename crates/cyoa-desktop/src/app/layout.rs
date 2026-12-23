@@ -1634,7 +1634,10 @@ impl DownloaderApp {
                     })
                     .collect();
                 self.preflight = Some(crate::preflight_panel::PreflightPanel::start(
-                    urls, net, ctx,
+                    urls,
+                    net,
+                    Some(super::cloudflare_config()),
+                    ctx,
                 ));
             }
             Err(e) => self.log.push(e),

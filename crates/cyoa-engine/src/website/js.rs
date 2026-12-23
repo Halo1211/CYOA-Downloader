@@ -435,16 +435,16 @@ impl Rewriter<'_> {
                 let mut at = 0;
                 while let Some(m) = re.find_at(text, at) {
                     let body_start = m.end();
-                    let limit = (body_start + 100_000).min(text.len());
-                    // `.{0,100000}?` bound: never scan past `limit`.
-                    let found = text[body_start..]
-                        .char_indices()
-                        .take_while(|(k, _)| body_start + k <= limit)
-                        .find_map(|(k, ch)| {
-                            let idx = body_start + k;
-                            (ch == ']' && text[idx + 1..].trim_start().starts_with(';'))
-                                .then_some(idx)
-                        });
+                    // `.{0,100000}?` counts characters, not bytes.
+                    let found =
+                        text[body_start..]
+                            .char_indices()
+                            .take(100_001)
+                            .find_map(|(k, ch)| {
+                                let idx = body_start + k;
+                                (ch == ']' && text[idx + 1..].trim_start().starts_with(';'))
+                                    .then_some(idx)
+                            });
                     match found {
                         Some(end) => {
                             spans.push((body_start, end));

@@ -58,6 +58,14 @@ CASES = {
         "index.html": "<html><body><button> Muat  lagi </button><a href='bab/1'>1</a><a href='bab/1#x'>1b</a></body></html>",
         "deep/x/y.js": "fetch(url)" * 3,
     },
+    "downloaded_project_txt": {
+        "index.html": "<p>viewer</p>",
+        "data/project.txt": json.dumps({"rows": [{"id": "r", "objects": []}]}),
+    },
+}
+# Python `_has_local_project` also trusts project URLs in `downloader._downloaded`.
+DOWNLOADED = {
+    "downloaded_project_txt": {"https://site.test/v/data/project.txt?x=1": "data/project.txt"},
 }
 STARTS = {
     "static": "https://site.test/story/",
@@ -69,6 +77,7 @@ STARTS = {
     "local_project": "https://site.test/v/",
     "not_a_project": "https://site.test/v/",
     "unicode_and_nested": "https://site.test/cerita/",
+    "downloaded_project_txt": "https://site.test/v/",
 }
 
 out = []
@@ -78,13 +87,23 @@ for name, files in CASES.items():
             p = Path(tmp, rel)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
+        downloaded = {
+            url: os.path.join(tmp, rel)
+            for url, rel in DOWNLOADED.get(name, {}).items()
+        }
         d = types.SimpleNamespace(start_url=STARTS[name], output_folder=tmp,
                                   start_html_local=os.path.join(tmp, "index.html"),
-                                  archive_auto_profile=None, _downloaded={})
+                                  archive_auto_profile=None,
+                                  _downloaded=downloaded)
         profile = profile_archive_target(d).to_dict()
-    out.append({"name": name, "start_url": STARTS[name], "files": files, "profile": profile})
+    case = {"name": name, "start_url": STARTS[name], "files": files, "profile": profile}
+    if name in DOWNLOADED:
+        # Relative to the output folder (what the Rust mirror tracks); the
+        # Python run above used the absolute form it really stores.
+        case["downloaded"] = DOWNLOADED[name]
+    out.append(case)
 
-target = ROOT / "rust" / "fixtures" / "profile.json"
+target = ROOT / "fixtures" / "profile.json"
 target.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", target)
 for o in out:

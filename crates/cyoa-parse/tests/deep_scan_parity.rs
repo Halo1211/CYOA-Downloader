@@ -42,6 +42,20 @@ fn deep_scan_matches_python() {
         } else {
             want
         };
+        // Intentional fix (CHANGELOG v1.1.9): document links (.html, .pdf)
+        // are no longer fetched as images.
+        let mut want = want;
+        if src.contains("https://cdn.x/page.html") {
+            want["images"] = Value::Array(
+                want["images"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| !v.as_str().unwrap_or("").ends_with(".html"))
+                    .cloned()
+                    .collect(),
+            );
+        }
         if got != want {
             fails.push(format!("{src}\n  got  {got}\n  want {want}"));
         }

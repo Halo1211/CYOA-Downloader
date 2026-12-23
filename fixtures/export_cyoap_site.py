@@ -36,7 +36,7 @@ home = work / "home"
 home.mkdir()
 env = dict(os.environ, USERPROFILE=str(home), HOME=str(home))
 out = work / "out"
-subprocess.run([sys.executable, "cyoa_downloader.py", f"http://{host}/cy/", "game", "--cyoap-vue-folder",
+subprocess.run([sys.executable, str(ROOT / "old" / "cyoa_downloader.py"), f"http://{host}/cy/", "game", "--cyoap-vue-folder",
                 "-o", str(out), "-w", "0", "-t", "1"], cwd=ROOT, env=env, check=True,
                capture_output=True)
 httpd.shutdown()
@@ -61,7 +61,7 @@ for rel, data in SITE.items():
     ctype = ctype or mimetypes.guess_type(rel)[0] or "application/octet-stream"
     site["/" + rel] = {"ct": ctype, "hex": data.hex()}
 
-target = ROOT / "rust" / "fixtures" / "cyoap_site.json"
+target = ROOT / "fixtures" / "cyoap_site.json"
 target.write_text(json.dumps({"site": site, "start_path": "/cy/", "outputs": outputs},
                              ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", target, len(outputs), "outputs")

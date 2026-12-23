@@ -47,6 +47,7 @@ fn check(name: &str, data: &str) {
         .join(format!("cyoa-golden-{}", std::process::id()))
         .to_string_lossy()
         .replace('\\', "/");
+    let mut failures: Vec<String> = Vec::new();
     for (i, original) in cases.iter().enumerate() {
         let mut c = original.clone();
         if let Some(args) = c.get_mut("args").and_then(Value::as_array_mut) {
@@ -83,8 +84,19 @@ fn check(name: &str, data: &str) {
         } else {
             json!({"ok":got})
         };
-        assert_eq!(actual, expected_value, "{name}[{i}] {:?}", c["fn"]);
+        if actual != expected_value {
+            failures.push(format!(
+                "{name}[{i}] {:?} {:?}\n  got  {actual}\n  want {expected_value}",
+                c["fn"], c["args"]
+            ));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
     println!("{name}: {} cases", cases.len());
 }
 #[test]

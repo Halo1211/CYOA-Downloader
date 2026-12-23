@@ -158,7 +158,9 @@ fn sniff_ext(raw: &[u8]) -> &'static str {
 }
 
 pub(crate) fn parse_qsl(q: &str) -> Vec<(String, String)> {
-    q.split(['&', ';'])
+    // Python 3.12 `parse_qsl` splits on `&` only (the `;` separator was
+    // removed in 3.10).
+    q.split('&')
         .filter(|p| !p.is_empty())
         .map(|p| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
@@ -370,6 +372,17 @@ pub fn asset_rel_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_qsl_splits_only_on_ampersand() {
+        assert_eq!(
+            parse_qsl("format=webp;size=1&v=2"),
+            vec![
+                ("format".to_owned(), "webp;size=1".to_owned()),
+                ("v".to_owned(), "2".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn encoded_hash_keeps_the_extension() {

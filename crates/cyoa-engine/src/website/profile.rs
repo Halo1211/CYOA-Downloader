@@ -109,22 +109,32 @@ fn collect_elements<'a>(
         }
     }
 }
-fn project_exists(root: &Path) -> bool {
-    ["project.json", "project_original.json"]
+fn project_exists(root: &Path, downloaded: &[(String, String)]) -> bool {
+    let mut candidates: Vec<PathBuf> = ["project.json", "project_original.json"]
         .iter()
-        .any(|name| {
-            let path = root.join(name);
-            let Ok(meta) = fs::metadata(&path) else {
-                return false;
-            };
-            if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
-                return false;
-            }
-            let Ok(bytes) = fs::read(path) else {
-                return false;
-            };
-            cyoa_parse::project::looks_like_project_payload(&String::from_utf8_lossy(&bytes))
-        })
+        .map(|name| root.join(name))
+        .collect();
+    // Python `_has_local_project` also inspects the downloader's
+    // `_downloaded` map for project.json/project.txt URLs.
+    candidates.extend(downloaded.iter().filter_map(|(url, local)| {
+        let path = url.split('?').next().unwrap_or(url).to_lowercase();
+        (path.ends_with("project.json") || path.ends_with("project.txt"))
+            .then_some(())
+            .filter(|_| !local.is_empty())
+            .map(|_| root.join(local))
+    }));
+    candidates.iter().any(|path| {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+            return false;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        cyoa_parse::project::looks_like_project_payload(&String::from_utf8_lossy(&bytes))
+    })
 }
 fn sorted_js_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -215,8 +225,12 @@ fn same_story_routes(doc: &Element, start_url: &str) -> usize {
     seen.len()
 }
 
-pub fn profile_archive_target(site_root: &Path, start_url: &str) -> ArchiveProfile {
-    if project_exists(site_root) {
+pub fn profile_archive_target(
+    site_root: &Path,
+    start_url: &str,
+    downloaded: &[(String, String)],
+) -> ArchiveProfile {
+    if project_exists(site_root, downloaded) {
         return project_profile(start_url, "");
     }
     let html = fs::read(site_root.join("index.html"))
@@ -344,8 +358,21 @@ mod tests {
                 }
                 fs::write(path, content.as_str().unwrap()).unwrap();
             }
-            let got =
-                profile_archive_target(dir.path(), case["start_url"].as_str().unwrap()).to_json();
+            let downloaded: Vec<(String, String)> = case
+                .get("downloaded")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .map(|(u, l)| (u.clone(), l.as_str().unwrap_or("").to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let got = profile_archive_target(
+                dir.path(),
+                case["start_url"].as_str().unwrap(),
+                &downloaded,
+            )
+            .to_json();
             let mut expected = case["profile"].clone();
             if case["name"] == "routes" {
                 // Intentional fix (pass 7): `/story/index.html` scopes to

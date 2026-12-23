@@ -1843,8 +1843,11 @@ impl SettingsDashboard {
                     let fs = cyoa_net::cloudflare::FlareSolverr::new(
                         std::sync::Arc::new(cfg),
                         None,
-                        cyoa_net::proxy::ProxyMode::InheritEnv,
-                        "",
+                        cyoa_net::proxy::ProxyConfig {
+                            mode: cyoa_net::proxy::ProxyMode::InheritEnv,
+                            no_proxy: String::new(),
+                            ..cyoa_net::proxy::ProxyConfig::default()
+                        },
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(if test {

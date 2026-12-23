@@ -103,6 +103,6 @@ with tempfile.TemporaryDirectory() as out:
 out_data = {"cases": cases, "local_paths": local_paths, "links": links, "pages_html": PAGES_HTML,
             "response_urls": {"https://story.test/game/ch1": "https://story.test/game/ch1/"},
             "rewritten": rewritten}
-target = ROOT / "rust" / "fixtures" / "routes.json"
+target = ROOT / "fixtures" / "routes.json"
 target.write_text(json.dumps(out_data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", target)

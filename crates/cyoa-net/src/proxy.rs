@@ -351,6 +351,44 @@ impl ProxyConfig {
         ))
     }
 
+    /// Python `_get_active_proxies(url)` route for `url`: the scheme-specific
+    /// proxy after NO_PROXY/bypass filtering (`None` = direct).
+    pub fn proxy_for_url(&self, url: &str) -> Option<String> {
+        let uri = url.parse::<http::Uri>().ok()?;
+        match self.mode {
+            ProxyMode::Disabled => None,
+            ProxyMode::Manual => {
+                if self.bypasses_everything() {
+                    return None;
+                }
+                let bypass = Matcher::builder()
+                    .all("http://bypass.invalid")
+                    .no(self.no_proxy.as_str())
+                    .build();
+                bypass.intercept(&uri)?;
+                let target = url
+                    .split_once("://")
+                    .map_or("https", |(s, _)| s)
+                    .to_ascii_lowercase();
+                self.active_proxies().remove(target.as_str())
+            }
+            ProxyMode::InheritEnv => {
+                if env_no_proxy_is_wildcard() {
+                    return None;
+                }
+                // The matcher decides bypass, but it strips userinfo: read
+                // the scheme's environment value verbatim (Python returns
+                // `get_environ_proxies(url)` unchanged, credentials included).
+                Matcher::from_env().intercept(&uri)?;
+                let scheme = url
+                    .split_once("://")
+                    .map_or("https", |(s, _)| s)
+                    .to_ascii_lowercase();
+                env_proxy_for_scheme(&scheme, |k| std::env::var(k).ok())
+            }
+        }
+    }
+
     /// Python `_get_browser_proxy_config(url)`: how a CDP browser must route
     /// `url` so a browser fallback never bypasses the configured proxy.
     pub fn browser_route(&self, url: &str) -> BrowserRoute {
@@ -389,6 +427,19 @@ impl ProxyConfig {
         proxy_url
             .as_deref()
             .map_or(BrowserRoute::Direct, browser_proxy_from_url)
+    }
+}
+
+/// `get_environ_proxies(url)` selection: the scheme's variable, then
+/// `ALL_PROXY`. Values are returned verbatim (credentials kept).
+fn env_proxy_for_scheme(scheme: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| lookup(k).filter(|v| !v.is_empty()))
+    };
+    match scheme {
+        "http" => get(&["HTTP_PROXY", "http_proxy"]).or_else(|| get(&["ALL_PROXY", "all_proxy"])),
+        _ => get(&["HTTPS_PROXY", "https_proxy"]).or_else(|| get(&["ALL_PROXY", "all_proxy"])),
     }
 }
 
@@ -543,6 +594,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn env_proxy_credentials_are_kept() {
+        let vars = std::collections::HashMap::from([
+            ("HTTP_PROXY", "http://user:pass@proxy.test:8080".to_owned()),
+            ("ALL_PROXY", "socks5://p:1".to_owned()),
+        ]);
+        let lookup = |k: &str| vars.get(k).cloned();
+        assert_eq!(
+            env_proxy_for_scheme("http", lookup).as_deref(),
+            Some("http://user:pass@proxy.test:8080")
+        );
+        assert_eq!(
+            env_proxy_for_scheme("https", lookup).as_deref(),
+            Some("socks5://p:1")
+        );
+    }
 
     #[test]
     fn browser_uses_matchers_all_proxy_fallback() {

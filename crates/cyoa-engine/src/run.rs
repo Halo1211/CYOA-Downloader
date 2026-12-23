@@ -456,6 +456,45 @@ impl OfflineViewerOptions {
     }
 }
 
+/// The viewer route's directory, except when a CYOA.CAFE metadata entry
+/// (`/game/<id>`) resolved to an authoritative non-cafe viewer host.
+fn viewer_asset_base(entry_url: &str, project_base: &str) -> String {
+    let entry = cyoa_parse::discover::strip_document_from_url(entry_url);
+    let Ok(p) = Url::parse(entry_url) else {
+        return entry;
+    };
+    let host = p.host_str().unwrap_or("").to_ascii_lowercase();
+    // Python collapses repeated slashes before matching `/game/<id>/?`.
+    let path = {
+        let mut out = String::new();
+        let mut last_slash = false;
+        for ch in p.path().chars() {
+            if ch == '/' {
+                if last_slash {
+                    continue;
+                }
+                last_slash = true;
+            } else {
+                last_slash = false;
+            }
+            out.push(ch);
+        }
+        out
+    };
+    let trimmed = path.trim_end_matches('/');
+    let metadata = host == "cyoa.cafe"
+        && trimmed.starts_with("/game/")
+        && !trimmed["/game/".len()..].contains('/');
+    let project_host = Url::parse(project_base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    if metadata && !project_host.is_empty() && project_host != "cyoa.cafe" {
+        return project_base.to_owned();
+    }
+    entry
+}
+
 /// Python default for `image_cache_max_mb`.
 pub const DEFAULT_CACHE_LIMIT_MB: u64 = 2048;
 
@@ -753,7 +792,20 @@ pub async fn run_download(
                 None => Err((e, ai)),
             }
         }
-        Ok(s) => Ok(s),
+        Ok(mut s) => {
+            // orchestrator.py: asset paths are authored relative to the viewer
+            // route, not the candidate project endpoint (except a CYOA.CAFE
+            // metadata entry that resolved to an authoritative viewer host).
+            let project_base = s.base_url.clone();
+            let base = viewer_asset_base(&opts.url, &project_base);
+            if base.trim_end_matches('/') != project_base.trim_end_matches('/') {
+                tracing::info!(
+                    "Project asset base: {base} (viewer route; candidate was {project_base})"
+                );
+            }
+            s.base_url = base;
+            Ok(s)
+        }
     };
     let source = match discovered {
         Ok(s) => s,
@@ -1187,5 +1239,39 @@ mod temp_dir_tests {
         let path = a.0.clone();
         drop(a);
         assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_route_is_the_asset_base() {
+        // The viewer route wins over a project found under data/.
+        assert_eq!(
+            viewer_asset_base("https://site/game/index.html", "https://site/game/data/"),
+            "https://site/game/"
+        );
+        assert_eq!(
+            viewer_asset_base("https://site/game/", "https://site/game/data/"),
+            "https://site/game/"
+        );
+    }
+
+    #[test]
+    fn cafe_metadata_entry_keeps_the_authoritative_viewer_base() {
+        assert_eq!(
+            viewer_asset_base(
+                "https://cyoa.cafe/game/abc123",
+                "https://creator.cyoa.cafe/story/"
+            ),
+            "https://creator.cyoa.cafe/story/"
+        );
+        // A same-host project keeps the metadata route base.
+        assert_eq!(
+            viewer_asset_base("https://cyoa.cafe/game/abc123", "https://cyoa.cafe/"),
+            "https://cyoa.cafe/game/"
+        );
     }
 }

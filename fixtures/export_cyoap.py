@@ -41,7 +41,7 @@ for doc in SCAN_DOCS:
     _scan_cyoap_assets(doc, images, media)
     scans.append({"doc": doc, "images": sorted(images), "media": sorted(media)})
 
-target = ROOT / "rust" / "fixtures" / "cyoap.json"
+target = ROOT / "fixtures" / "cyoap.json"
 target.write_text(json.dumps({"candidates": cases, "scans": scans}, ensure_ascii=False, indent=1) + "\n",
                   encoding="utf-8")
 print("wrote", target, len(cases), "candidate cases")

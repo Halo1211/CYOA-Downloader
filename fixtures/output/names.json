@@ -183,6 +183,14 @@
   [
    "https://example.com:8080/v1/",
    "example"
+  ],
+  [
+   "file:///a\tb/trailing./a%2Fb/a;b=c?a=b#c",
+   "ab_trailing_a_b"
+  ],
+  [
+   "HTTP://[::1]:80/project.json/a:b*c/a\tb#f",
+   "project.json_a_b_c_ab"
   ]
  ],
  "components": [

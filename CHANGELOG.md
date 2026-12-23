@@ -3,6 +3,37 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
+## v1.1.10 — December 24, 2026
+
+### Fixes
+- Parity bug hunt against the Python reference: CYOAP auto-detection accepts `dist/` payload pairs larger than 256 KiB and BOM-prefixed JSON; CYOA.CAFE HTML discovery also reads inline `<script>` JSON and viewer URL fields; audio ids ignore the URL query and fragment; the CYOAP probe decodes like `utf-8-sig`.
+- URL handling: canonicalization keeps the trailing slash after a final `.`/`..` segment and matches `urllib.parse` for empty, multi-colon and out-of-range ports; `urljoin` follows CPython (empty-segment filtering, empty query inheritance, relative path after a host); the SSRF screen treats an empty port as the scheme default.
+- CLI: a batch row's folder/ZIP mode is no longer overridden by global `--icc`/`--icc-folder` (and siblings); `HTTP://` and padded URLs are accepted; `~` expands in the modernize paths.
+- Storage/parse: project payload detection uses Python's 21 scored keys and its case-insensitive regex; the image-cache limit saved in Settings is honoured by GUI runs; a missing YouTube cookie file blocks a GUI run instead of being dropped.
+- Engine: gallery-dl attempts are not followed by redundant direct HTTP attempts; Retry Audio does not write project JSON after Cancel; the asset base for project data is the viewer route (with the CYOA.CAFE authoritative-viewer exception); deep-scan effective URLs persist; CSS `@import` files and JS font loaders are regenerated; runtime array spans count characters, not bytes; relative `urljoin` results no longer drop the host slash.
+- Network: the FlareSolverr payload uses the target scheme's proxy, honours the bypass list, and keys sessions by route; browser cookie handoff keeps domain/path/secure attributes and same-named cookies.
+- GUI: Queue URLs and Serve actions from the Library panel are no longer discarded when the panel closes; Font Analysis without Fonts no longer turns a GUI run into analysis-only; settings search status is translated; project names are shown untranslated.
+- Fixture generators: the `rust/fixtures` path left over from the repository restructure is corrected to `fixtures`, so the parity exporters write where the tests read.
+- AI budget: a saved `ai_max_calls_per_download` of 0 falls back to 3 like Python (and the regenerated fixture).
+- CLI: the async runtime now runs on a dedicated 16 MiB-stack thread. A CYOAP asset download overflowed the 1 MiB Windows main-thread stack in debug builds (stack overflow crash, reproduced on the pure Python-vs-Rust parity run).
+- Pure Website Auto: failure reports name the viewer entry URL as `Source CYOA`, not the captured `project.json` (Python passes the entry URL).
+- Project discovery no longer lists an inline script loader a second time (`inline_script_N`) when its `app.*.js` bundle was fetched successfully; the inline text is still kept when the fetch fails. Matches Python.
+- `fixtures/export_cyoap_site.py` runs the Python CLI from `old/` again after the repository restructure, and the regenerated fixture is unchanged.
+- URL primitives (differential fuzz against Python): scheme detection follows `urlsplit` (ASCII-letter first character, scheme characters only), an all-dots host is rejected after trimming, the port is validated lazily (`isdigit` and 0–65535) so path-only helpers behave like `urllib`, and `truncate_display_url` handles netloc-less text like Python.
+- Project payload detection retries a failed lookbehind one character later like Python's regex engine, so a quoted key right after a digit is still scored.
+- CYOAP asset candidates resolve `//host/...` against the real base and follow CPython `urljoin` for absolute, foreign-scheme and empty-base values (differential fuzz against Python).
+- Archive checkpoints: metadata floats are serialized like Python's `repr` (`1e-07`, `1e+20`) and checkpoint DB names canonicalize the folder like `abspath`/`realpath` (dot segments, mixed separators, trailing spaces/dots), so Rust and Python agree on the checkpoint file.
+- Audio: the invalid-JSON fallback also patches full non-YouTube URLs and already-local `bgmId` paths; ffmpeg is found outside PATH (registry PATH, winget/scoop/choco/yt-dlp/Downloads locations); valid project JSON keeps Python's float text.
+- Image cache: a verified hit refreshes the payload's mtime, so eviction stays LRU instead of FIFO.
+- Settings load: a one-time secret migration re-reads the file under the write lock and merges only its own changes, so a concurrent save is not overwritten.
+- Offline viewers: Python truthiness (`[]`/`{}` are false) and percent-decoding of viewer paths; a plugin engine detector stops after cancellation.
+- AI Assist: "Clear key" always drops the live session key; limit fields accept the settings schema's ranges; "Test" works with AI mode off; Auto-detect and Pre-flight probes use the Cloudflare/FlareSolverr configuration.
+- CYOA Manager: an unset enabled flag defaults to "on when a library DB is found", like Python.
+- Integrity check: CSS comments are stripped before dynamic path inference (no ghost references).
+- Archive route manifest: Rust records synthetic route-redirect link bases for resume; `# Project Base` in `failed_images.txt` is a documented Rust addition (see `docs/RUST_GUIDE.md`).
+- Output naming removes tab/CR/LF characters from the URL and strips leading control characters like `urlsplit` (differential fuzz against Python).
+- Archive validation replays the member checks over the raw central directory in Python's order (the `zip` crate's by-name index hides exact duplicates), so duplicate paths, symlink-vs-unsafe-path priority and stored metadata match `zipfile`.
+
 ## v1.1.9 — December 2, 2026
 
 ### Fixes
