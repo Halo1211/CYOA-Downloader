@@ -3,6 +3,14 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
+## v1.1.11 — December 24, 2026
+
+### Maintenance
+- Version bump across the workspace: `VERSION`, `Cargo.toml`, crate dependency pins, the GUI help guide, the README badge and `SECURITY.md`.
+- Repository cleanup: stale Python caches and superseded local release binaries were removed.
+- Documentation review: all Markdown files are in English.
+- Release pipeline: the Windows desktop executable is published as a GitHub release asset.
+
 ## v1.1.10 — December 24, 2026
 
 ### Fixes
