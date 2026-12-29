@@ -1,10 +1,17 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/calamine", "vendor/chromiumoxide_types"]
+
+[patch.crates-io]
+# Read the first XLS worksheet as populated cells for batch imports.
+calamine = { path = "vendor/calamine" }
+# CDP timestamps must decode with serde_json's arbitrary_precision enabled.
+chromiumoxide_types = { path = "vendor/chromiumoxide_types" }
 
 [workspace.package]
 edition = "2024"
-version = "1.1.11"
+version = "1.1.12"
 license = "MIT"
 rust-version = "1.100"
 

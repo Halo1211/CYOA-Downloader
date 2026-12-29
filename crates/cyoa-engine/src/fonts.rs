@@ -58,6 +58,18 @@ pub async fn download_fonts_with_client(
     folder: &Path,
     html: &str,
 ) -> Result<String, String> {
+    download_fonts_guarded(client, cancel, project, base_url, folder, html, None).await
+}
+
+pub(crate) async fn download_fonts_guarded(
+    client: &cyoa_net::client::FetchClient,
+    cancel: &tokio_util::sync::CancellationToken,
+    project: &str,
+    base_url: &str,
+    folder: &Path,
+    html: &str,
+    site: Option<&crate::output::SiteFolder>,
+) -> Result<String, String> {
     let mut fetch = crate::discover_net::ClientCafeFetch {
         client: client.clone(),
         handle: tokio::runtime::Handle::current(),
@@ -69,7 +81,7 @@ pub async fn download_fonts_with_client(
         folder.to_path_buf(),
         html.to_owned(),
     );
-    tokio::task::spawn_blocking(move || {
+    crate::output::spawn_site_blocking(site, move || {
         download_fonts_into_folder(&mut fetch, &project, &base_url, &folder, &html)
     })
     .await
@@ -433,6 +445,17 @@ pub fn download_fonts_into_folder(
     folder: &Path,
     html: &str,
 ) -> String {
+    download_fonts_with_budget(f, project, base_url, folder, html, MAX_FONT_TOTAL_BYTES)
+}
+
+fn download_fonts_with_budget(
+    f: &mut dyn FontFetch,
+    project: &str,
+    base_url: &str,
+    folder: &Path,
+    html: &str,
+    byte_budget: usize,
+) -> String {
     let fonts = find_font_urls(f, project, base_url, html);
     if fonts.is_empty() {
         tracing::info!("No fonts to download.");
@@ -465,7 +488,7 @@ pub fn download_fonts_into_folder(
             tracing::warn!("Font download cancelled; remaining fonts keep their URLs.");
             break;
         }
-        if total > MAX_FONT_TOTAL_BYTES {
+        if total >= byte_budget {
             tracing::warn!("Font download budget reached; remaining fonts keep their URLs.");
             break;
         }
@@ -481,8 +504,16 @@ pub fn download_fonts_into_folder(
             tracing::error!("  Font failed: {url} — empty font response");
             continue;
         }
+        if crate::fetch::looks_like_html(&response.body) {
+            tracing::warn!("  Font failed: {url} — received HTML instead of a font");
+            continue;
+        }
         if f.cancelled() {
             break;
+        }
+        if response.body.len() > byte_budget - total {
+            tracing::warn!("  Font exceeds the remaining download budget: {url}");
+            continue;
         }
         total += response.body.len();
         let parsed = crate::localize::py_urlparse(url);
@@ -571,10 +602,11 @@ pub fn download_fonts_into_folder(
     let mut result = String::new();
     let mut pos = 0;
     while pos < project.len() {
-        if let Some((from, to)) = replacements
-            .iter()
-            .find(|(from, _)| project[pos..].starts_with(from))
-        {
+        if let Some((from, to)) = replacements.iter().find(|(from, _)| {
+            project[pos..]
+                .strip_prefix(from)
+                .is_some_and(|rest| !crate::image_retry::continues_url(rest))
+        }) {
             result.push_str(to);
             pos += from.len();
         } else {
@@ -689,6 +721,58 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    #[test]
+    fn font_localization_preserves_a_failed_url_variant_and_rejects_html() {
+        let temp = tempfile::tempdir().unwrap();
+        let good = "https://f.test/Regular.woff2";
+        let variant = "https://f.test/Regular.woff2?weight=700";
+        let html = "https://f.test/Login.woff2";
+        let mut fetch = FixtureFetch {
+            sources: HashMap::new(),
+            binaries: HashMap::from([
+                (good.into(), json!("774f4632")),
+                (variant.into(), json!(404)),
+                (
+                    html.into(),
+                    json!(hex(b"<!-- notice --><body>Sign in</body>")),
+                ),
+            ]),
+        };
+        let input = json!({"fonts":[good, variant, html]}).to_string();
+        let result: Value = serde_json::from_str(&download_fonts_into_folder(
+            &mut fetch,
+            &input,
+            "https://f.test/",
+            temp.path(),
+            "",
+        ))
+        .unwrap();
+        assert_eq!(
+            result,
+            json!({"fonts":["fonts/Regular.woff2", variant, html]})
+        );
+        assert!(!temp.path().join("fonts/Login.woff2").exists());
+    }
+
+    #[test]
+    fn font_write_never_exceeds_the_remaining_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = "https://f.test/A.woff2";
+        let b = "https://f.test/B.woff2";
+        let mut fetch = FixtureFetch {
+            sources: HashMap::new(),
+            binaries: HashMap::from([(a.into(), json!("774f4632")), (b.into(), json!("774f4632"))]),
+        };
+        let input = json!({"fonts":[a,b]}).to_string();
+        let result =
+            download_fonts_with_budget(&mut fetch, &input, "https://f.test/", temp.path(), "", 6);
+        let saved: Vec<_> = std::fs::read_dir(temp.path().join("fonts"))
+            .unwrap()
+            .collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(result.matches("https://f.test/").count(), 1);
     }
     fn decode_hex(s: &str) -> Vec<u8> {
         s.as_bytes()

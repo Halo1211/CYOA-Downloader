@@ -6,7 +6,10 @@
 //! Unicode decimal integer strings and underscore float strings are untested.
 //! Portable export omits Python timestamp/redaction metadata and UI messages.
 use crate::atomic_io::{AtomicWriteError, atomic_write_text};
-use crate::secrets::{KeyringBackend, SecretBackend, SecretError, migrate_legacy_json};
+use crate::secrets::{
+    KeyringBackend, SecretBackend, SecretError, migrate_legacy_json, needs_legacy_migration,
+    same_legacy_credentials,
+};
 use serde_json::{Map, Value};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -551,26 +554,36 @@ impl SettingsStore {
                 defaults()
             }
         };
-        let mut migrated = self.values.clone();
-        migrate_legacy_json(&mut migrated, backend)?;
-        self.baseline.set(self.values.clone());
-        if migrated != self.values {
-            // The read above was unlocked and migration can be slow (keyring):
-            // re-read under the write lock and apply only the migration's
-            // changes, so a concurrent save is not overwritten.
+        if needs_legacy_migration(&self.values) {
+            // Re-read before touching the keyring. Another instance could
+            // already have migrated or changed these credentials.
             let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
-            let disk = match read(&self.path) {
-                Ok(Some(values)) => values,
-                Ok(None) => Settings::new(),
-                Err(_) => self.values.clone(),
-            };
-            let mut merged = merge_changes(&disk, &self.values, &migrated);
-            merged = normalize_loaded_settings(&merged, false);
-            migrate_legacy_json(&mut merged, backend)?;
-            self.write_locked(&merged)?;
-            self.baseline.set(merged.clone());
-            self.values = merged;
+            self.values = read(&self.path)?.unwrap_or_else(defaults);
+            if needs_legacy_migration(&self.values) {
+                let before = normalize_loaded_settings(&self.values, false);
+                let mut migrated = before.clone();
+                migrate_legacy_json(&mut migrated, backend)?;
+                // Older writers can ignore the lock. Merge unrelated changes
+                // and leave changed credentials on disk for a subsequent load.
+                let latest = read(&self.path)?.unwrap_or_else(defaults);
+                if !same_legacy_credentials(&self.values, &latest) {
+                    self.values = latest;
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "settings credentials changed during migration; reload to retry",
+                    )
+                    .into());
+                }
+                let merged = merge_changes(
+                    &normalize_loaded_settings(&latest, false),
+                    &before,
+                    &migrated,
+                );
+                self.write_locked(&merged)?;
+                self.values = merged;
+            }
         }
+        self.baseline.set(self.values.clone());
         Ok(&self.values)
     }
 
@@ -585,6 +598,7 @@ impl SettingsStore {
         let _file_lock = crate::atomic_io::lock_sibling(&self.path)?;
         let ours = match (self.baseline.get(), read(&self.path)) {
             (Some(baseline), Ok(Some(disk))) => merge_changes(&disk, &baseline, &self.values),
+            (_, Err(SettingsError::Io(error))) => return Err(error.into()),
             _ => self.values.clone(),
         };
         let mut values = normalize_loaded_settings(&ours, false);

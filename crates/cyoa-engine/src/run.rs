@@ -62,6 +62,43 @@ impl Drop for RunTempDir {
     }
 }
 
+pub(crate) async fn claim_site_folder(
+    base: PathBuf,
+    url: &str,
+    mode: &'static str,
+    archive_strategy: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<output::SiteFolder, RunError> {
+    let source = url.to_owned();
+    let context = archive_strategy.map(|strategy| {
+        let identity = cyoa_storage::resume::resume_job_key(url, strategy, mode);
+        format!("rust-mirror-v1:{identity}")
+    });
+    let worker_cancel = cancel.clone();
+    let folder = tokio::task::spawn_blocking(move || {
+        if worker_cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let root = context.as_ref().and_then(|_| {
+            cyoa_storage::archive_checkpoint::default_root()
+                .inspect_err(|error| tracing::warn!("Website checkpoint unavailable: {error}"))
+                .ok()
+        });
+        Ok(output::SiteFolder::claim_with_checkpoint(
+            &base,
+            &source,
+            mode,
+            root.as_deref().zip(context.as_deref()),
+        )?)
+    })
+    .await
+    .map_err(|e| RunError::OutputStage(format!("output folder worker failed: {e}")))??;
+    if cancel.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
+    Ok(folder)
+}
+
 /// CYOA.CAFE static-page export (`download_cyoa_cafe_static_record`).
 async fn static_cafe_record(
     opts: &RunOptions,
@@ -75,36 +112,52 @@ async fn static_cafe_record(
         opts.url.clone(),
     );
     let stem = output_stem(opts);
-    let site = output::unique_folder(&opts.output_dir.join(&stem));
-    let site_c = site.clone();
+    let base = opts.output_dir.join(&stem);
     let workers = opts.workers;
-    let outcome = tokio::task::spawn_blocking(move || -> Result<bool, RunError> {
-        let mut fetch = crate::discover_net::ClientCafeFetch {
-            client: c,
-            handle: h,
-            cancel: k,
-        };
-        let record = crate::cafe::fetch_cyoa_cafe_record(&mut fetch, &url, false);
-        if crate::cafe::classify_cyoa_cafe_record(record.as_ref()) != "static_pages" {
-            return Ok(false);
-        }
-        let Some(record) = record else {
-            return Ok(false);
-        };
-        tracing::info!(
-            "CYOA.CAFE static-page record detected → {}/",
-            site_c.display()
-        );
-        output::prepare_clean_output_folder(&site_c)?;
-        crate::cafe_static::download_static_record(&record, &site_c, &url, workers, &fetch)
-            .map_err(RunError::OutputStage)?;
-        Ok(true)
-    })
+    let outcome = tokio::task::spawn_blocking(
+        move || -> Result<Option<(output::SiteFolder, Vec<FailedAsset>)>, RunError> {
+            let mut fetch = crate::discover_net::ClientCafeFetch {
+                client: c,
+                handle: h,
+                cancel: k,
+            };
+            let record = crate::cafe::fetch_cyoa_cafe_record(&mut fetch, &url, false);
+            if crate::cafe::classify_cyoa_cafe_record(record.as_ref()) != "static_pages" {
+                return Ok(None);
+            }
+            let Some(record) = record else {
+                return Ok(None);
+            };
+            if fetch.cancel.is_cancelled() {
+                return Err(RunError::Cancelled);
+            }
+            let folder = output::SiteFolder::claim(&base, &url, "cafe-static")?;
+            tracing::info!(
+                "CYOA.CAFE static-page record detected → {}/",
+                folder.path().display()
+            );
+            let manifest = crate::cafe_static::download_static_record(
+                &record,
+                folder.path(),
+                &url,
+                workers,
+                &fetch,
+            );
+            if fetch.cancel.is_cancelled() {
+                return Err(RunError::Cancelled);
+            }
+            let failures = crate::cafe_static::failed_assets(
+                &record,
+                &manifest.map_err(RunError::OutputStage)?,
+            );
+            Ok(Some((folder, failures)))
+        },
+    )
     .await
     .map_err(|e| RunError::OutputStage(format!("static gallery worker failed: {e}")))??;
-    if !outcome {
+    let Some((folder, failed_assets)) = outcome else {
         return Ok(None);
-    }
+    };
     // A cancelled fetch looks like an ordinary page failure inside the static
     // downloader; never zip/report a partial gallery as success.
     if cancel.is_cancelled() {
@@ -115,22 +168,26 @@ async fn static_cafe_record(
         OutputMode::IccZip | OutputMode::PureZip | OutputMode::Zip | OutputMode::Both
     );
     let written = {
-        let (site_b, stem_b, out_b) = (site.clone(), stem.clone(), opts.output_dir.clone());
-        let zip_b = zip;
+        let (stem_b, out_b) = (stem.clone(), opts.output_dir.clone());
         let cancel_b = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            output::finalize_site_folder_cancellable(&site_b, &stem_b, zip_b, &out_b, &|| {
-                cancel_b.is_cancelled()
+        let result = folder
+            .spawn_blocking(move |site| {
+                output::finalize_site_folder_cancellable(site, &stem_b, zip, &out_b, &|| {
+                    cancel_b.is_cancelled()
+                })
             })
-        })
-        .await
-        .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))??
+            .await
+            .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))?;
+        if result.is_err() && cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        result?
     };
     tracing::info!("CYOA.CAFE static archive complete.");
     Ok(Some(RunReport {
         stem,
-        written_paths: vec![written.unwrap_or(site)],
-        failed_assets: Vec::new(),
+        written_paths: vec![written.unwrap_or_else(|| folder.path().to_path_buf())],
+        failed_assets,
     }))
 }
 
@@ -369,6 +426,8 @@ pub struct RunOptions {
     pub cache_dir: Option<PathBuf>,
     /// Python setting `image_cache_max_mb` (default 2048).
     pub cache_limit_mb: u64,
+    /// Shared download history. Frontends opt in to persistence.
+    pub history_path: Option<PathBuf>,
     /// Optional output name (Python `file_name`; cleaned like Python).
     pub file_name: Option<String>,
     /// F-016 proxy profile for this run.
@@ -508,6 +567,7 @@ impl Default for RunOptions {
             wait_time: 60,
             cache_dir: cyoa_storage::cache::ImageCache::default_root(),
             cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
+            history_path: None,
             file_name: None,
             proxy: ProxyConfig::disabled(),
             dns: None,
@@ -656,6 +716,9 @@ pub async fn run_download(
     cancel: CancellationToken,
     progress: Option<Sender<Progress>>,
 ) -> Result<RunReport, RunError> {
+    if cancel.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
     let url = Url::parse(&opts.url).map_err(|_| RunError::InvalidUrl)?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(RunError::InvalidUrl);
@@ -687,6 +750,89 @@ pub async fn run_download(
         ..ClientConfig::default()
     })
     .map_err(|e| RunError::OutputDirectory(std::io::Error::other(e.to_string())))?;
+    let result = run_with_client(opts, client.clone(), cancel.clone(), progress).await;
+    if let Some(path) = &opts.history_path
+        && let Ok(report) = &result
+        && !report.written_paths.is_empty()
+    {
+        record_completed_download(path.clone(), opts.mode, &report.stem, &client, url, &cancel)
+            .await;
+    }
+    result
+}
+
+async fn record_completed_download(
+    path: PathBuf,
+    mode: OutputMode,
+    stem: &str,
+    client: &FetchClient,
+    url: Url,
+    cancel: &CancellationToken,
+) {
+    use cyoa_storage::history::{merge_history_metadata, record_history};
+
+    let mode = match mode {
+        OutputMode::Embed => "embed",
+        OutputMode::Zip => "zip",
+        OutputMode::Both => "both",
+        OutputMode::IccZip => "website_zip",
+        OutputMode::IccFolder => "website_folder",
+        OutputMode::PureZip => "pure_website_zip",
+        OutputMode::PureFolder => "pure_website_folder",
+    };
+    static NEXT_HISTORY_ID: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let id = format!(
+        "{:x}-{:x}-{:x}",
+        time.as_nanos(),
+        std::process::id(),
+        NEXT_HISTORY_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let (entry_path, entry_url, entry_id, stem) =
+        (path.clone(), url.to_string(), id.clone(), stem.to_owned());
+    let written = tokio::task::spawn_blocking(move || {
+        record_history(
+            entry_path,
+            &entry_url,
+            &stem,
+            mode,
+            true,
+            crate::reports::local_isoformat,
+            &entry_id,
+        )
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!("Could not write download history: {error}");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!("Download history worker failed: {error}");
+            return;
+        }
+    }
+    let probe = crate::updates::probe_history_baseline(client, &url, cancel).await;
+    match tokio::task::spawn_blocking(move || {
+        merge_history_metadata(&path, url.as_str(), &id, probe)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("Could not save download history metadata: {error}"),
+        Err(error) => tracing::warn!("Download history metadata worker failed: {error}"),
+    }
+}
+
+async fn run_with_client(
+    opts: &RunOptions,
+    client: FetchClient,
+    cancel: CancellationToken,
+    progress: Option<Sender<Progress>>,
+) -> Result<RunReport, RunError> {
     // CYOA.CAFE static-page records (orchestrator.py 354-372) export the
     // PocketBase page files directly as an offline gallery. They carry no
     // project data, so every mode uses the gallery: the JSON/ZIP modes
@@ -767,10 +913,7 @@ pub async fn run_download(
                 "cyoap_vue probe: no dist/platform.json + dist/nodes/list.json pair found; falling back."
             ),
             Err(e) if e == crate::cyoap::CYOAP_CANCELLED => return Err(RunError::Cancelled),
-            Err(e) if opts.engine == Engine::CyoapVue => return Err(RunError::Website(e)),
-            Err(e) => tracing::warn!(
-                "cyoap_vue auto probe failed, falling back to standard resolver: {e}"
-            ),
+            Err(e) => return Err(RunError::Website(e)),
         }
     }
     let discovered = match discover_net::get_project_source(&client, &opts.url, &cancel).await {
@@ -1243,8 +1386,27 @@ mod temp_dir_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_download_does_not_create_the_output_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let output_dir = parent.path().join("cancelled");
+        let opts = RunOptions {
+            url: "https://example.test/game/".into(),
+            output_dir: output_dir.clone(),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            run_download(&opts, cancel, None).await,
+            Err(RunError::Cancelled)
+        ));
+        assert!(!output_dir.exists());
+    }
 
     #[test]
     fn viewer_route_is_the_asset_base() {

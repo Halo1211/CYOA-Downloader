@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 pub const MANIFEST_NAME: &str = "cyoa_manifest.json";
@@ -19,23 +20,28 @@ const REPORTS: &[&str] = &[
     "skipped_youtube_audio.txt",
 ];
 
-fn digest(path: &Path) -> Option<String> {
+fn digest(path: &Path) -> Option<(String, u64)> {
+    if !regular_file(path) {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let mut h = Sha256::new();
     let mut b = vec![0; 1 << 20];
+    let mut length = 0u64;
     loop {
         let n = f.read(&mut b).ok()?;
         if n == 0 {
             break;
         }
         h.update(&b[..n]);
+        length = length.checked_add(n as u64)?;
     }
     let mut hex = String::with_capacity(64);
     for byte in h.finalize() {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
-    Some(hex)
+    Some((hex, length))
 }
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
@@ -46,8 +52,26 @@ fn rel(root: &Path, p: &Path) -> String {
 fn rel_manifest(root: &Path, p: &Path) -> String {
     rel(root, p).replace('\\', "/")
 }
+
+fn portable_path(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    // On Unix, a literal backslash can be part of a component. Treating it
+    // as a separator would merge two unrelated files into one manifest key.
+    if !relative
+        .components()
+        .all(|part| part.as_os_str().to_str().is_some_and(|s| !s.contains('\\')))
+    {
+        return false;
+    }
+    cyoa_core::paths::safe_archive_rel_path(&rel_manifest(root, path), false).is_ok()
+}
 fn is_link(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    cyoa_core::paths::is_link_or_junction(p)
+}
+fn regular_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) && !is_link(p)
 }
 fn contained(root: &Path, p: &Path) -> bool {
     root.canonicalize()
@@ -55,29 +79,26 @@ fn contained(root: &Path, p: &Path) -> bool {
         .zip(p.canonicalize().ok())
         .is_some_and(|(a, b)| b.starts_with(a))
 }
-fn walk(root: &Path, report: bool) -> (Vec<PathBuf>, Vec<String>) {
+fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut todo = vec![root.to_path_buf()];
     let mut files = Vec::new();
     let mut issues = Vec::new();
     while let Some(d) = todo.pop() {
         // An unreadable directory or entry must not let an incomplete scan pass.
         let Ok(rd) = std::fs::read_dir(&d) else {
-            if report {
-                issues.push(format!(
-                    "unreadable directory in package: {}",
-                    rel(root, &d)
-                ));
-            }
+            issues.push(format!(
+                "unreadable directory in package: {}",
+                rel(root, &d)
+            ));
             continue;
         };
         let mut es = Vec::new();
         for e in rd {
             match e {
                 Ok(e) => es.push(e),
-                Err(_) if report => {
+                Err(_) => {
                     issues.push(format!("unreadable entry in package: {}", rel(root, &d)));
                 }
-                Err(_) => {}
             }
         }
         es.sort_by_key(|e| e.file_name());
@@ -85,28 +106,26 @@ fn walk(root: &Path, report: bool) -> (Vec<PathBuf>, Vec<String>) {
         for e in es {
             let p = e.path();
             let Ok(ft) = e.file_type() else {
-                if report {
-                    issues.push(format!("unreadable entry in package: {}", rel(root, &p)));
-                }
+                issues.push(format!("unreadable entry in package: {}", rel(root, &p)));
                 continue;
             };
             if ft.is_dir() {
                 if is_link(&p) || !contained(root, &p) {
-                    if report {
-                        issues.push(format!(
-                            "linked/outside directory in package: {}",
-                            rel(root, &p)
-                        ))
-                    }
-                } else {
+                    issues.push(format!(
+                        "linked/outside directory in package: {}",
+                        rel(root, &p)
+                    ));
+                } else if !crate::output::is_site_lock_directory(&p) {
                     dirs.push(p)
                 }
             } else if is_link(&p) || !contained(root, &p) {
-                if report {
-                    issues.push(format!("linked/outside file in package: {}", rel(root, &p)))
-                }
+                issues.push(format!("linked/outside file in package: {}", rel(root, &p)));
+            } else if ft.is_file() && portable_path(root, &p) {
+                files.push(p);
+            } else if ft.is_file() {
+                issues.push(format!("non-portable path in package: {}", rel(root, &p)));
             } else {
-                files.push(p)
+                issues.push(format!("non-regular entry in package: {}", rel(root, &p)));
             }
         }
         dirs.reverse();
@@ -162,25 +181,30 @@ pub fn write_package_manifest(folder: &Path) -> (bool, String) {
     let root = folder
         .canonicalize()
         .unwrap_or_else(|_| folder.to_path_buf());
+    if crate::output::is_incomplete(&root) {
+        return (
+            false,
+            "FAIL  download did not finish; manifest was not written".into(),
+        );
+    }
     let mp = root.join(MANIFEST_NAME);
-    let (files, _) = walk(&root, false);
+    let (files, issues) = walk(&root);
+    if let Some(issue) = issues.first() {
+        return (false, format!("FAIL  {issue}; manifest was not written"));
+    }
     let mut entries = BTreeMap::new();
     let mut skipped = 0;
     for p in files {
         if p == mp {
             continue;
         }
-        let Some(hash) = digest(&p) else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(m) = std::fs::metadata(&p) else {
+        let Some((hash, size)) = digest(&p) else {
             skipped += 1;
             continue;
         };
         entries.insert(
             rel_manifest(&root, &p),
-            serde_json::json!({"sha256":hash,"size":m.len()}),
+            serde_json::json!({"sha256":hash,"size":size}),
         );
     }
     if skipped > 0 {
@@ -203,8 +227,11 @@ pub fn write_package_manifest(folder: &Path) -> (bool, String) {
     )
 }
 fn load_manifest(root: &Path) -> Option<Value> {
-    let v: Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(MANIFEST_NAME)).ok()?).ok()?;
+    let path = root.join(MANIFEST_NAME);
+    if !regular_file(&path) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     if v.is_object() && v["files"].is_object() {
         Some(v)
     } else {
@@ -251,16 +278,19 @@ fn optional_icon(s: &str) -> bool {
             .any(|x| b.starts_with(x))
 }
 fn valid_asset_ref(s: &str) -> bool {
-    regex::Regex::new(r"(?i)\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico|tiff?|mp3|ogg|wav|m4a|aac|opus|flac|mp4|webm|woff2?|ttf|otf|eot)(?:[?#].*)?$").is_ok_and(|r|r.is_match(s))
+    static ASSET_REF: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico|tiff?|mp3|ogg|wav|m4a|aac|opus|flac|mp4|webm|woff2?|ttf|otf|eot)(?:[?#].*)?$").ok()
+    });
+    ASSET_REF.as_ref().is_some_and(|r| r.is_match(s))
 }
-fn string_values(v: &Value) -> Vec<String> {
+fn string_values(v: &Value) -> Vec<&str> {
     let mut out = Vec::new();
     let mut stack = vec![v];
     while let Some(x) = stack.pop() {
         match x {
             Value::Object(m) => stack.extend(m.values()),
             Value::Array(a) => stack.extend(a),
-            Value::String(s) => out.push(s.clone()),
+            Value::String(s) => out.push(s.as_str()),
             _ => (),
         }
     }
@@ -297,7 +327,7 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
     let root = folder
         .canonicalize()
         .unwrap_or_else(|_| folder.to_path_buf());
-    let (all, mut link_issues) = walk(&root, true);
+    let (all, mut link_issues) = walk(&root);
     issues.append(&mut link_issues);
     if all.is_empty() {
         lines.extend([String::new(), "FAIL  folder is empty".into()]);
@@ -350,12 +380,10 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
     let pj = root.join("project.json");
     // A linked project.json was already flagged by the walk: never read it.
     if pj.is_file() && !is_link(&pj) && contained(&root, &pj) {
-        match std::fs::read_to_string(&pj)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        {
+        match std::fs::read_to_string(&pj).ok().and_then(|s| {
+            serde_json::from_str::<Value>(s.strip_prefix('\u{feff}').unwrap_or(&s)).ok()
+        }) {
             Some(v) => {
-                project = Some(v.clone());
                 if v.is_object() && cyoa_parse::project::looks_like_project_object(&v) {
                     lines.push("OK    project.json parses + looks like a project".into())
                 } else if v.is_object() {
@@ -363,6 +391,7 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
                 } else {
                     issues.push("project.json is valid JSON but not an object".into())
                 }
+                project = Some(v);
             }
             None => issues.push("project.json failed to parse: expected valid UTF-8 JSON".into()),
         }
@@ -410,7 +439,10 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
                     errors += 1
                 }
                 Ok(p) => {
-                    safe.insert(p, e);
+                    if safe.insert(p, e).is_some() {
+                        issues.push(format!("duplicate file path in manifest: {raw}"));
+                        errors += 1;
+                    }
                 }
             }
         }
@@ -445,16 +477,15 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
                 continue;
             }
             let path = root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if let Some(got) = digest(&path) {
-                if want.is_some_and(|w| w.to_lowercase() != got) {
-                    corrupt.push(p.clone())
-                }
-            } else {
+            let Some((got, actual_size)) = digest(&path) else {
                 issues.push(format!("unreadable checksummed file: {p}"));
                 errors += 1;
                 continue;
+            };
+            if want.is_some_and(|w| !w.eq_ignore_ascii_case(&got)) {
+                corrupt.push(p.clone());
             }
-            if size.and_then(Value::as_u64) != std::fs::metadata(&path).ok().map(|x| x.len()) {
+            if size.and_then(Value::as_u64) != Some(actual_size) {
                 sizes.push(p)
             }
         }
@@ -526,15 +557,15 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         folded_bases.insert(b.to_lowercase());
     }
     let mut missing_refs = Vec::<(String, String)>::new();
+    let mut missing_seen = HashSet::new();
     let mut checked = 0;
     if let Some(v) = project {
         for r in string_values(&v) {
             let r = r.trim();
-            let l = r.to_lowercase();
-            if ["http:", "https:", "data:", "//"]
-                .iter()
-                .any(|p| l.starts_with(p))
-                || !valid_asset_ref(r)
+            if ["http:", "https:", "data:", "//"].iter().any(|p| {
+                r.get(..p.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(p))
+            }) || !valid_asset_ref(r)
             {
                 continue;
             }
@@ -559,7 +590,7 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
                     issues.push(format!(
                         "asset reference case mismatch: {r}  (referenced by project.json)"
                     ))
-                } else if !missing_refs.iter().any(|x| x.0 == r) {
+                } else if missing_seen.insert(r.to_owned()) {
                     missing_refs.push((r.to_owned(), "project.json".into()))
                 }
             }
@@ -571,7 +602,7 @@ pub fn verify_output_package(folder: &Path) -> (bool, String) {
         let (src, r) = label
             .split_once(" → ")
             .map_or(("website files", label.as_str()), |(a, b)| (a, b));
-        if !missing_refs.iter().any(|x| x.0 == r) {
+        if missing_seen.insert(r.to_owned()) {
             missing_refs.push((r.into(), src.into()))
         }
     }
@@ -708,8 +739,7 @@ fn join_parts(dir: &str, rel: &str) -> String {
 fn read_report(root: &Path, name: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     let p = root.join(name);
-    let meta = std::fs::symlink_metadata(&p).ok()?;
-    if !meta.file_type().is_file() {
+    if !regular_file(&p) {
         return None;
     }
     let mut buf = Vec::new();
@@ -764,6 +794,64 @@ fn gone_at_source(root: &Path) -> Vec<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::chunks_exact_to_as_chunks)]
 mod tests {
+    #[test]
+    fn verification_accepts_a_project_with_a_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("project.json"),
+            "\u{feff}{\"rows\":[],\"styling\":{},\"pointTypes\":[]}",
+        )
+        .unwrap();
+        let (ok, report) = super::verify_output_package(dir.path());
+        assert!(ok, "{report}");
+        assert!(report.contains("project.json parses"));
+    }
+    #[test]
+    fn checksum_verification_rejects_two_spellings_of_the_same_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/file.txt"), "example").unwrap();
+        assert!(write_package_manifest(root).0);
+        let mut manifest = load_manifest(root).unwrap();
+        let entry = manifest["files"]["assets/file.txt"].clone();
+        manifest["files"][r"assets\file.txt"] = entry;
+        manifest["file_count"] = 2.into();
+        std::fs::write(root.join(MANIFEST_NAME), manifest.to_string()).unwrap();
+        let (ok, report) = verify_output_package(root);
+        assert!(!ok);
+        assert!(
+            report.contains("duplicate file path in manifest"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn checksum_manifest_does_not_replace_an_existing_manifest_on_interrupted_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("index.html"), "example").unwrap();
+        assert!(write_package_manifest(root).0);
+        let manifest = std::fs::read(root.join(MANIFEST_NAME)).unwrap();
+        std::fs::write(root.join(crate::output::INCOMPLETE_MARKER), "interrupted").unwrap();
+        let (ok, report) = write_package_manifest(root);
+        assert!(!ok);
+        assert!(report.contains("download did not finish"));
+        assert_eq!(std::fs::read(root.join(MANIFEST_NAME)).unwrap(), manifest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_manifest_rejects_literal_backslash_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/file.txt"), "nested").unwrap();
+        std::fs::write(root.join(r"assets\file.txt"), "separate file").unwrap();
+        assert!(!write_package_manifest(root).0);
+        assert!(!root.join(MANIFEST_NAME).exists());
+    }
+
     #[test]
     fn gone_matching_is_exact() {
         assert!(gone_status(" HTTP 404"));

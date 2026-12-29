@@ -1476,6 +1476,14 @@ async fn async_main() -> ExitCode {
         cyoa_engine::icc::ArchivePolicy::from_settings(&effective)
     };
     let batch_mode = args.list.is_some();
+    let cancel = CancellationToken::new();
+    let signal_cancel = cancel.clone();
+    tokio::spawn(async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => signal_cancel.cancel(),
+            Err(e) => eprintln!("warning: Ctrl-C handler unavailable: {e}"),
+        }
+    });
     // cli.py 762-771: --itch-only runs itch-dl alone (mirror web) and exits.
     if args.itch_only {
         let url = args
@@ -1487,13 +1495,7 @@ async fn async_main() -> ExitCode {
             eprintln!("error: --itch-only requires one http(s) itch.io URL and no --list.");
             return ExitCode::from(2);
         }
-        let cancel_c = CancellationToken::new();
-        let on_ctrl_c = cancel_c.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                on_ctrl_c.cancel();
-            }
-        });
+        let cancel_c = cancel.clone();
         let (out, parallel) = (args.output.clone(), args.itch_parallel);
         // itch.py prepare_html5=True: HTML5 ZIPs become offline folders.
         let html5 = cyoa_engine::offline_viewer::NetworkAssetFetcher::new(
@@ -1519,6 +1521,9 @@ async fn async_main() -> ExitCode {
             )
         })
         .await;
+        if cancel.is_cancelled() {
+            return ExitCode::from(130);
+        }
         return match result {
             Ok(Ok(r)) => {
                 tracing::info!("[itch] {}", r.message);
@@ -1561,15 +1566,15 @@ async fn async_main() -> ExitCode {
                 http2,
                 ..Default::default()
             }) {
-                Ok(client) => {
-                    Ok(
-                        batch::import_batch_source(&client, &source, &CancellationToken::new())
-                            .await,
-                    )
-                }
+                Ok(client) => batch::import_remote_list(&client, &source, &cancel)
+                    .await
+                    .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             }
         };
+        if cancel.is_cancelled() {
+            return ExitCode::from(130);
+        }
         match imported {
             Ok(items) if !items.is_empty() => {
                 eprintln!("Batch file    : {source}");
@@ -1608,16 +1613,6 @@ async fn async_main() -> ExitCode {
             mode: String::new(),
         }]
     };
-
-    let cancel = CancellationToken::new();
-    let signal_cancel = cancel.clone();
-    tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => signal_cancel.cancel(),
-            // No interrupt happened; keep downloading and report real results.
-            Err(e) => eprintln!("warning: Ctrl-C handler unavailable: {e}"),
-        }
-    });
 
     let total = items.len();
     let mut ok = 0usize;
@@ -1694,6 +1689,7 @@ async fn async_main() -> ExitCode {
         let options = RunOptions {
             url: item.url.clone(),
             output_dir: args.output.clone(),
+            history_path: cyoa_storage::history::default_history_path(),
             mode,
             workers: args.workers,
             wait_time: args.wait_time,

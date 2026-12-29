@@ -3,6 +3,15 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
+## v1.1.12 — December 30, 2026
+
+- ICC and Pure Website resume verified assets after an interrupted download. SQLite checkpoints also cover assets saved by Deep Scan.
+- Image cache writes track disk usage across processes and scan less often. Cache clearing and eviction preserve consistent state after errors.
+- Batch imports stream Unicode text and sparse spreadsheets. CSV delimiter detection handles leading comments, and queue exports stream to an atomic destination.
+- The desktop handles large queues and pre-flight results in smaller batches, and preserves download history for update checks.
+- Project parsing keeps exact large JSON and JSON5 integers. Browser capture handles DevTools timestamps and skips covered controls during safe interactions.
+- Asset recovery preserves existing manifests and reports, and package verification accepts a UTF-8 BOM.
+
 ## v1.1.11 — December 24, 2026
 
 ### Maintenance

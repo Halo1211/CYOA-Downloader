@@ -2,10 +2,10 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpListener,
-    path::PathBuf,
-    process::{Command, Output},
-    sync::atomic::{AtomicU64, Ordering},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -85,10 +85,39 @@ impl ServerHandle {
 }
 
 fn mock_server() -> (String, ServerHandle) {
+    let (root, handle) = spawn_mock_server(|path, stream| {
+        let (status, content_type, body): (&str, &str, &[u8]) = match path {
+            "/project.json" => (
+                "200 OK",
+                "application/json",
+                br#"{"rows":[{"image":"/a.png"},{"image":"/b.png"},{"image":"/missing.png"}],"points":123456789012345678901234567890,"negative":-18446744073709551617}"#,
+            ),
+            "/a.png" => ("200 OK", "image/png", b"first image bytes"),
+            "/b.png" => ("200 OK", "image/png", b"second image bytes"),
+            _ => ("404 Not Found", "text/plain", b"not found"),
+        };
+        reply(stream, status, content_type, body);
+    });
+    (format!("{root}/project.json"), handle)
+}
+
+fn reply(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn spawn_mock_server(
+    mut handle_request: impl FnMut(&str, &mut TcpStream) + Send + 'static,
+) -> (String, ServerHandle) {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_flag = stop.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/project.json", listener.local_addr().unwrap());
+    let base = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let worker = thread::spawn(move || {
         let started = Instant::now();
@@ -104,19 +133,7 @@ fn mock_server() -> (String, ServerHandle) {
                     let n = stream.read(&mut request).unwrap_or(0);
                     let line = String::from_utf8_lossy(&request[..n]);
                     let path = line.split_whitespace().nth(1).unwrap_or("/");
-                    let (status, content_type, body): (&str, &str, &[u8]) = match path {
-                        "/project.json" => ("200 OK", "application/json", br#"{"rows":[{"image":"/a.png"},{"image":"/b.png"},{"image":"/missing.png"}]}"#),
-                        "/a.png" => ("200 OK", "image/png", b"first image bytes"),
-                        "/b.png" => ("200 OK", "image/png", b"second image bytes"),
-                        _ => ("404 Not Found", "text/plain", b"not found"),
-                    };
-                    let header = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(body);
-                    let _ = stream.flush();
+                    handle_request(path, &mut stream);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10))
@@ -134,14 +151,198 @@ fn mock_server() -> (String, ServerHandle) {
     )
 }
 
+struct ArchiveChild(Child);
+
+impl ArchiveChild {
+    fn start(mode: &str, url: &str, root: &Path, profile: &str) -> Self {
+        let profile = root.join(profile);
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_cyoa-downloader"))
+                .env("USERPROFILE", &profile)
+                .env("HOME", &profile)
+                .args([
+                    mode,
+                    "--archive-strategy",
+                    "classic",
+                    "--no-deep-scan",
+                    "--no-ytdlp",
+                    "--output",
+                ])
+                .arg(root.join("archives"))
+                .args([url, "same-name"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn assert_success(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                let mut stderr = String::new();
+                self.0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                assert!(status.success(), "{stderr}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "website download timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ArchiveChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn collision_and_crash_restart(mode: &str, cyoap: bool) {
+    const MARKER: &str = ".cyoa_download_incomplete";
+    let dir = temp_dir();
+    let (notify, held) = std::sync::mpsc::sync_channel(1);
+    let mut notify = Some(notify);
+    let counts = std::sync::Arc::new(std::array::from_fn::<_, 3, _>(|_| AtomicUsize::new(0)));
+    let seen = counts.clone();
+    let (url, server) = spawn_mock_server(move |path, stream| {
+        if let Some(index) = [
+            "/first/reuse.png",
+            "/first/no-store.png",
+            "/first/tampered.png",
+        ]
+        .iter()
+        .position(|asset| path == *asset)
+        {
+            seen[index].fetch_add(1, Ordering::Relaxed);
+            if index == 1 {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: no-store\r\nContent-Length: 11\r\nConnection: close\r\n\r\nimage bytes");
+            } else {
+                reply(stream, "200 OK", "image/png", b"image bytes");
+            }
+            return;
+        }
+        if path == "/first/hold.png"
+            && let Some(notify) = notify.take()
+        {
+            let _ = notify.send(stream.try_clone().unwrap());
+            return;
+        }
+        if cyoap && path.ends_with("/dist/platform.json") {
+            reply(stream, "200 OK", "application/json", b"{}");
+        } else if cyoap && path.ends_with("/dist/nodes/list.json") {
+            reply(stream, "200 OK", "application/json", b"[]");
+        } else if path.ends_with("/project.json") {
+            reply(stream, "200 OK", "application/json", br##"{"rows":[{"id":"r1","title":"Test row","objects":[{"id":"o1","title":"Test choice"}]}],"pointTypes":[{"name":"Points"}],"styling":{"bg":"#fff"}}"##);
+        } else if path.ends_with("/hold.png") {
+            reply(stream, "200 OK", "image/png", b"test image");
+        } else if matches!(path, "/first/" | "/second/") {
+            let first_assets = if path == "/first/" && !cyoap {
+                r#"<img src="reuse.png"><img src="no-store.png"><img src="tampered.png">"#
+            } else {
+                ""
+            };
+            let body = format!(
+                "<html><head><title>{path}</title></head><body>{first_assets}<img src=\"hold.png\"></body></html>"
+            );
+            reply(stream, "200 OK", "text/html", body.as_bytes());
+        } else {
+            reply(stream, "404 Not Found", "text/plain", b"not found");
+        }
+    });
+    let first_url = format!("{url}/first/");
+    let second_url = format!("{url}/second/");
+    let base = dir.join("archives/same-name");
+    let sibling = dir.join("archives/same-name_1");
+    let (first_entry, second_entry) = if cyoap {
+        ("first/index.html", "second/index.html")
+    } else {
+        ("index.html", "index.html")
+    };
+    let mut first = ArchiveChild::start(mode, &first_url, &dir, "first-profile");
+    let connection = held.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(base.join(MARKER).is_file());
+    let partial = base.join("partial.txt");
+    fs::write(&partial, "first process").unwrap();
+
+    let mut second = ArchiveChild::start(mode, &second_url, &dir, "second-profile");
+    second.assert_success();
+    assert!(first.0.try_wait().unwrap().is_none());
+    assert_eq!(fs::read_to_string(&partial).unwrap(), "first process");
+    assert!(base.join(MARKER).is_file());
+    let second_index = fs::read_to_string(sibling.join(second_entry)).unwrap();
+    assert!(second_index.contains("/second/"));
+    assert!(!sibling.join(MARKER).exists());
+
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+    drop(connection);
+    assert!(base.join(MARKER).is_file());
+    if !cyoap {
+        fs::write(base.join("tampered.png"), b"wrong bytes").unwrap();
+        assert_eq!(
+            counts.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [1, 1, 1]
+        );
+    }
+    ArchiveChild::start(mode, &first_url, &dir, "first-profile").assert_success();
+    if !cyoap {
+        assert_eq!(
+            counts.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [1, 2, 2]
+        );
+        assert_eq!(fs::read(base.join("tampered.png")).unwrap(), b"image bytes");
+        let root = dir.join("first-profile/.cyoa_downloader/archive-checkpoints");
+        let db = cyoa_storage::archive_checkpoint::path_for(&base, &root).unwrap();
+        assert!(db.is_file());
+        assert!(cyoa_storage::archive_checkpoint::source(&db).is_empty());
+    }
+    assert!(
+        fs::read_to_string(base.join(first_entry))
+            .unwrap()
+            .contains("/first/")
+    );
+    assert!(!partial.exists());
+    assert!(!base.join(MARKER).exists());
+    assert_eq!(
+        fs::read_to_string(sibling.join(second_entry)).unwrap(),
+        second_index
+    );
+    assert!(!dir.join("archives/same-name_2").exists());
+    server.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn icc_same_name_isolated_and_restartable_after_process_crash() {
+    collision_and_crash_restart("--icc-folder", false);
+}
+
+#[test]
+fn pure_website_same_name_isolated_and_restartable_after_process_crash() {
+    collision_and_crash_restart("--pure-website-folder", false);
+}
+
+#[test]
+fn autodetected_cyoap_same_name_isolated_and_restartable_after_process_crash() {
+    collision_and_crash_restart("--icc-folder", true);
+}
+
 #[test]
 fn both_mode_embeds_and_zips_without_overwriting() {
     let output_dir = temp_dir();
+    let profile = temp_dir();
     let (url, worker) = mock_server();
     for _ in 0..2 {
         let out = Command::new(env!("CARGO_BIN_EXE_cyoa-downloader"))
-            .env("USERPROFILE", test_home())
-            .env("HOME", test_home())
+            .env("USERPROFILE", &profile)
+            .env("HOME", &profile)
             .args(["--both", "--threads", "2", "--wait", "0", "--output"])
             .arg(&output_dir)
             .arg(&url)
@@ -154,9 +355,23 @@ fn both_mode_embeds_and_zips_without_overwriting() {
         );
     }
     worker.join().unwrap();
+    let history =
+        cyoa_storage::history::load_history(profile.join(".cyoa_downloader/download_history.json"));
+    let entry = &history[&url];
+    assert_eq!(entry["success"], true);
+    assert_eq!(entry["mode"], "both");
+    assert_eq!(entry["filename"], "project.json");
+    assert_eq!(entry["metadata_state"], "ready");
+    assert!(
+        entry["content_length"]
+            .as_str()
+            .is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n > 0))
+    );
     let embedded = fs::read_to_string(output_dir.join("project.json.json")).unwrap();
     assert!(embedded.contains("data:image/png;base64,"));
     assert!(embedded.contains("/missing.png"));
+    assert!(embedded.contains("123456789012345678901234567890"));
+    assert!(embedded.contains("-18446744073709551617"));
     assert!(output_dir.join("project.json_1.json").exists());
     assert!(output_dir.join("project.json_original.json").exists());
     assert!(output_dir.join("project.json_metadata.json").exists());

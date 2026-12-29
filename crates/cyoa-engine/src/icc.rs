@@ -49,9 +49,16 @@ pub struct IccRun<'a> {
 
 impl IccRun<'_> {
     pub async fn run(self) -> Result<RunReport, RunError> {
-        let site = output::unique_folder(&self.output_dir.join(&self.stem));
+        let folder = crate::run::claim_site_folder(
+            self.output_dir.join(&self.stem),
+            self.entry_url,
+            "icc",
+            Some(&self.policy.strategy),
+            &self.cancel,
+        )
+        .await?;
+        let site = folder.path().to_path_buf();
         tracing::info!("Downloading full website → {}/", site.display());
-        output::prepare_clean_output_folder(&site)?;
 
         // 1. Mirror the viewer (blocking client calls run off the async workers).
         let (entry, base) = (self.entry_url.to_owned(), self.source.base_url.clone());
@@ -84,22 +91,25 @@ impl IccRun<'_> {
         let policy = self.policy.clone();
         let workers = self.workers;
         let ai_rt = self.ctx.ai.clone();
-        let sink = tokio::task::spawn_blocking(move || {
-            let mut sink =
-                MirrorSink::new(site_c, &entry, &base, client, handle, cancel, 512 << 20);
-            sink.workers = workers;
-            sink.archive_strategy = policy.strategy.clone();
-            sink.deep_limits = policy.deep_limits;
-            sink.ai = ai_rt;
-            let result = sink.download_site(pre_deep_scan).map(|()| {
-                // run_archive_extensions: Smart crawls same-story routes,
-                // Browser also captures runtime assets.
-                sink.run_archive_stages(&policy.strategy, &policy)
-            });
-            (sink, result)
-        })
-        .await
-        .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
+        let checkpoint_folder = folder.clone();
+        let sink = folder
+            .spawn_blocking(move |_| {
+                let mut sink =
+                    MirrorSink::new(site_c, &entry, &base, client, handle, cancel, 512 << 20);
+                sink.attach_checkpoint(&checkpoint_folder);
+                sink.workers = workers;
+                sink.archive_strategy = policy.strategy.clone();
+                sink.deep_limits = policy.deep_limits;
+                sink.ai = ai_rt;
+                let result = sink.download_site(pre_deep_scan).map(|()| {
+                    // run_archive_extensions: Smart crawls same-story routes,
+                    // Browser also captures runtime assets.
+                    sink.run_archive_stages(&policy.strategy, &policy)
+                });
+                (sink, result)
+            })
+            .await
+            .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
         let (mut sink, crawl) = (sink.0, sink.1.map_err(RunError::OutputStage)?);
         if self.cancel.is_cancelled() {
             return Err(RunError::Cancelled);
@@ -111,13 +121,14 @@ impl IccRun<'_> {
         }
 
         let working = if self.fonts {
-            crate::fonts::download_fonts_with_client(
+            crate::fonts::download_fonts_guarded(
                 &self.client,
                 &self.cancel,
                 &self.source.project_json,
                 &self.source.base_url,
                 &site,
                 "",
+                Some(&folder),
             )
             .await
             .map_err(RunError::OutputStage)?
@@ -138,12 +149,13 @@ impl IccRun<'_> {
             youtube: Some(self.audio.clone()),
             ..Default::default()
         };
-        let mut processed = pipeline::process_images(
+        let mut processed = pipeline::process_images_guarded(
             &working,
             &self.source.base_url,
             self.ctx.clone(),
             &opts,
             self.progress.clone(),
+            Some(&folder),
         )
         .await?;
         for (name, label) in [("images", "website images"), ("audio", "website audio")] {
@@ -169,7 +181,7 @@ impl IccRun<'_> {
 
         // 3. project.json + second pass (blocking file/network work).
         let (project_url, dl) = (self.source.project_url.clone(), processed.dl_str.clone());
-        let mut sink = tokio::task::spawn_blocking(move || {
+        let mut sink = folder.spawn_blocking(move |_| {
             let r = sink.write_project_payload(&project_url, &dl);
             if r.is_ok() {
                 if trust_project {
@@ -194,7 +206,22 @@ impl IccRun<'_> {
         } else if self.deep_scan {
             // File walking/parsing is blocking work: run it on a blocking
             // thread that drives the async fetches via the runtime handle.
-            let skip: BTreeSet<String> = processed.resolved_urls.iter().cloned().collect();
+            let skip: BTreeSet<String> = processed
+                .resolved_urls
+                .iter()
+                .cloned()
+                .chain(
+                    folder
+                        .resume_assets
+                        .keys()
+                        .filter(|url| {
+                            url::Url::parse(url).is_ok_and(|url| {
+                                self.client.browser_session_state(&[url]).1.is_empty()
+                            })
+                        })
+                        .cloned(),
+                )
+                .collect();
             let (site_c, base, client, cancel, workers) = (
                 site.clone(),
                 self.source.base_url.clone(),
@@ -205,26 +232,29 @@ impl IccRun<'_> {
             let handle = tokio::runtime::Handle::current();
             let ai = self.ctx.ai.clone();
             let deep_limits = self.policy.deep_limits;
-            let deep = tokio::task::spawn_blocking(move || {
-                let mut sources = HashMap::new();
-                handle.block_on(
-                    DeepScan {
-                        folder: &site_c,
-                        base_url: &base,
-                        client: &client,
-                        cancel: &cancel,
-                        max_workers: workers,
-                        skip_urls: &skip,
-                        exclude_relative_paths: &["project.json"],
-                        source_urls: &mut sources,
-                        ai,
-                        limits: deep_limits,
-                    }
-                    .run(),
-                )
-            })
-            .await
-            .map_err(|e| RunError::OutputStage(format!("deep scan worker failed: {e}")))?;
+            let checkpoint = folder.checkpoint.clone();
+            let deep = folder
+                .spawn_blocking(move |_| {
+                    let mut sources = HashMap::new();
+                    handle.block_on(
+                        DeepScan {
+                            folder: &site_c,
+                            base_url: &base,
+                            client: &client,
+                            cancel: &cancel,
+                            max_workers: workers,
+                            skip_urls: &skip,
+                            exclude_relative_paths: &["project.json"],
+                            source_urls: &mut sources,
+                            ai,
+                            limits: deep_limits,
+                            checkpoint: checkpoint.as_deref(),
+                        }
+                        .run(),
+                    )
+                })
+                .await
+                .map_err(|e| RunError::OutputStage(format!("deep scan worker failed: {e}")))?;
             processed.failed.extend(
                 deep.failed
                     .into_iter()
@@ -256,17 +286,18 @@ impl IccRun<'_> {
                 self.ctx.wayback,
             );
             let (site_c, base) = (site.clone(), self.source.base_url.clone());
-            let outcome = tokio::task::spawn_blocking(move || {
-                let templates = crate::modernizer::resolve_registered_viewer_templates(
-                    &cyoa_integrations::offline_viewers::viewers_dir(),
-                );
-                crate::modernizer::modernize_site(
-                    &site_c, &site_c, None, &templates, &base, &fetcher,
-                )
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+            let outcome = folder
+                .spawn_blocking(move |_| {
+                    let templates = crate::modernizer::resolve_registered_viewer_templates(
+                        &cyoa_integrations::offline_viewers::viewers_dir(),
+                    );
+                    crate::modernizer::modernize_site(
+                        &site_c, &site_c, None, &templates, &base, &fetcher,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
             match outcome {
                 Ok(m) => tracing::info!(
                     "Offline website modernization: family={} strategy={} status={}",
@@ -286,24 +317,30 @@ impl IccRun<'_> {
         // 5. Manifest, integrity, finalize.
         let project_url = self.source.project_url.clone();
         let site_c = site.clone();
-        let check = tokio::task::spawn_blocking(move || {
-            sink.close_browser();
-            sink.repair_missing_references();
-            let manifest = sink.write_manifest(&project_url);
-            let result = integrity::validate_integrity(&site_c);
-            if let Err(e) = integrity::append_to_backup_report(&site_c, &result) {
-                tracing::debug!("integrity report append failed: {e}");
-            }
-            manifest.map(|_| std::mem::take(&mut sink.failed))
-        })
-        .await
-        .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
+        let check = folder
+            .spawn_blocking(move |_| {
+                sink.close_browser();
+                sink.repair_missing_references();
+                let manifest = sink.write_manifest(&project_url);
+                let result = integrity::validate_integrity(&site_c);
+                if let Err(e) = integrity::append_to_backup_report(&site_c, &result) {
+                    tracing::debug!("integrity report append failed: {e}");
+                }
+                manifest.map(|_| std::mem::take(&mut sink.failed))
+            })
+            .await
+            .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
         let mut mirror_failed = check.map_err(RunError::OutputStage)?;
         if let Some(crawl) = crawl {
             mirror_failed.extend(crawl.failed);
         }
-        let recovered =
-            crate::website_recovery::auto_recover_site(&site, &self.client, &self.cancel).await;
+        let recovered = crate::website_recovery::auto_recover_site_guarded(
+            &site,
+            &self.client,
+            &self.cancel,
+            Some(&folder),
+        )
+        .await;
         let failed_assets = crate::website_recovery::archive_failures(
             &site,
             processed.failed,
@@ -314,17 +351,26 @@ impl IccRun<'_> {
             return Err(RunError::Cancelled);
         }
         let zip = {
-            let (site_b, stem_b, out_b) =
-                (site.clone(), self.stem.clone(), self.output_dir.clone());
+            let (stem_b, out_b) = (self.stem.clone(), self.output_dir.clone());
             let zip_b = self.zip;
             let cancel_b = self.cancel.clone();
-            let done = tokio::task::spawn_blocking(move || {
-                output::finalize_site_folder_cancellable(&site_b, &stem_b, zip_b, &out_b, &|| {
-                    cancel_b.is_cancelled()
+            let checkpoint_folder = folder.clone();
+            let done = folder
+                .spawn_blocking(move |site| {
+                    let result = output::finalize_site_folder_cancellable(
+                        site,
+                        &stem_b,
+                        zip_b,
+                        &out_b,
+                        &|| cancel_b.is_cancelled(),
+                    );
+                    if result.is_ok() {
+                        checkpoint_folder.finish_checkpoint();
+                    }
+                    result
                 })
-            })
-            .await
-            .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))?;
+                .await
+                .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))?;
             if done.is_err() && self.cancel.is_cancelled() {
                 return Err(RunError::Cancelled);
             }

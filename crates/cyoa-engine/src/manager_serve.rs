@@ -28,6 +28,35 @@ const MEDIA_SUFFIXES: [&str; 16] = [
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".mp3", ".ogg", ".wav", ".m4a",
     ".mp4", ".webm", ".woff", ".woff2", ".ttf",
 ];
+const COMPLETE_MARKER: &str = ".complete";
+
+fn cached_entry(cache_root: &Path) -> Option<PathBuf> {
+    let marker = cache_root.join(COMPLETE_MARKER);
+    if !marker.is_file() || is_link(&marker) {
+        return None;
+    }
+    let text = fs::read_to_string(marker).ok()?;
+    let entry = if text.is_empty() {
+        "manager_offline/index.html"
+    } else {
+        text.as_str()
+    };
+    let path = cyoa_core::paths::safe_archive_join(cache_root.to_str()?, entry, false).ok()?;
+    path.is_file().then_some(path)
+}
+
+fn lock_preview(
+    project_cache: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<crate::output::SiteFolder, String> {
+    crate::output::SiteFolder::lock_cancellable(project_cache, cancel).map_err(|error| {
+        if cancel.is_cancelled() {
+            "Cancelled".into()
+        } else {
+            error.to_string()
+        }
+    })
+}
 
 fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -138,6 +167,7 @@ pub fn prepare_cyoa_manager_serve_folder_cancellable(
             Ok(())
         }
     };
+    cancelled()?;
     // Python registers bundled viewers before choosing one.
     crate::viewer_registry::auto_register_bundled_viewers_default();
     let project = fs::canonicalize(project_json_path).map_err(|e| e.to_string())?;
@@ -241,30 +271,35 @@ pub fn prepare_cyoa_manager_serve_folder_cancellable(
     }
     cancelled()?;
     let cache_key = hex(&Sha256::digest(project.to_string_lossy().as_bytes()))[..16].to_owned();
-    let cache_root = temp_root
+    let project_cache = std::path::absolute(temp_root)
+        .map_err(|e| e.to_string())?
         .join("cyoa-downloader-manager-preview")
-        .join(cache_key)
-        .join(&hex(&sig.finalize())[..16]);
-    let cached = cache_root.join("manager_offline").join("index.html");
-    // Only a build that finished every step is reused.
-    let complete_marker = cache_root.join(".complete");
-    if cached.is_file() && complete_marker.is_file() {
-        let cached_json = cache_root.join("manager_offline").join("project.json");
+        .join(cache_key);
+    // All versions of one project share the source asset cache.
+    let _lease = lock_preview(&project_cache, cancel)?;
+    cancelled()?;
+    let cache_root = project_cache.join(&hex(&sig.finalize())[..16]);
+    if is_link(&project_cache) || is_link(&cache_root) {
+        return Err("Manager preview cache must be a regular directory".into());
+    }
+    if let Some(index) = cached_entry(&cache_root) {
+        let site = index
+            .parent()
+            .ok_or("Manager preview entry has no directory")?;
+        let cached_json = site.join("project.json");
         if !cached_json.is_file() {
-            fs::write(&cached_json, &project_text).map_err(|e| e.to_string())?;
+            cyoa_storage::atomic_io::atomic_write_text(&cached_json, &project_text)
+                .map_err(|e| e.to_string())?;
         }
-        return Ok(cache_root.join("manager_offline"));
+        return Ok(site.to_path_buf());
     }
     // An interrupted earlier build is rebuilt from scratch.
     if cache_root.exists() {
-        let _ = fs::remove_dir_all(&cache_root);
+        fs::remove_dir_all(&cache_root).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&cache_root).map_err(|e| e.to_string())?;
     cancelled()?;
-    let shared_assets = cache_root
-        .parent()
-        .unwrap_or(&cache_root)
-        .join("shared-source-assets");
+    let shared_assets = project_cache.join("shared-source-assets");
     let index = apply_offline_viewer(ApplyOptions {
         viewers_dir,
         output_dir: &cache_root,
@@ -281,6 +316,12 @@ pub fn prepare_cyoa_manager_serve_folder_cancellable(
     })
     .ok_or("Unable to build a local viewer for the CYOA Manager project")?;
     let site = index.parent().unwrap_or(&cache_root).to_path_buf();
+    if site != cache_root.join("manager_offline") {
+        for (name, source) in &asset_dirs {
+            cancelled()?;
+            cyoa_core::paths::copytree_merge_safe(source, &site.join(name), name);
+        }
+    }
     for asset in &root_media {
         cancelled()?;
         if let Some(name) = asset.file_name() {
@@ -308,9 +349,53 @@ pub fn prepare_cyoa_manager_serve_folder_cancellable(
     });
     cancelled()?;
     if copied_all {
-        fs::write(&complete_marker, b"").map_err(|e| e.to_string())?;
+        let entry = index
+            .strip_prefix(&cache_root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        cyoa_storage::atomic_io::atomic_write_text(cache_root.join(COMPLETE_MARKER), &entry)
+            .map_err(|e| e.to_string())?;
     } else {
         tracing::warn!("Manager preview build is missing copied assets; it will be rebuilt");
     }
     Ok(site)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn waiting_for_a_preview_build_can_be_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let preview = temp.path().join("project");
+        let active = lock_preview(&preview, &CancellationToken::new()).unwrap();
+        let cancel = CancellationToken::new();
+        let (started, starting) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                started.send(()).unwrap();
+                done.send(lock_preview(&preview, &cancel).err()).unwrap();
+            });
+            starting.recv().unwrap();
+            let was_pending = result
+                .recv_timeout(std::time::Duration::from_millis(75))
+                .is_err();
+            cancel.cancel();
+            assert!(was_pending);
+            assert_eq!(
+                result
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap()
+                    .as_deref(),
+                Some("Cancelled")
+            );
+        });
+        drop(active);
+        assert!(lock_preview(&preview, &CancellationToken::new()).is_ok());
+    }
 }

@@ -104,7 +104,7 @@ fn sanitize(limit: f64) -> f64 {
 #[derive(Debug, Default)]
 struct DomainState {
     backoff: HashMap<String, DomainBackoff>,
-    last_slot: HashMap<String, Instant>,
+    slots: HashMap<String, Arc<Mutex<Option<Instant>>>>,
 }
 
 /// Per-domain spacing + adaptive backoff (Python `_domain_throttle`,
@@ -146,35 +146,47 @@ impl DomainThrottle {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reserve the next slot for the domain, then wait without holding any lock.
+    /// Wait in order for this domain. Only requests that reach their turn
+    /// advance its clock, so cancelled jobs leave no gaps in the schedule.
     pub async fn wait_turn(
         &self,
         url: &str,
         cancel: &CancellationToken,
     ) -> Result<(), ThrottleError> {
+        if cancel.is_cancelled() {
+            return Err(ThrottleError::Cancelled);
+        }
         let Some(domain) = netloc(url) else {
             return Ok(());
         };
         let now = Instant::now();
-        let reserved_at = {
+        let (slot, backoff) = {
             let mut state = self.lock();
             let backoff = state
                 .backoff
                 .get(&domain)
                 .map_or(0.0, |b| b.seconds.max(0.0));
-            let interval = Duration::try_from_secs_f64(self.min_interval).unwrap_or_default();
-            let backoff = Duration::try_from_secs_f64(backoff).unwrap_or_default();
-            let mut reserved = now.max(now + backoff);
-            if let Some(previous) = state.last_slot.get(&domain) {
-                reserved = reserved.max(*previous + interval);
-            }
-            state.last_slot.insert(domain, reserved);
-            reserved
+            (state.slots.entry(domain).or_default().clone(), backoff)
         };
-        let wait = reserved_at.saturating_duration_since(now).as_secs_f64();
-        if wait > 0.0 {
-            cancel_aware_sleep(wait, cancel).await?;
+        let mut last = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ThrottleError::Cancelled),
+            last = slot.lock() => last,
+        };
+        let interval = Duration::try_from_secs_f64(self.min_interval).unwrap_or_default();
+        let backoff = Duration::try_from_secs_f64(backoff).unwrap_or_default();
+        let mut ready_at = now + backoff;
+        if let Some(next) = last.and_then(|last| last.checked_add(interval)) {
+            ready_at = ready_at.max(next);
         }
+        if ready_at > Instant::now() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ThrottleError::Cancelled),
+                () = tokio::time::sleep_until(ready_at) => {},
+            }
+        }
+        *last = Some(Instant::now());
         Ok(())
     }
 
@@ -287,5 +299,27 @@ mod tests {
             netloc("https://User:P@Host.test:8443/a").unwrap(),
             "user:p@host.test:8443"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_requests_do_not_delay_the_next_domain_turn() {
+        let throttle = DomainThrottle::new(1.0);
+        let url = "https://example.test/image.png";
+        let active = CancellationToken::new();
+        let cancelled = CancellationToken::new();
+        throttle.wait_turn(url, &active).await.unwrap();
+        let start = Instant::now();
+        let mut first = std::pin::pin!(throttle.wait_turn(url, &cancelled));
+        let mut second = std::pin::pin!(throttle.wait_turn(url, &active));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        cancelled.cancel();
+        assert_eq!(first.await, Err(ThrottleError::Cancelled));
+        assert_eq!(
+            throttle.wait_turn(url, &cancelled).await,
+            Err(ThrottleError::Cancelled)
+        );
+        second.await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 }

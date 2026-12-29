@@ -65,6 +65,9 @@ fn tree(root: &Path, home: &Path) -> BTreeMap<String, Vec<u8>> {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd {
             let p = e.unwrap().path();
+            if p.file_name().is_some_and(|n| n == ".cyoa-site-locks") {
+                continue;
+            }
             if p.is_dir() {
                 stack.push(p);
             } else if p.file_name().is_some_and(|n| n == ".complete") {
@@ -210,4 +213,55 @@ fn manager_serve_matches_python() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn manager_serve_reuses_a_nested_viewer_entry_across_calls() {
+    use std::io::Write;
+
+    let f: Value =
+        serde_json::from_str(include_str!("../../../fixtures/manager_serve.json")).unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let viewers = root.join("viewers");
+    fs::create_dir(&viewers).unwrap();
+    let mut manifest = f["manifest"].clone();
+    manifest["orig"]["entry_point"] = "web/index.html".into();
+    fs::write(viewers.join("viewers.json"), manifest.to_string()).unwrap();
+    let mut archive = zip::ZipWriter::new(fs::File::create(viewers.join("orig.zip")).unwrap());
+    archive
+        .start_file("web/index.html", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive
+        .write_all(b"<html><head></head><body></body></html>")
+        .unwrap();
+    archive
+        .start_file("viewer.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(b"viewer").unwrap();
+    archive.finish().unwrap();
+
+    let project = root.join("project.json");
+    fs::write(&project, r#"{"rows": [], "pointTypes": [], "styling": {}}"#).unwrap();
+    fs::create_dir(root.join("images")).unwrap();
+    fs::write(root.join("images/cover.png"), "local asset").unwrap();
+    let fake = Fake {
+        web: BTreeMap::new(),
+        requested: RefCell::new(Vec::new()),
+    };
+    let temp = root.join("preview");
+    let first = prepare_cyoa_manager_serve_folder(&project, &viewers, &temp, &fake).unwrap();
+    assert!(first.ends_with("manager_offline/web"));
+    assert!(first.join("index.html").is_file());
+    assert_eq!(
+        fs::read_to_string(first.join("images/cover.png")).unwrap(),
+        "local asset"
+    );
+    fs::write(first.join("sentinel.txt"), "still serving").unwrap();
+    let reused = prepare_cyoa_manager_serve_folder(&project, &viewers, &temp, &fake).unwrap();
+    assert_eq!(reused, first);
+    assert_eq!(
+        fs::read_to_string(reused.join("sentinel.txt")).unwrap(),
+        "still serving"
+    );
 }

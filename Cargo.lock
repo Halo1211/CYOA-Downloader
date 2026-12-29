@@ -588,8 +588,6 @@ dependencies = [
 [[package]]
 name = "calamine"
 version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f431b67cba6122a1f7d26b7adafc71bbdf07026095fe811f5efc025d8748e1d8"
 dependencies = [
  "atoi_simd",
  "byteorder",
@@ -739,8 +737,6 @@ dependencies = [
 [[package]]
 name = "chromiumoxide_types"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "678d5146e74f16fc4a41978b275af572cd913de1f10270d2b93b6c276bc57d80"
 dependencies = [
  "serde",
  "serde_json",
@@ -1074,7 +1070,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1115,7 +1111,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cyoa-cli"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "clap",
  "cyoa-core",
@@ -1131,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "cyoa-core"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "percent-encoding",
  "regex",
@@ -1143,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "cyoa-desktop"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "csv",
  "cyoa-core",
@@ -1165,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "cyoa-engine"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -1198,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "cyoa-integrations"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "cyoa-core",
  "cyoa-net",
@@ -1207,6 +1203,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -1223,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "cyoa-net"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "bytes",
  "cookie",
@@ -1247,12 +1244,13 @@ dependencies = [
 
 [[package]]
 name = "cyoa-parse"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "cyoa-core",
  "cyoa-net",
  "encoding_rs",
  "json5",
+ "num-bigint",
  "regex",
  "scraper",
  "serde",
@@ -1263,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "cyoa-storage"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "cyoa-core",
  "keyring",

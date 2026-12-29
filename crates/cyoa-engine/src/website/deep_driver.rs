@@ -170,6 +170,7 @@ pub struct DeepScan<'a> {
     pub ai: Option<Arc<crate::ai_run::AiRuntime>>,
     /// Round/candidate/size/request/byte caps (settings `deep_scan_*`).
     pub limits: DeepScanLimits,
+    pub(crate) checkpoint: Option<&'a cyoa_storage::archive_checkpoint::ArchiveCheckpoint>,
 }
 
 /// `rel`, or `stem_N.ext` when another URL already wrote a file whose name
@@ -280,9 +281,24 @@ async fn resolves_internal_cross_origin(url: &str, base: &str) -> bool {
 /// Result of one `_try_fetch`.
 struct Fetched {
     url: String,
-    content: Option<Vec<u8>>,
+    content: Option<StagedAsset>,
     status: u16,
     effective: Option<String>,
+    error: Option<&'static str>,
+}
+
+struct StagedAsset {
+    directory: tempfile::TempDir,
+    size: u64,
+    prefix: Vec<u8>,
+    reusable: bool,
+    mime: String,
+}
+
+impl StagedAsset {
+    fn path(&self) -> PathBuf {
+        self.directory.path().join("body")
+    }
 }
 
 async fn try_fetch(
@@ -298,6 +314,7 @@ async fn try_fetch(
         content: None,
         status,
         effective: None,
+        error: None,
     };
     // Recovery copies are evidence, never fetched.
     if deep_scan_url_to_local(&url, &base, None)
@@ -350,22 +367,57 @@ async fn try_fetch(
             url.clone()
         }
     };
-    match FetchClient::bytes(resp, max_file_bytes).await {
-        Ok(bytes) => {
-            // A zero-byte image is never usable (empty CSS/JS can be legitimate).
-            if (bytes.is_empty() && mime.starts_with("image/"))
-                || crate::localize::asset_is_error_document(&mime, &bytes, false)
-            {
-                return none(200);
-            }
-            Fetched {
-                url: url.clone(),
-                content: Some(bytes.to_vec()),
-                status: 200,
-                effective: Some(effective),
-            }
-        }
-        Err(_) => none(0),
+    let Ok(directory) = tempfile::tempdir() else {
+        return none(0);
+    };
+    let mut staged = StagedAsset {
+        directory,
+        size: 0,
+        prefix: Vec::new(),
+        reusable: request == url
+            && super::mirror::reusable_checkpoint_response(&client, &parsed, &resp),
+        mime: mime.clone(),
+    };
+    let body = staged.path();
+    let Ok(size) = client
+        .download_to(resp, &body, max_file_bytes, None, &cancel)
+        .await
+    else {
+        return none(0);
+    };
+    use tokio::io::AsyncReadExt;
+    let Ok(file) = tokio::fs::File::open(&body).await else {
+        return none(0);
+    };
+    if file
+        .take(512)
+        .read_to_end(&mut staged.prefix)
+        .await
+        .is_err()
+    {
+        return none(0);
+    }
+    staged.size = size;
+    // An empty image is unusable. CSS and JS may be intentionally empty.
+    let invalid = if size == 0 && mime.to_ascii_lowercase().starts_with("image/") {
+        Some("response is an empty image")
+    } else if crate::localize::asset_is_error_document(&mime, &staged.prefix, false) {
+        Some("response is an HTML/error document")
+    } else {
+        None
+    };
+    if let Some(error) = invalid {
+        return Fetched {
+            error: Some(error),
+            ..none(200)
+        };
+    }
+    Fetched {
+        url,
+        content: Some(staged),
+        status: 200,
+        effective: Some(effective),
+        error: None,
     }
 }
 
@@ -434,6 +486,15 @@ struct State {
 }
 
 impl State {
+    fn reserve_requests(&mut self, wanted: usize) -> usize {
+        if self.budget_exhausted() {
+            return 0;
+        }
+        let allowed = wanted.min(self.limits.max_requests - self.requests);
+        self.requests += allowed;
+        allowed
+    }
+
     fn budget_exhausted(&self) -> bool {
         let out = self.requests >= self.limits.max_requests
             || self.total_bytes >= self.limits.max_total_bytes;
@@ -441,6 +502,13 @@ impl State {
             tracing::warn!("[deep scan] request/byte budget exhausted; stopping");
         }
         out
+    }
+
+    fn report_invalid_response(&mut self, fetched: &Fetched, base: &str) {
+        if let Some(error) = fetched.error {
+            let path = deep_scan_url_to_local(&fetched.url, base, None);
+            self.record_failure(&fetched.url, &path, error);
+        }
     }
 
     /// A 404 for a path guessed from script text that cannot be a file of
@@ -687,10 +755,10 @@ impl DeepScan<'_> {
 
     /// `_deep_scan_rel_for_content` + write + `_remember_download`.
     fn save(&mut self, st: &mut State, f: &Fetched, label: &str) -> bool {
-        let Some(content) = f.content.as_deref() else {
+        let Some(content) = f.content.as_ref() else {
             return false;
         };
-        if crate::localize::asset_is_error_document("", content, true) {
+        if crate::localize::asset_is_error_document("", &content.prefix, true) {
             let hint = deep_scan_url_to_local(&f.url, self.base_url, None);
             st.record_failure(
                 &f.url,
@@ -702,9 +770,13 @@ impl DeepScan<'_> {
         }
         let rel = unclaimed_rel(
             &st.claimed,
-            local_or_basename(&f.url, self.base_url, Some(content)),
+            local_or_basename(&f.url, self.base_url, Some(&content.prefix)),
             &f.url,
         );
+        if content.size > st.limits.max_total_bytes.saturating_sub(st.total_bytes) {
+            st.record_failure(&f.url, &rel, "deep scan archive byte budget exceeded");
+            return false;
+        }
         let root = self.folder.to_string_lossy();
         let local = match cyoa_core::paths::safe_archive_join(&root, &rel, false) {
             Ok(p) => p,
@@ -718,12 +790,22 @@ impl DeepScan<'_> {
             .map_or(Ok(()), std::fs::create_dir_all)
             .map_err(|e| e.to_string())
             .and_then(|()| {
-                cyoa_storage::atomic_io::atomic_write_bytes(&local, content)
+                cyoa_storage::atomic_io::atomic_copy_file(content.path(), &local)
                     .map_err(|e| e.to_string())
             });
         match written {
             Ok(_) => {
-                st.total_bytes = st.total_bytes.saturating_add(content.len() as u64);
+                if let Some(checkpoint) = self.checkpoint {
+                    super::mirror::checkpoint_asset(
+                        checkpoint,
+                        &f.url,
+                        &local,
+                        f.effective.as_deref().unwrap_or(&f.url),
+                        super::kind_from(&f.url, &content.mime, ""),
+                        content.reusable,
+                    );
+                }
+                st.total_bytes += content.size;
                 st.downloaded.insert(f.url.clone(), rel.clone());
                 st.disk_files.insert(rel.clone());
                 st.claimed
@@ -780,17 +862,24 @@ impl DeepScan<'_> {
         // Bounded batches like the main round (Sol review: memory bound).
         let batch = self.max_workers.clamp(1, 8) * 2;
         'ai: for chunk in fresh.chunks(batch) {
-            if self.cancel.is_cancelled() || st.budget_exhausted() {
+            if self.cancel.is_cancelled() {
                 break;
             }
-            st.requests += chunk.len();
-            for f in self.fetch_many(chunk.to_vec(), &st.request_urls).await {
+            let count = st.reserve_requests(chunk.len());
+            if count == 0 {
+                break;
+            }
+            for f in self
+                .fetch_many(chunk[..count].to_vec(), &st.request_urls)
+                .await
+            {
                 if self.cancel.is_cancelled() {
                     break 'ai;
                 }
                 if f.content.is_some() && self.save(st, &f, "AI ✓") {
                     saved += 1;
                 }
+                st.report_invalid_response(&f, self.base_url);
             }
         }
         tracing::info!("[AI scan] Done — {saved} new asset(s)");
@@ -872,17 +961,20 @@ impl DeepScan<'_> {
             let mut saved = 0usize;
             let mut vite_retry: Vec<String> = Vec::new();
             let mut vite_origin: HashMap<String, (String, u16)> = HashMap::new();
-            // Bounded batches: at most workers*2 bodies in memory, each saved
-            // before the next batch starts (Python iter_bounded_results).
+            // Stage at most workers*2 bodies on disk per batch.
             let batch = self.max_workers.clamp(1, 8) * 2;
-            let chunks: Vec<Vec<String>> =
-                to_download.chunks(batch).map(<[String]>::to_vec).collect();
-            for chunk in chunks {
-                if self.cancel.is_cancelled() || st.budget_exhausted() {
+            for chunk in to_download.chunks(batch) {
+                if self.cancel.is_cancelled() {
                     break;
                 }
-                st.requests += chunk.len();
-                for f in self.fetch_many(chunk, &st.request_urls).await {
+                let count = st.reserve_requests(chunk.len());
+                if count == 0 {
+                    break;
+                }
+                for f in self
+                    .fetch_many(chunk[..count].to_vec(), &st.request_urls)
+                    .await
+                {
                     if self.cancel.is_cancelled() {
                         break;
                     }
@@ -893,34 +985,37 @@ impl DeepScan<'_> {
                         continue;
                     }
                     if f.status == 200 {
+                        st.report_invalid_response(&f, self.base_url);
                         continue;
                     }
-                    if let Some(alt) = css_root_fallback(&st, &f.url, self.base_url) {
+                    let css_fallback = css_root_fallback(&st, &f.url, self.base_url);
+                    if let Some(alt) = css_fallback {
                         let alt_rel = local_or_basename(&alt, self.base_url, None);
                         if st.downloaded.contains_key(&alt) || st.disk_files.contains(&alt_rel) {
                             continue;
                         }
-                        st.known.insert(alt.clone());
-                        st.requests += 1;
-                        let r = self
-                            .fetch_many(vec![alt], &st.request_urls)
-                            .await
-                            .into_iter()
-                            .next();
-                        if let Some(r) = r.filter(|r| r.content.is_some())
-                            && self.save(&mut st, &r, "✓ CSS root")
-                        {
-                            saved += 1;
-                            continue;
+                        if st.reserve_requests(1) == 1 {
+                            st.known.insert(alt.clone());
+                            let r = self
+                                .fetch_many(vec![alt], &st.request_urls)
+                                .await
+                                .into_iter()
+                                .next();
+                            if let Some(r) = r.filter(|r| r.content.is_some())
+                                && self.save(&mut st, &r, "✓ CSS root")
+                            {
+                                saved += 1;
+                                continue;
+                            }
                         }
                     }
                     if let Some(alt) =
                         super::deep_scan::repeated_dir_fallback(&f.url, self.base_url)
                             .map(|u| canonical_scan_url(&u))
                             .filter(|u| !st.known.contains(u))
+                        && st.reserve_requests(1) == 1
                     {
                         st.known.insert(alt.clone());
-                        st.requests += 1;
                         let r = self
                             .fetch_many(vec![alt], &st.request_urls)
                             .await
@@ -933,9 +1028,10 @@ impl DeepScan<'_> {
                             continue;
                         }
                     }
-                    if let Some(route) = viewer_route_asset_fallback(&f.url, self.base_url) {
+                    if let Some(route) = viewer_route_asset_fallback(&f.url, self.base_url)
+                        && st.reserve_requests(1) == 1
+                    {
                         st.known.insert(route.clone());
-                        st.requests += 1;
                         let r = self
                             .fetch_many(vec![route], &st.request_urls)
                             .await
@@ -983,20 +1079,31 @@ impl DeepScan<'_> {
                 }
             }
             // Bounded batches like the main round (Sol review: memory bound).
-            let vite_batches: Vec<Vec<String>> =
-                vite_retry.chunks(batch).map(<[String]>::to_vec).collect();
-            for vite_chunk in vite_batches {
+            for vite_chunk in vite_retry.chunks(batch) {
                 // Same request/byte budget as the main round.
-                if self.cancel.is_cancelled() || st.budget_exhausted() {
+                if self.cancel.is_cancelled() {
                     break;
                 }
-                st.requests += vite_chunk.len();
-                for f in self.fetch_many(vite_chunk, &st.request_urls).await {
+                let count = st.reserve_requests(vite_chunk.len());
+                for skipped in &vite_chunk[count..] {
+                    if let Some((orig, _)) = vite_origin.get(skipped) {
+                        let rel = deep_scan_url_to_local(orig, self.base_url, None);
+                        st.record_failure(
+                            orig,
+                            &rel,
+                            "deep scan budget exhausted before Vite fallback",
+                        );
+                    }
+                }
+                for f in self
+                    .fetch_many(vite_chunk[..count].to_vec(), &st.request_urls)
+                    .await
+                {
                     if f.content.is_some() {
                         if self.save(&mut st, &f, "✓ Vite") {
                             saved += 1;
                         }
-                    } else if f.status != 200 {
+                    } else if f.status != 200 || f.error.is_some() {
                         let (orig, orig_status) = vite_origin
                             .get(&f.url)
                             .cloned()
@@ -1007,7 +1114,8 @@ impl DeepScan<'_> {
                         } else {
                             f.status
                         };
-                        st.record_failure(&orig, &rel, &http_error(status));
+                        let reason = f.error.map_or_else(|| http_error(status), str::to_owned);
+                        st.record_failure(&orig, &rel, &reason);
                     }
                 }
             }
@@ -1110,6 +1218,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_asset_keeps_only_a_prefix_and_distinguishes_error_pages() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let large = vec![b'x'; 4 * 1024 * 1024];
+        for (name, response) in [
+            (
+                "/large.png",
+                ResponseTemplate::new(200).set_body_raw(large, "image/png"),
+            ),
+            (
+                "/error.png",
+                ResponseTemplate::new(200).set_body_raw(b"<html>try again</html>", "image/png"),
+            ),
+        ] {
+            Mock::given(path(name))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let base = server.uri();
+        let client = FetchClient::new(ClientConfig {
+            policy: DestinationPolicy {
+                origin: Some(base.parse().unwrap()),
+                allow_internal: true,
+            },
+            proxy: cyoa_net::proxy::ProxyConfig::disabled(),
+            ..Default::default()
+        })
+        .unwrap();
+        let fetch = |name: &str| {
+            let url = format!("{base}{name}");
+            try_fetch(
+                client.clone(),
+                CancellationToken::new(),
+                url.clone(),
+                url,
+                base.clone(),
+                8 * 1024 * 1024,
+            )
+        };
+        let fetched = fetch("/large.png").await;
+        let stage = fetched.content.unwrap();
+        let path = stage.path();
+        assert_eq!(stage.prefix.len(), 512);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4 * 1024 * 1024);
+        drop(stage);
+        assert!(!path.exists());
+        let invalid = fetch("/error.png").await;
+        assert!(invalid.content.is_none());
+        assert_eq!(invalid.error, Some("response is an HTML/error document"));
+    }
+
+    #[tokio::test]
+    async fn deep_scan_respects_request_and_saved_byte_budgets_with_a_batch() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(b"PNG", "image/png"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoints = tempfile::tempdir().unwrap();
+        let base = format!("{}/game/", server.uri());
+        let checkpoint = cyoa_storage::archive_checkpoint::ArchiveCheckpoint::open(
+            dir.path(),
+            checkpoints.path(),
+            "deep-test",
+            false,
+            &base,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            r#"<img src="one.png"><img src="two.png"><img src="three.png">"#,
+        )
+        .unwrap();
+        let client = FetchClient::new(ClientConfig {
+            policy: DestinationPolicy {
+                origin: Some(Url::parse(&base).unwrap()),
+                allow_internal: true,
+            },
+            proxy: cyoa_net::proxy::ProxyConfig::disabled(),
+            ..Default::default()
+        })
+        .unwrap();
+        let outcome = DeepScan {
+            folder: dir.path(),
+            base_url: &base,
+            client: &client,
+            cancel: &CancellationToken::new(),
+            max_workers: 4,
+            skip_urls: &BTreeSet::new(),
+            checkpoint: Some(&checkpoint),
+            exclude_relative_paths: &[],
+            source_urls: &mut HashMap::new(),
+            ai: None,
+            limits: DeepScanLimits {
+                max_requests: 2,
+                max_total_bytes: 5,
+                ..Default::default()
+            },
+        }
+        .run()
+        .await;
+        assert_eq!(outcome.downloaded.len(), 1, "{outcome:?}");
+        let (url, path) = outcome.downloaded.first_key_value().unwrap();
+        let saved = checkpoint.get("asset", url).unwrap().unwrap();
+        assert_eq!(saved["local"].as_str(), Some(path.as_str()));
+        assert_eq!(saved["reusable"], true);
+        assert!(
+            outcome
+                .failed
+                .iter()
+                .any(|item| item.error.contains("byte budget")),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn cross_port_internal_hosts_are_blocked() {
         // Same internal host, different port: a different service (Sol review).
         assert!(
@@ -1162,6 +1391,7 @@ mod tests {
             cancel: &CancellationToken::new(),
             max_workers: 4,
             skip_urls: &BTreeSet::new(),
+            checkpoint: None,
             exclude_relative_paths: &["project.json"],
             source_urls: &mut sources,
             ai: None,

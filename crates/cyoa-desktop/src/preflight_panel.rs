@@ -21,8 +21,15 @@ pub struct PreflightPanel {
     progress: f32,
     rows: Vec<(String, Preflight)>,
     done: bool,
+    footer: Option<String>,
     rx: Option<Receiver<Msg>>,
     cancel: CancellationToken,
+}
+
+impl Drop for PreflightPanel {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// Python summary `✓ {ok}  ⚠ {warn}  ✗ {fail}  dari {n} URL`.
@@ -49,7 +56,7 @@ impl PreflightPanel {
         ctx: &egui::Context,
     ) -> Self {
         let (job_ids, urls): (_, Vec<_>) = jobs.into_iter().unzip();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(128);
         let cancel = CancellationToken::new();
         let (c, repaint, total) = (cancel.clone(), ctx.clone(), urls.len());
         let _ = std::thread::Builder::new()
@@ -79,7 +86,9 @@ impl PreflightPanel {
                     if c.is_cancelled() {
                         return;
                     }
-                    let _ = tx.send(Msg::Probing(i, url.clone()));
+                    if tx.send(Msg::Probing(i, url.clone())).is_err() {
+                        return;
+                    }
                     repaint.request_repaint();
                     let r = match &client {
                         Ok(cl) => {
@@ -91,7 +100,12 @@ impl PreflightPanel {
                             detail: e.to_string().chars().take(40).collect(),
                         },
                     };
-                    let _ = tx.send(Msg::Row(url, r));
+                    if c.is_cancelled() {
+                        return;
+                    }
+                    if tx.send(Msg::Row(url, r)).is_err() {
+                        return;
+                    }
                     repaint.request_repaint();
                 }
                 let _ = tx.send(Msg::Done);
@@ -105,14 +119,15 @@ impl PreflightPanel {
             progress: 0.0,
             rows: Vec::new(),
             done: false,
+            footer: None,
             rx: Some(rx),
             cancel,
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.rx else { return };
-        loop {
+        for _ in 0..128 {
             match rx.try_recv() {
                 Ok(Msg::Probing(i, url)) => {
                     let short: String = url.chars().take(50).collect();
@@ -124,6 +139,7 @@ impl PreflightPanel {
                     self.status = None;
                     self.progress = 1.0;
                     self.done = true;
+                    self.footer = Some(summary(&self.rows, self.total));
                     self.rx = None;
                     return;
                 }
@@ -134,6 +150,7 @@ impl PreflightPanel {
                 }
             }
         }
+        ctx.request_repaint();
     }
 
     fn status_text(&self) -> String {
@@ -152,7 +169,7 @@ impl PreflightPanel {
 
     /// Returns true when "▶ Proceed with Download" was pressed.
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
-        self.poll();
+        self.poll(ctx);
         let mut proceed = false;
         let mut open = true;
         let builder = egui::ViewportBuilder::default()
@@ -200,8 +217,9 @@ impl PreflightPanel {
                                 egui::ScrollArea::vertical()
                                     .auto_shrink([false, false])
                                     .max_height(list_h - 16.0)
-                                    .show(ui, |ui| {
-                                        for (i, (url, r)) in self.rows.iter().enumerate() {
+                                    .show_rows(ui, 26.0, self.rows.len(), |ui, indices| {
+                                        for i in indices {
+                                            let (url, r) = &self.rows[i];
                                             let bg = if i % 2 == 0 { p.surface } else { p.bg };
                                             egui::Frame::new()
                                                 .fill(bg)
@@ -209,6 +227,7 @@ impl PreflightPanel {
                                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
+                                                    ui.set_min_height(16.0);
                                                     ui.horizontal(|ui| {
                                                         let c = Color32::from_rgb(
                                                             (r.color >> 16) as u8,
@@ -280,15 +299,11 @@ impl PreflightPanel {
                             {
                                 self.open = false;
                             }
-                            if self.done {
+                            if let Some(footer) = &self.footer {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.label(
-                                            RichText::new(summary(&self.rows, self.total))
-                                                .size(11.0)
-                                                .color(p.muted),
-                                        );
+                                        ui.label(RichText::new(footer).size(11.0).color(p.muted));
                                     },
                                 );
                             }

@@ -54,7 +54,15 @@ struct Mirrored {
 
 impl PureRun<'_> {
     pub async fn run(self) -> Result<RunReport, RunError> {
-        let site = output::unique_folder(&self.output_dir.join(&self.stem));
+        let folder = crate::run::claim_site_folder(
+            self.output_dir.join(&self.stem),
+            self.url,
+            "pure",
+            Some(&self.policy.strategy),
+            &self.cancel,
+        )
+        .await?;
+        let site = folder.path().to_path_buf();
         if self.custom_fallback {
             tracing::warn!(
                 "No standard project payload; automatically falling back to custom viewer archive → {}/",
@@ -66,7 +74,6 @@ impl PureRun<'_> {
                 site.display()
             );
         }
-        output::prepare_clean_output_folder(&site)?;
 
         let auto = self.policy.strategy == "auto";
         let (url, site_c, client, cancel) = (
@@ -78,32 +85,36 @@ impl PureRun<'_> {
         let (deep, workers, policy) = (self.deep_scan, self.workers, self.policy.clone());
         let handle = tokio::runtime::Handle::current();
         let ai_rt = crate::run::ai_runtime(&self.run_opts);
-        let mirrored = tokio::task::spawn_blocking(move || -> Result<Mirrored, String> {
-            let base = crate::website::js::directory_base_url(&url);
-            let mut sink = MirrorSink::new(site_c, &url, &base, client, handle, cancel, 512 << 20);
-            sink.workers = workers;
-            sink.deep_limits = policy.deep_limits;
-            sink.archive_strategy = policy.strategy.clone();
-            sink.ai = ai_rt;
-            let (profile, effective) = if auto {
-                let p = sink.download_site_auto(deep)?;
-                let eff = p.effective_strategy.clone();
-                (Some(p), eff)
-            } else {
-                sink.download_site(deep)?;
-                (None, policy.strategy.clone())
-            };
-            let crawl = sink.run_archive_stages(&effective, &policy);
-            Ok(Mirrored {
-                sink,
-                profile,
-                effective,
-                crawl,
+        let checkpoint_folder = folder.clone();
+        let mirrored = folder
+            .spawn_blocking(move |_| -> Result<Mirrored, String> {
+                let base = crate::website::js::directory_base_url(&url);
+                let mut sink =
+                    MirrorSink::new(site_c, &url, &base, client, handle, cancel, 512 << 20);
+                sink.attach_checkpoint(&checkpoint_folder);
+                sink.workers = workers;
+                sink.deep_limits = policy.deep_limits;
+                sink.archive_strategy = policy.strategy.clone();
+                sink.ai = ai_rt;
+                let (profile, effective) = if auto {
+                    let p = sink.download_site_auto(deep)?;
+                    let eff = p.effective_strategy.clone();
+                    (Some(p), eff)
+                } else {
+                    sink.download_site(deep)?;
+                    (None, policy.strategy.clone())
+                };
+                let crawl = sink.run_archive_stages(&effective, &policy);
+                Ok(Mirrored {
+                    sink,
+                    profile,
+                    effective,
+                    crawl,
+                })
             })
-        })
-        .await
-        .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?
-        .map_err(RunError::OutputStage)?;
+            .await
+            .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?
+            .map_err(RunError::OutputStage)?;
         if self.cancel.is_cancelled() {
             return Err(RunError::Cancelled);
         }
@@ -115,27 +126,28 @@ impl PureRun<'_> {
 
         // Auto: localize assets of a project.json the archive happened to save.
         if auto && !self.custom_fallback {
-            failed_assets = self.recover_captured_project(&site).await?;
+            failed_assets = self.recover_captured_project(&folder).await?;
         }
 
         let manifest_site = site.clone();
         let fallback = self.custom_fallback;
-        let check = tokio::task::spawn_blocking(move || {
-            sink.localize_existing_text_assets();
-            sink.close_browser();
-            if fallback {
-                return Ok(std::mem::take(&mut sink.failed));
-            }
-            sink.repair_missing_references();
-            let manifest = sink.write_manifest("");
-            let result = integrity::validate_integrity(&manifest_site);
-            if let Err(e) = integrity::append_to_backup_report(&manifest_site, &result) {
-                tracing::debug!("Could not append Pure Website integrity report: {e}");
-            }
-            manifest.map(|_| std::mem::take(&mut sink.failed))
-        })
-        .await
-        .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
+        let check = folder
+            .spawn_blocking(move |_| {
+                sink.localize_existing_text_assets();
+                sink.close_browser();
+                if fallback {
+                    return Ok(std::mem::take(&mut sink.failed));
+                }
+                sink.repair_missing_references();
+                let manifest = sink.write_manifest("");
+                let result = integrity::validate_integrity(&manifest_site);
+                if let Err(e) = integrity::append_to_backup_report(&manifest_site, &result) {
+                    tracing::debug!("Could not append Pure Website integrity report: {e}");
+                }
+                manifest.map(|_| std::mem::take(&mut sink.failed))
+            })
+            .await
+            .map_err(|e| RunError::OutputStage(format!("website worker failed: {e}")))?;
         let mut mirror_failed = check.map_err(RunError::OutputStage)?;
         if let Some(crawl) = crawl {
             mirror_failed.extend(crawl.failed);
@@ -145,19 +157,25 @@ impl PureRun<'_> {
             let html = crate::discover_net::fetch_page_text(&self.client, self.url, &self.cancel)
                 .await
                 .unwrap_or_default();
-            crate::fonts::download_fonts_with_client(
+            crate::fonts::download_fonts_guarded(
                 &self.client,
                 &self.cancel,
                 "",
                 self.url,
                 &site,
                 &html,
+                Some(&folder),
             )
             .await
             .map_err(RunError::OutputStage)?;
         }
-        let recovered =
-            crate::website_recovery::auto_recover_site(&site, &self.client, &self.cancel).await;
+        let recovered = crate::website_recovery::auto_recover_site_guarded(
+            &site,
+            &self.client,
+            &self.cancel,
+            Some(&folder),
+        )
+        .await;
         let failed_assets = crate::website_recovery::archive_failures(
             &site,
             failed_assets,
@@ -168,17 +186,26 @@ impl PureRun<'_> {
             return Err(RunError::Cancelled);
         }
         let zip = {
-            let (site_b, stem_b, out_b) =
-                (site.clone(), self.stem.clone(), self.output_dir.clone());
+            let (stem_b, out_b) = (self.stem.clone(), self.output_dir.clone());
             let zip_b = self.zip;
             let cancel_b = self.cancel.clone();
-            let done = tokio::task::spawn_blocking(move || {
-                output::finalize_site_folder_cancellable(&site_b, &stem_b, zip_b, &out_b, &|| {
-                    cancel_b.is_cancelled()
+            let checkpoint_folder = folder.clone();
+            let done = folder
+                .spawn_blocking(move |site| {
+                    let result = output::finalize_site_folder_cancellable(
+                        site,
+                        &stem_b,
+                        zip_b,
+                        &out_b,
+                        &|| cancel_b.is_cancelled(),
+                    );
+                    if result.is_ok() {
+                        checkpoint_folder.finish_checkpoint();
+                    }
+                    result
                 })
-            })
-            .await
-            .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))?;
+                .await
+                .map_err(|e| RunError::OutputStage(format!("archive worker failed: {e}")))?;
             if done.is_err() && self.cancel.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
@@ -276,8 +303,9 @@ impl PureRun<'_> {
     /// `_recover_captured_project_assets`.
     async fn recover_captured_project(
         &self,
-        site: &Path,
+        folder: &output::SiteFolder,
     ) -> Result<Vec<pipeline::FailedAsset>, RunError> {
+        let site = folder.path();
         // Python passes the viewer entry URL (`url`) as `source_url`; the
         // captured project.json location is not the asset base.
         let source_url = self.url;
@@ -327,9 +355,15 @@ impl PureRun<'_> {
                 self.cache.clone(),
                 self.spool_dir.clone(),
             );
-            let mut processed =
-                pipeline::process_images(&normalized, &base, ctx, &opts, self.progress.clone())
-                    .await?;
+            let mut processed = pipeline::process_images_guarded(
+                &normalized,
+                &base,
+                ctx,
+                &opts,
+                self.progress.clone(),
+                Some(folder),
+            )
+            .await?;
             for name in ["images", "audio"] {
                 let src = tmp.join(name);
                 if src.is_dir() {

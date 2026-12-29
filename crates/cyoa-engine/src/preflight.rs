@@ -2,6 +2,7 @@
 //! `project.discover._parallel_head_check`).
 
 use cyoa_net::client::{FetchClient, FetchOptions, header};
+use futures_util::{StreamExt, stream};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -39,8 +40,30 @@ async fn ok_status(
     }
 }
 
-/// 200/206 whose first bytes are not an HTML document: SPA hosts answer 200
-/// with their HTML shell for any path, which is not a project.json.
+const PROBE_BYTES: usize = 4096;
+
+/// Length of the range and full representation, for a range starting at zero.
+fn initial_range(headers: &header::HeaderMap) -> Option<(usize, u64)> {
+    let mut parts = headers
+        .get(header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = parts.next()?.split_once('/')?;
+    let received = range
+        .strip_prefix("0-")?
+        .parse::<usize>()
+        .ok()?
+        .checked_add(1)?;
+    let total = total.parse::<u64>().ok()?;
+    (parts.next().is_none() && received as u64 <= total).then_some((received, total))
+}
+
+/// A complete candidate must parse as a project. For a larger payload, use
+/// recognizable project fields in the bounded prefix as a preview signal.
 async fn project_like(
     client: &FetchClient,
     url: &str,
@@ -53,28 +76,32 @@ async fn project_like(
     };
     let probe = async {
         let r = client.get(&parsed, opts, cancel).await.ok()?;
-        if !matches!(r.status.as_u16(), 200 | 206) {
+        let range = match r.status.as_u16() {
+            200 => None,
+            206 => Some(initial_range(&r.headers)?),
+            _ => return None,
+        };
+        let body = FetchClient::prefix(r, PROBE_BYTES + 1).await.ok()?;
+        if range.is_some_and(|(received, _)| body.len() != received.min(PROBE_BYTES + 1)) {
             return None;
         }
-        FetchClient::prefix(r, 4096).await.ok()
+        let partial =
+            body.len() > PROBE_BYTES || range.is_some_and(|(_, total)| total > body.len() as u64);
+        let text = cyoa_parse::project::try_decode_bytes(&body[..body.len().min(PROBE_BYTES)], "");
+        use cyoa_parse::project::{extract_project_text_from_payload, looks_like_project_payload};
+        Some(if partial {
+            text.trim_start().starts_with('{') && looks_like_project_payload(&text)
+        } else {
+            extract_project_text_from_payload(&text).is_some()
+        })
     };
-    match tokio::time::timeout(Duration::from_secs(secs), probe).await {
-        Ok(Some(body)) => !looks_like_html(&body),
-        _ => false,
-    }
+    matches!(
+        tokio::time::timeout(Duration::from_secs(secs), probe).await,
+        Ok(Some(true))
+    )
 }
 
-fn looks_like_html(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
-    let head = text
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .to_ascii_lowercase();
-    head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with("<head")
-}
-
-/// Python `_parallel_head_check`: candidates answering 200/206 (input order)
-/// with a non-HTML body.
+/// Probe project candidates concurrently and return confirmed hits in input order.
 pub async fn parallel_head_check(
     client: &FetchClient,
     candidates: &[String],
@@ -90,23 +117,29 @@ pub async fn parallel_head_check(
         (header::USER_AGENT, "Mozilla/5.0"),
         (header::RANGE, "bytes=0-4095"),
         (header::ACCEPT, "application/json,text/plain,*/*"),
+        (header::ACCEPT_ENCODING, "identity"),
     ] {
         opts.headers.insert(k, header::HeaderValue::from_static(v));
     }
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(max_workers.clamp(1, 32)));
-    let mut set = tokio::task::JoinSet::new();
-    for (i, url) in candidates.iter().cloned().enumerate() {
-        let (client, cancel, gate, opts) =
-            (client.clone(), cancel.clone(), gate.clone(), opts.clone());
-        set.spawn(async move {
-            let _p = gate.acquire_owned().await.ok();
-            let ok = project_like(&client, &url, &opts, timeout_secs, &cancel).await;
-            (i, ok)
-        });
-    }
+    let opts = &opts;
+    let mut probes = stream::iter(candidates.iter().enumerate())
+        .map(|(i, url)| async move {
+            (
+                i,
+                project_like(client, url, opts, timeout_secs, cancel).await,
+            )
+        })
+        .buffer_unordered(max_workers.clamp(1, 32));
     let mut ok = vec![false; candidates.len()];
-    while let Some(Ok((i, good))) = set.join_next().await {
-        ok[i] = good;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Vec::new(),
+            result = probes.next() => match result {
+                Some((i, good)) => ok[i] = good,
+                None => break,
+            }
+        }
     }
     candidates
         .iter()
@@ -143,7 +176,7 @@ pub async fn preflight_probe(
         header::HeaderValue::from_static("Mozilla/5.0"),
     );
     match ok_status(client, url, &opts, 6, cancel).await {
-        Ok(s) if s < 400 => Preflight {
+        Ok(s) if (200..300).contains(&s) => Preflight {
             label: "⚠ JS/SCAN",
             color: 0xf59e0b,
             detail: "Page OK — might need JS scan".into(),
@@ -173,7 +206,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/found/project.json"))
-            .respond_with(ResponseTemplate::new(206).set_body_string("{}"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"rows":[],"pointTypes":[],"styling":{}}"#),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -202,5 +238,78 @@ mod tests {
             (none.label, none.detail.as_str()),
             ("✗ ERROR", "No reachable page")
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_non_projects_and_invalid_ranges() {
+        let server = MockServer::start().await;
+        let project = r#"{"rows":[],"pointTypes":[],"styling":{}}"#;
+        for (route, response) in [
+            ("/empty", ResponseTemplate::new(200)),
+            (
+                "/text",
+                ResponseTemplate::new(200).set_body_string("not a project"),
+            ),
+            (
+                "/unrelated",
+                ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#),
+            ),
+            (
+                "/html",
+                ResponseTemplate::new(200).set_body_string("<!-- splash --><body>Offline</body>"),
+            ),
+            (
+                "/wrong-range",
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 10-999/20")
+                    .set_body_string(project),
+            ),
+            (
+                "/project",
+                ResponseTemplate::new(206)
+                    .insert_header(
+                        "Content-Range",
+                        format!("bytes 0-{}/{}", project.len() - 1, project.len()),
+                    )
+                    .set_body_string(project),
+            ),
+        ] {
+            Mock::given(path(route))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let urls: Vec<_> = [
+            "empty",
+            "text",
+            "unrelated",
+            "html",
+            "wrong-range",
+            "project",
+        ]
+        .into_iter()
+        .map(|entry| format!("{}/{entry}", server.uri()))
+        .collect();
+        let client = FetchClient::new(cyoa_net::client::ClientConfig {
+            policy: cyoa_net::policy::DestinationPolicy {
+                origin: None,
+                allow_internal: true,
+            },
+            proxy: cyoa_net::proxy::ProxyConfig::disabled(),
+            ..Default::default()
+        })
+        .unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            parallel_head_check(&client, &urls, 2, 5, &cancel).await,
+            [urls[5].clone()]
+        );
+        cancel.cancel();
+        assert!(
+            parallel_head_check(&client, &urls, 2, 5, &cancel)
+                .await
+                .is_empty()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), urls.len());
     }
 }

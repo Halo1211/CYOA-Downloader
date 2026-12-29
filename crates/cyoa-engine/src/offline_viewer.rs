@@ -521,24 +521,11 @@ pub fn inject_into_head(html: &str, script: &str) -> String {
     }
 }
 
-/// `iccplus._unique_folder`.
+/// Find a fresh name for an offline viewer folder without reserving it.
 pub fn unique_folder(base: &Path) -> PathBuf {
-    if !base.exists() {
-        return base.into();
-    }
-    let mut n = 1;
-    loop {
-        let p = PathBuf::from(format!("{}_{n}", base.display()));
-        if !p.exists() {
-            tracing::info!(
-                "Output folder collision: {:?} exists → using {:?}",
-                base.display().to_string(),
-                p.display().to_string()
-            );
-            return p;
-        }
-        n += 1;
-    }
+    crate::output::folder_candidates(base)
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| base.to_path_buf())
 }
 
 /// `iccplus._build_project_payload`.
@@ -1915,10 +1902,17 @@ pub fn apply_offline_viewer(opts: ApplyOptions<'_>) -> Option<PathBuf> {
     let project_value = Value::Object(parsed_project.clone());
 
     // ── Extract viewer ──
-    let site = unique_folder(&opts.output_dir.join(format!("{}_offline", opts.file_name)));
-    if fs::create_dir_all(&site).is_err() {
-        return None;
-    }
+    let base = opts.output_dir.join(format!("{}_offline", opts.file_name));
+    let site = match crate::output::create_unique_folder(&base) {
+        Ok(site) => site,
+        Err(e) => {
+            tracing::error!(
+                "Cannot create offline viewer folder {}: {e}",
+                base.display()
+            );
+            return None;
+        }
+    };
     let extracted = if is_rar {
         extract_rar(&zip_path, &site)
     } else {
@@ -1983,7 +1977,11 @@ pub fn apply_offline_viewer(opts: ApplyOptions<'_>) -> Option<PathBuf> {
     let proj_title = project_title(&parsed_project, opts.file_name);
     let data_js = py_json(&project_value, true).replace("</", "<\\/");
     let index_dir = index_path.parent().unwrap_or(&site).to_path_buf();
-    write_text(&index_dir.join("project.json"), opts.project_json_str);
+    if !write_text(&index_dir.join("project.json"), opts.project_json_str) {
+        tracing::error!("Cannot write offline project.json");
+        let _ = fs::remove_dir_all(&site);
+        return None;
+    }
 
     if html.contains("{{ICC_PROJECT_DATA_SCRIPT}}") {
         // ── Strategy A: template markers (ICC Remix) ──
@@ -2029,16 +2027,19 @@ pub fn apply_offline_viewer(opts: ApplyOptions<'_>) -> Option<PathBuf> {
                         let abs_start = m.end() + brace_byte;
                         let abs_end = abs_start + block.len();
                         let patched = format!("{}{}{}", &js[..abs_start], app_js, &js[abs_end..]);
-                        write_text(path, &patched);
-                        tracing::info!(
-                            "  Marker inject OK: {} chars -> {} (was {} chars default state)",
-                            app_js.chars().count(),
-                            path.file_name()
-                                .map(|n| n.to_string_lossy())
-                                .unwrap_or_default(),
-                            block.chars().count()
-                        );
-                        injected = true;
+                        if write_text(path, &patched) {
+                            tracing::info!(
+                                "  Marker inject OK: {} chars -> {} (was {} chars default state)",
+                                app_js.chars().count(),
+                                path.file_name()
+                                    .map(|n| n.to_string_lossy())
+                                    .unwrap_or_default(),
+                                block.chars().count()
+                            );
+                            injected = true;
+                        } else {
+                            tracing::warn!("Cannot patch offline viewer script {}", path.display());
+                        }
                     }
                 }
             }
@@ -2215,11 +2216,15 @@ pub fn apply_offline_viewer(opts: ApplyOptions<'_>) -> Option<PathBuf> {
         opts.allow_internal,
     );
 
-    if html.contains("__cyoa_offline_patch__") {
-        write_text(
+    if html.contains("__cyoa_offline_patch__")
+        && !write_text(
             &site.join(OFFLINE_PROJECT_PAYLOAD),
             &build_project_payload(&data_js),
-        );
+        )
+    {
+        tracing::error!("Cannot write offline project payload");
+        let _ = fs::remove_dir_all(&site);
+        return None;
     }
     if !write_text(&index_path, &html) {
         tracing::error!("Cannot write patched index.html");

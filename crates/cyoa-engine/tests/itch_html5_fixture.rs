@@ -62,6 +62,10 @@ fn tree(root: &Path, skip: &[String]) -> BTreeMap<String, Vec<u8>> {
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
+            // Compare archive contents, excluding the Rust process coordination directory.
+            if p == root.join(".cyoa-site-locks") {
+                continue;
+            }
             if p.is_dir() {
                 stack.push(p);
                 continue;

@@ -24,6 +24,7 @@ use chromiumoxide::cdp::browser_protocol::{
     fetch as cdp_fetch, network as cdp_net, page as cdp_page, target as cdp_target,
 };
 use chromiumoxide::cdp::js_protocol::runtime as cdp_runtime;
+use chromiumoxide::layout::Point;
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use cyoa_net::client::FetchClient;
 use cyoa_net::proxy::BrowserRoute;
@@ -48,6 +49,10 @@ const STORE_MAX_ENTRIES: usize = 128;
 /// `BrowserFetchSession` page recycling limits.
 const PAGE_REQUEST_LIMIT: usize = 8;
 const PAGE_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+const PAGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(32);
+const PAGE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Request metadata tracked per rendered page (runtime capture).
 const MAX_TRACKED_REQUESTS: usize = 20_000;
 
@@ -240,6 +245,7 @@ async fn launch(
     route: &BrowserRoute,
     policy: cyoa_net::policy::DestinationPolicy,
     intercept: bool,
+    cancel: &CancellationToken,
 ) -> Result<Live, String> {
     let exe = chromium_executable()
         .ok_or_else(|| "no Chromium-based browser (Chrome, Edge or Brave) was found".to_owned())?;
@@ -252,8 +258,20 @@ async fn launch(
         .map(cyoa_net::browser_relay::BrowserRelay::proxy_server);
     sweep_stale_profiles();
     let profile_dir = unique_profile_dir();
+    std::fs::create_dir(&profile_dir)
+        .map_err(|e| format!("could not create browser profile directory: {e}"))?;
     let launched = match launch_config(exe, &profile_dir, route, proxy_server, intercept) {
-        Ok(cfg) => Browser::launch(cfg).await.map_err(|e| e.to_string()),
+        Ok(cfg) => tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("browser startup cancelled".into()),
+            result = tokio::time::timeout(BROWSER_START_TIMEOUT, Browser::launch(cfg)) => {
+                match result {
+                    Ok(Ok(browser)) => Ok(browser),
+                    Ok(Err(error)) => Err(format!("browser startup failed: {error}")),
+                    Err(_) => Err("browser startup or DevTools connection timed out".into()),
+                }
+            }
+        },
         Err(e) => Err(e),
     };
     let (browser, mut handler) = match launched {
@@ -327,8 +345,6 @@ fn launch_config(
 ) -> Result<BrowserConfig, String> {
     // Chromium falls back to its default profile when it cannot use the
     // requested one, and then refuses DevTools remote debugging.
-    std::fs::create_dir_all(profile_dir)
-        .map_err(|e| format!("could not create browser profile directory: {e}"))?;
     let mut cfg = BrowserConfig::builder()
         .chrome_executable(exe)
         .no_sandbox()
@@ -438,11 +454,12 @@ impl Live {
     async fn close(mut self) {
         let closed = tokio::time::timeout(Duration::from_secs(10), async {
             let _ = self.browser.close().await;
+
             let _ = self.browser.wait().await;
         })
         .await;
         if closed.is_err() {
-            let _ = self.browser.kill().await;
+            let _ = tokio::time::timeout(PAGE_CLOSE_TIMEOUT, self.browser.kill()).await;
         }
         self.handler.abort();
         remove_profile(self.profile_dir.clone()).await;
@@ -452,12 +469,27 @@ impl Live {
         &self,
         agent: &str,
         cookies: &[cyoa_net::cookies::BrowserCookie],
+        cancel: &CancellationToken,
+    ) -> Result<Page, String> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("browser page setup cancelled".into()),
+            result = tokio::time::timeout(PAGE_SETUP_TIMEOUT, self.configure_new_page(agent, cookies)) => {
+                result.map_err(|_| "browser page setup timed out".to_owned())?
+            }
+        }
+    }
+
+    async fn configure_new_page(
+        &self,
+        agent: &str,
+        cookies: &[cyoa_net::cookies::BrowserCookie],
     ) -> Result<Page, String> {
         let page = self
             .browser
             .new_page("about:blank")
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("could not create browser page: {e}"))?;
         page.execute(cdp_net::SetUserAgentOverrideParams::new(agent))
             .await
             .map_err(|e| e.to_string())?;
@@ -554,15 +586,28 @@ impl BrowserFetchResult {
     }
 }
 
-/// Navigate and return the main document once its body finished loading
-/// (Python waits for `responseEnd` before `response.body()`); Ok(None) when
-/// the response was not OK.
+enum Navigation {
+    Document(BrowserFetchResult),
+    HttpError(i64),
+}
+
+/// Include event registration and the CDP body read in the navigation deadline.
 async fn navigate_body(
     page: &Page,
     url: &str,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<Option<BrowserFetchResult>, String> {
+) -> Result<Navigation, String> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err("cancelled".into()),
+        result = tokio::time::timeout(timeout, read_navigation(page, url)) => {
+            result.map_err(|_| "navigation timed out".to_owned())?
+        }
+    }
+}
+
+async fn read_navigation(page: &Page, url: &str) -> Result<Navigation, String> {
     let map = |e: chromiumoxide::error::CdpError| e.to_string();
     let mut responses = page
         .event_listener::<cdp_net::EventResponseReceived>()
@@ -576,12 +621,11 @@ async fn navigate_body(
         .event_listener::<cdp_net::EventLoadingFailed>()
         .await
         .map_err(map)?;
-    let deadline = Instant::now() + timeout;
-    let nav = tokio::select! {
-        r = page.execute(cdp_page::NavigateParams::new(url)) => r.map_err(map)?.result,
-        () = cancel.cancelled() => return Err("cancelled".into()),
-        () = tokio::time::sleep_until(deadline) => return Err("navigation timed out".into()),
-    };
+    let nav = page
+        .execute(cdp_page::NavigateParams::new(url))
+        .await
+        .map_err(map)?
+        .result;
     if let Some(error) = nav.error_text.filter(|e| !e.is_empty()) {
         return Err(error);
     }
@@ -594,7 +638,7 @@ async fn navigate_body(
     loop {
         if let Some((id, response)) = &document {
             if !(200..300).contains(&response.status) {
-                return Ok(None);
+                return Ok(Navigation::HttpError(response.status));
             }
             if let Some(error) = errors.get(id) {
                 return Err(format!("Browser response failed: {error}"));
@@ -604,10 +648,6 @@ async fn navigate_body(
             }
         }
         tokio::select! {
-            () = cancel.cancelled() => return Err("cancelled".into()),
-            () = tokio::time::sleep_until(deadline) => {
-                return Err("Browser response body exceeded navigation deadline".into());
-            }
             Some(ev) = responses.next() => {
                 if ev.loader_id == loader && ev.r#type == cdp_net::ResourceType::Document {
                     document = Some((ev.request_id.clone(), ev.response.clone()));
@@ -617,13 +657,14 @@ async fn navigate_body(
             Some(ev) = failed.next() => {
                 errors.insert(ev.request_id.clone(), ev.error_text.clone());
             }
+            else => return Err("browser navigation event streams closed".into()),
         }
     }
     let Some((id, response)) = document else {
-        return Ok(None);
+        return Err("browser navigation produced no document".into());
     };
     let content = response_body(page, id).await?;
-    Ok(Some(BrowserFetchResult {
+    Ok(Navigation::Document(BrowserFetchResult {
         content,
         headers: headers_map(&response.headers),
         status: u16::try_from(response.status).unwrap_or(0),
@@ -639,7 +680,12 @@ async fn in_page_fetch(
     url: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<(Vec<u8>, String, String)>, String> {
-    let _ = navigate_body(page, url, Duration::from_secs(30), cancel).await;
+    if matches!(
+        navigate_body(page, url, Duration::from_secs(30), cancel).await,
+        Ok(Navigation::HttpError(404 | 410))
+    ) {
+        return Ok(None);
+    }
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
@@ -736,9 +782,7 @@ impl BrowserTransport {
     }
 
     async fn close_runtime(state: &mut TransportState) {
-        if let Some(page) = state.page.take() {
-            let _ = page.close().await;
-        }
+        drop(state.page.take());
         if let Some(live) = state.live.take() {
             live.close().await;
         }
@@ -749,7 +793,12 @@ impl BrowserTransport {
     }
 
     /// `_ensure` + page preparation; returns the page to use.
-    async fn prepare(&self, state: &mut TransportState, url: &Url) -> Result<Page, String> {
+    async fn prepare(
+        &self,
+        state: &mut TransportState,
+        url: &Url,
+        cancel: &CancellationToken,
+    ) -> Result<Page, String> {
         let route = self.client.browser_route(url.as_str());
         if route == BrowserRoute::Unsupported {
             return Err("manual proxy transport is unsupported by browser fallback".into());
@@ -758,7 +807,7 @@ impl BrowserTransport {
             Self::close_runtime(state).await;
         }
         if state.live.is_none() {
-            let live = launch(&route, self.client.destination_policy(), false).await?;
+            let live = launch(&route, self.client.destination_policy(), false, cancel).await?;
             state.live = Some(live);
             state.route = Some(route);
             self.bump(|s| s.launches += 1);
@@ -778,14 +827,20 @@ impl BrowserTransport {
         let key = format!("{origin}\n{agent}\n{cookies:?}");
         if state.page.is_none() || state.context_key != key {
             if let Some(page) = state.page.take() {
-                let _ = page.close().await;
+                close_page(page).await;
             }
             let live = state.live.as_ref().ok_or("browser not running")?;
             if !state.context_key.is_empty() && state.context_key != key {
                 // A new context: no cookies carried over from another origin.
-                let _ = live.browser.clear_cookies().await;
+                match tokio::time::timeout(PAGE_SETUP_TIMEOUT, live.browser.clear_cookies()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        return Err(format!("could not clear existing browser cookies: {error}"));
+                    }
+                    Err(_) => return Err("clearing browser cookies timed out".into()),
+                }
             }
-            state.page = Some(live.new_page(&agent, &cookies).await?);
+            state.page = Some(live.new_page(&agent, &cookies, cancel).await?);
             state.context_key = key;
             state.page_requests = 0;
             state.page_bytes = 0;
@@ -806,6 +861,22 @@ impl BrowserTransport {
         reject_error_documents: bool,
         cancel: &CancellationToken,
     ) -> Option<BrowserFetchResult> {
+        match self
+            .fetch_navigation(url, timeout, reject_error_documents, cancel)
+            .await?
+        {
+            Navigation::Document(result) => Some(result),
+            Navigation::HttpError(_) => None,
+        }
+    }
+
+    async fn fetch_navigation(
+        &self,
+        url: &str,
+        timeout: Duration,
+        reject_error_documents: bool,
+        cancel: &CancellationToken,
+    ) -> Option<Navigation> {
         if self.closed.load(Ordering::SeqCst) || cancel.is_cancelled() {
             return None;
         }
@@ -814,14 +885,18 @@ impl BrowserTransport {
             return None;
         }
         let parsed = Url::parse(url).ok()?;
-        let mut state = self.state.lock().await;
+        let mut state = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            state = self.state.lock() => state,
+        };
         if state.unavailable || self.closed.load(Ordering::SeqCst) {
             return None;
         }
-        let page = match self.prepare(&mut state, &parsed).await {
+        let page = match self.prepare(&mut state, &parsed, cancel).await {
             Ok(page) => page,
             Err(e) => {
-                if state.live.is_none() {
+                if state.live.is_none() && !cancel.is_cancelled() {
                     tracing::warn!("Browser fallback unavailable: {e}");
                     state.unavailable = true;
                 } else {
@@ -833,36 +908,33 @@ impl BrowserTransport {
         self.bump(|s| s.requests += 1);
         let result = navigate_body(&page, url, timeout, cancel).await;
         let result = match result {
-            Ok(Some(r))
+            Ok(Navigation::Document(r))
                 if reject_error_documents
                     && looks_like_error_document(&r.content, r.content_type()) =>
             {
-                Ok(None)
+                None
             }
-            other => other,
+            Ok(result) => Some(result),
+            Err(error) => {
+                tracing::debug!("Reusable browser fetch failed ({url}): {error}");
+                None
+            }
         };
-        let completed = matches!(result, Ok(Some(_)));
-        if let Ok(Some(r)) = &result {
+        if let Some(Navigation::Document(r)) = &result {
             state.page_requests += 1;
             state.page_bytes += r.content.len();
         }
-        if !completed
+        if !matches!(result, Some(Navigation::Document(_)))
             || state.page_requests >= PAGE_REQUEST_LIMIT
             || state.page_bytes >= PAGE_BYTE_LIMIT
         {
             if let Some(page) = state.page.take() {
-                let _ = page.close().await;
+                close_page(page).await;
             }
             state.page_requests = 0;
             state.page_bytes = 0;
         }
-        match result {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("Reusable browser fetch failed ({url}): {e}");
-                None
-            }
-        }
+        result
     }
 
     /// `_fetch_headless(url, browser_session=…)`: navigation fetch, then the
@@ -890,11 +962,13 @@ impl BrowserTransport {
             tracing::error!("Manual proxy transport is unsupported by browser fallback: {url}");
             return None;
         }
-        if let Some(r) = self
-            .fetch(url, Duration::from_secs(30), reject_error_documents, cancel)
+        match self
+            .fetch_navigation(url, Duration::from_secs(30), reject_error_documents, cancel)
             .await
         {
-            return Some((r.content, r.url));
+            Some(Navigation::Document(r)) => return Some((r.content, r.url)),
+            Some(Navigation::HttpError(404 | 410)) => return None,
+            _ => {}
         }
         if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
             return None;
@@ -915,10 +989,10 @@ impl BrowserTransport {
         if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
             return None;
         }
-        let page = self.prepare(&mut state, &parsed).await.ok()?;
+        let page = self.prepare(&mut state, &parsed, cancel).await.ok()?;
         let fetched = in_page_fetch(&page, url, cancel).await;
         if let Some(page) = state.page.take() {
-            let _ = page.close().await;
+            close_page(page).await;
         }
         match fetched {
             Ok(Some((data, content_type, final_url))) => {
@@ -952,6 +1026,10 @@ impl BrowserTransport {
         let mut state = self.state.lock().await;
         Self::close_runtime(&mut state).await;
     }
+}
+
+async fn close_page(page: Page) {
+    let _ = tokio::time::timeout(PAGE_CLOSE_TIMEOUT, page.close()).await;
 }
 
 impl Drop for BrowserTransport {
@@ -1198,7 +1276,14 @@ impl Capture<'_> {
             let Some(size) = store.eligible(&resp_url, &method, status, &headers) else {
                 continue;
             };
-            match response_body(&self.page, cdp_net::RequestId::new(id.clone())).await {
+            let response = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(Cancelled),
+                result = tokio::time::timeout(CAPTURE_COMMAND_TIMEOUT, response_body(&self.page, cdp_net::RequestId::new(id))) => {
+                    result.unwrap_or_else(|_| Err("response body capture timed out".into()))
+                }
+            };
+            match response {
                 Ok(body) if body.len() as u64 == size => {
                     store.insert(resp_url, body, headers);
                 }
@@ -1223,14 +1308,20 @@ impl Capture<'_> {
     }
 
     async fn eval(&self, js: &str) -> Result<Value, String> {
-        eval(&self.page, js).await
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err("cancelled".into()),
+            result = tokio::time::timeout(CAPTURE_COMMAND_TIMEOUT, eval(&self.page, js)) => {
+                result.map_err(|_| "runtime script timed out".to_owned())?
+            }
+        }
     }
 
     /// `page.goto(url, wait_until="domcontentloaded", timeout=45_000)`.
     async fn goto(&self, url: &str) -> Result<(), String> {
         let mut dom = self
             .page
-            .event_listener::<cdp_page::EventDomContentEventFired>()
+            .event_listener::<cdp_page::EventLifecycleEvent>()
             .await
             .map_err(|e| e.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -1246,11 +1337,20 @@ impl Capture<'_> {
         if let Some(error) = nav.error_text.filter(|e| !e.is_empty()) {
             return Err(format!("{error} at {url}"));
         }
-        if nav.loader_id.is_none() {
+        let Some(loader) = nav.loader_id else {
             return Ok(()); // same-document navigation
-        }
+        };
         tokio::select! {
-            _ = dom.next() => Ok(()),
+            result = async {
+                while let Some(event) = dom.next().await {
+                    if event.loader_id == loader && event.frame_id == nav.frame_id
+                        && event.name == "DOMContentLoaded"
+                    {
+                        return Ok(());
+                    }
+                }
+                Err("browser lifecycle event stream closed".into())
+            } => result,
             () = self.cancel.cancelled() => Err("cancelled".into()),
             () = tokio::time::sleep_until(deadline) => {
                 Err(format!("Timeout 45000ms exceeded navigating to {url}"))
@@ -1313,7 +1413,11 @@ impl Capture<'_> {
     }
 
     async fn candidate_snapshot(&self) -> Vec<Value> {
-        const JS: &str = r#"(() => { let n=0; return Array.from(document.querySelectorAll(
+        const JS: &str = r#"(() => { let n=0;
+            document.querySelectorAll('[data-cyoa-auto-id]').forEach(el => {
+                el.removeAttribute('data-cyoa-auto-id');
+            });
+            return Array.from(document.querySelectorAll(
             'button,[role="button"],summary,input[type="button"]'))
             .filter(el => { const r=el.getBoundingClientRect(); return !el.disabled &&
                 r.width>0 && r.height>0 && !el.closest('form') &&
@@ -1348,6 +1452,68 @@ impl Capture<'_> {
                 )
             })
             .collect()
+    }
+
+    async fn click_safe_candidate(&self, item: &Value) -> Result<bool, String> {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(false);
+        }
+        let selector = format!("[data-cyoa-auto-id=\"{id}\"]");
+        let script = format!(
+            r#"(() => {{
+                const matches = document.querySelectorAll({selector});
+                if (matches.length !== 1) return null;
+                const el = matches[0];
+                if (el.disabled || el.closest('form,[inert],[aria-disabled="true"]')) return null;
+                if ((el.getAttribute('type')||'button').toLowerCase() !== {kind}) return null;
+                const signature = (el.innerText||el.value||el.getAttribute('aria-label')||
+                    el.getAttribute('title')||'') + '|' + el.getAttribute('aria-expanded');
+                if (signature !== {expected}) return null;
+                el.scrollIntoView({{block:'center', inline:'nearest', behavior:'instant'}});
+                const r = el.getBoundingClientRect();
+                const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right);
+                const top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+                if (left >= right || top >= bottom || getComputedStyle(el).visibility !== 'visible')
+                    return null;
+                const x = (left+right)/2, y = (top+bottom)/2;
+                if (!el.contains(document.elementFromPoint(x,y))) return null;
+                el.setAttribute('data-cyoa-auto-clicked', signature);
+                return {{x,y}};
+            }})()"#,
+            selector = Value::String(selector),
+            kind = item["type"],
+            expected = item["signature"],
+        );
+        // Chromium can update its hit-test surface a frame after the scroll.
+        // Only retry the geometry check. A dispatched click may have landed
+        // even if its CDP response timed out.
+        let mut retries = 3;
+        let (x, y) = loop {
+            let point = self.eval(&script).await?;
+            if let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) {
+                break (x, y);
+            }
+            if retries == 0 {
+                return Ok(false);
+            }
+            retries -= 1;
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err("cancelled".into()),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err("cancelled".into()),
+            result = tokio::time::timeout(Duration::from_millis(2500), self.page.click(Point::new(x, y))) => {
+                result.map_err(|_| "click timed out".to_owned())?
+                    .map(|_| true).map_err(|error| error.to_string())
+            }
+        }
     }
 
     async fn dom_asset_score(&self) -> i64 {
@@ -1434,45 +1600,27 @@ impl Capture<'_> {
                 s.armed = true;
             });
             // Re-snapshot after every activation: a gate may replace the rest.
-            if let Some(item) = candidates.first() {
-                let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                let selector = format!("[data-cyoa-auto-id=\"{id}\"]");
-                let elements = self.page.find_elements(selector.as_str()).await;
-                if let Ok(elements) = elements
-                    && elements.len() == 1
-                    && id.chars().all(|c| c.is_ascii_alphanumeric())
-                {
-                    let signature = item.get("signature").and_then(Value::as_str).unwrap_or("");
-                    let mark = format!(
-                        "document.querySelector({}).setAttribute('data-cyoa-auto-clicked', {})",
-                        Value::String(selector.clone()),
-                        Value::String(signature.to_owned())
-                    );
-                    let clicked_ok = match self.eval(&mark).await {
-                        Ok(_) => {
-                            tokio::time::timeout(Duration::from_millis(2500), elements[0].click())
-                                .await
-                                .map_err(|_| "click timed out".to_owned())
-                                .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()))
+            for item in candidates.iter().take(5) {
+                match self.click_safe_candidate(item).await {
+                    Ok(true) => {
+                        attempted += 1;
+                        clicked += 1;
+                        let gate = (before.0, before.2.clone());
+                        if self.wait_for_progress(gate, settle_ms).await.is_err() {
+                            with(&self.shared, |s| s.active = false);
+                            return Err(Cancelled);
                         }
-                        Err(e) => Err(e),
-                    };
-                    match clicked_ok {
-                        Ok(()) => {
-                            attempted += 1;
-                            clicked += 1;
-                            let gate = (before.0, before.2.clone());
-                            let waited = self.wait_for_progress(gate, settle_ms).await;
-                            if waited.is_err() {
-                                with(&self.shared, |s| s.active = false);
-                                return Err(Cancelled);
-                            }
-                        }
-                        Err(e) => tracing::debug!("Runtime auto-click candidate failed: {e}"),
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::debug!("Runtime auto-click candidate failed: {e}");
+                        break;
                     }
                 }
             }
             with(&self.shared, |s| s.active = false);
+            self.check()?;
             if clicked == 0 {
                 stop_reason = "safe_candidates_not_actionable".into();
                 break;
@@ -1699,8 +1847,9 @@ pub async fn capture_runtime_assets(
         tracing::error!("Manual proxy transport is unsupported by runtime browser capture");
         return Ok((result, Vec::new(), store));
     }
-    let live = match launch(&route, client.destination_policy(), true).await {
+    let live = match launch(&route, client.destination_policy(), true, cancel).await {
         Ok(live) => live,
+        Err(_) if cancel.is_cancelled() => return Err(Cancelled),
         Err(e) => {
             tracing::warn!(
                 "Browser archive mode needs a Chromium-based browser ({e}); continuing with Smart route crawl only."
@@ -1719,13 +1868,21 @@ pub async fn capture_runtime_assets(
     let mut tasks = Vec::new();
     let store_enabled = needs.is_some();
     let outcome: Result<(), Cancelled> = async {
-        let page = match live.new_page(&agent, &cookies).await {
+        let page = match live.new_page(&agent, &cookies, cancel).await {
             Ok(page) => page,
+            Err(_) if cancel.is_cancelled() => return Err(Cancelled),
             Err(e) => {
                 tracing::warn!("Runtime browser capture unavailable: {e}");
                 return Ok(());
             }
         };
+        // A reused renderer can keep the startup tab active. Activating the
+        // capture tab gives headless Chromium a current input surface.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Cancelled),
+            _ = tokio::time::timeout(CAPTURE_COMMAND_TIMEOUT, page.bring_to_front()) => {}
+        }
         match listeners(&page).await {
             Ok(streams) => spawn_listeners(&page, &shared, store_enabled, &mut tasks, streams),
             Err(e) => {

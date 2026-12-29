@@ -346,6 +346,15 @@ pub struct FetchResponse {
     prefix: std::collections::VecDeque<Bytes>,
 }
 
+enum RequestClient {
+    Shared,
+    Pinned(reqwest::Client),
+    LocalSocks {
+        host: String,
+        addresses: Vec<SocketAddr>,
+    },
+}
+
 impl FetchResponse {
     fn size_check(&self, max: u64) -> Result<(), E> {
         if self.body.content_length().is_some_and(|n| n > max) {
@@ -384,16 +393,19 @@ impl FetchClient {
         redirect: bool,
         cancel: &Cancel,
         end: Option<tokio::time::Instant>,
-    ) -> Result<Option<reqwest::Client>, E> {
+    ) -> Result<RequestClient, E> {
         policy.check(at)?;
         if !at.username().is_empty() || at.password().is_some() {
             return Err(PolicyError::InvalidUrl.into());
         }
-        if policy.allow_internal || !matches!(at.host(), Some(url::Host::Domain(_))) {
-            return Ok(None);
+        if !matches!(at.host(), Some(url::Host::Domain(_))) {
+            return Ok(RequestClient::Shared);
         }
         let host = at.host_str().ok_or(PolicyError::InvalidUrl)?;
         let route = self.cfg.proxy.route_dns(at);
+        if policy.allow_internal && route != Some(false) {
+            return Ok(RequestClient::Shared);
+        }
         let host_matches = |other: &str| {
             other
                 .trim_end_matches('.')
@@ -414,7 +426,7 @@ impl FetchClient {
         let shared_resolver_allows_internal =
             self.cfg.policy.allow_internal || origin_host || proxy_host;
         if route.is_none() && (!shared_resolver_allows_internal || allowed_origin) {
-            return Ok(None);
+            return Ok(RequestClient::Shared);
         }
         // Explicit proxy validation performs DNS before reqwest's send.
         if let Some(vpn) = &self.cfg.vpn
@@ -440,20 +452,72 @@ impl FetchClient {
                     .collect(),
             )
         };
-        let addrs = wait(cancel, end, lookup).await?.map_err(PolicyError::Dns)?;
+        let mut addrs = wait(cancel, end, lookup).await?.map_err(PolicyError::Dns)?;
         policy.check_addresses(at, &addrs)?;
         if route == Some(true) {
             if redirect {
                 // Local DNS cannot constrain a second lookup by the proxy.
                 return Err(PolicyError::UnpinnedProxyRedirect.into());
             }
-            return Ok(None);
+            return Ok(RequestClient::Shared);
         }
-        Ok(Some(Self::build_http(
+        if route == Some(false) {
+            let mut seen = std::collections::HashSet::new();
+            addrs.retain(|address| seen.insert(*address));
+            return Ok(RequestClient::LocalSocks {
+                host: host.to_owned(),
+                addresses: addrs,
+            });
+        }
+        Ok(RequestClient::Pinned(Self::build_http(
             &self.cfg,
             &self.jar,
             Some((host, &addrs)),
         )?))
+    }
+
+    async fn send_request(
+        &self,
+        route: RequestClient,
+        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+        cancel: &Cancel,
+        end: Option<Instant>,
+    ) -> Result<reqwest::Response, E> {
+        let (host, addresses) = match route {
+            RequestClient::Shared => {
+                return Ok(wait(cancel, end, request(&self.http).send()).await??);
+            }
+            RequestClient::Pinned(client) => {
+                return Ok(wait(cancel, end, request(&client).send()).await??);
+            }
+            RequestClient::LocalSocks { host, addresses } => (host, addresses),
+        };
+        // Reqwest's SOCKS connector resolves only the first address. Pin one
+        // vetted address per attempt and share the same request deadline.
+        let connect_end = Instant::now().checked_add(
+            self.cfg
+                .connect_timeout
+                .saturating_add(self.cfg.read_timeout),
+        );
+        let end = match (end, connect_end) {
+            (Some(request), Some(connect)) => Some(request.min(connect)),
+            (request, connect) => request.or(connect),
+        };
+        let mut addresses = addresses.into_iter().peekable();
+        while let Some(address) = addresses.next() {
+            check(cancel, end)?;
+            if let Some(vpn) = &self.cfg.vpn
+                && !wait(cancel, end, vpn.satisfied_async()).await?
+            {
+                return Err(E::VpnBlocked);
+            }
+            let client = Self::build_http(&self.cfg, &self.jar, Some((&host, &[address])))?;
+            match wait(cancel, end, request(&client).send()).await? {
+                Err(error) if error.is_connect() && addresses.peek().is_some() => continue,
+                result => return Ok(result?),
+            }
+        }
+        Err(PolicyError::Dns(io::Error::other("no SOCKS destination addresses")).into())
     }
 
     /// The reqwest client for `cfg`; `pin` forces `host` to resolve only to
@@ -569,19 +633,21 @@ impl FetchClient {
         {
             return Err(E::VpnBlocked);
         }
-        let resp = wait(
-            cancel,
-            end,
-            pinned
-                .as_ref()
-                .unwrap_or(&self.http)
-                .post(url.clone())
-                .headers(headers)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .send(),
-        )
-        .await??;
+        let body = Bytes::from(body);
+        let resp = self
+            .send_request(
+                pinned,
+                |client| {
+                    client
+                        .post(url.clone())
+                        .headers(headers.clone())
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body.clone())
+                },
+                cancel,
+                end,
+            )
+            .await?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let mut out = Vec::new();
@@ -999,17 +1065,14 @@ impl FetchClient {
             {
                 return Err(E::VpnBlocked);
             }
-            let body = wait(
-                cancel,
-                end,
-                pinned
-                    .as_ref()
-                    .unwrap_or(&self.http)
-                    .get(at.clone())
-                    .headers(headers.clone())
-                    .send(),
-            )
-            .await??;
+            let body = self
+                .send_request(
+                    pinned,
+                    |client| client.get(at.clone()).headers(headers.clone()),
+                    cancel,
+                    end,
+                )
+                .await?;
             check(cancel, end)?;
             let status = body.status();
             if opts.follow_redirects
@@ -1148,16 +1211,8 @@ impl FetchClient {
     }
 
     /// Bounded body read (lossy UTF-8; charset handling is a documented TODO).
-    pub async fn text(mut resp: FetchResponse, max: u64) -> Result<String, E> {
-        resp.size_check(max)?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            let len = bytes.len().checked_add(chunk.len()).ok_or(E::TooLarge)?;
-            if len as u64 > max {
-                return Err(E::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+    pub async fn text(resp: FetchResponse, max: u64) -> Result<String, E> {
+        let bytes = Self::bytes(resp, max).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -1170,9 +1225,9 @@ impl FetchClient {
             let Some(chunk) = resp.chunk().await? else {
                 break;
             };
-            bytes.extend_from_slice(&chunk);
+            let take = (n - bytes.len()).min(chunk.len());
+            bytes.extend_from_slice(&chunk[..take]);
         }
-        bytes.truncate(n);
         Ok(Bytes::from(bytes))
     }
 
@@ -1415,9 +1470,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_dns_tries_second_address_when_first_connection_fails() {
-        let server = MockServer::start().await;
-        route(&server, "/", 200, "").await;
+    async fn local_socks_retries_the_next_vetted_destination() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (dns, responder) = alternate_address_dns().await;
+        let url = Url::parse("http://alternate.test/resource").unwrap();
+        let cfg = ClientConfig {
+            dns: Some(dns),
+            policy: DestinationPolicy {
+                origin: Some(url.clone()),
+                allow_internal: false,
+            },
+            total_timeout: Some(std::time::Duration::from_secs(3)),
+            proxy: crate::proxy::ProxyConfig::new(
+                crate::proxy::ProxyMode::Manual,
+                &format!("socks5://{}", proxy.local_addr().unwrap()),
+                "",
+                "",
+                "",
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            for (last, status) in [(2, 5), (1, 0)] {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                stream.write_all(&[5, 0]).await.unwrap();
+                let mut connect = [0; 10];
+                stream.read_exact(&mut connect).await.unwrap();
+                assert_eq!(&connect[..8], &[5, 1, 0, 1, 127, 0, 0, last]);
+                stream
+                    .write_all(&[5, status, 0, 1, 127, 0, 0, 1, 0, 80])
+                    .await
+                    .unwrap();
+                if status == 0 {
+                    let mut request = Vec::new();
+                    tokio::io::BufReader::new(&mut stream)
+                        .read_until(b'\n', &mut request)
+                        .await
+                        .unwrap();
+                    assert!(request.starts_with(b"GET /resource "));
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let client = FetchClient::new(cfg).unwrap();
+        let response = get(&client, url.as_str()).await.unwrap();
+        assert_eq!(FetchClient::text(response, 16).await.unwrap(), "ok");
+        server.await.unwrap();
+        responder.await.unwrap();
+    }
+
+    async fn alternate_address_dns() -> (
+        Arc<crate::dns_resolve::CustomResolver>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dns_addr = dns.local_addr().unwrap();
         let responder = tokio::spawn(async move {
@@ -1432,17 +1547,26 @@ mod tests {
             }
             dns.send_to(&response, peer).await.unwrap();
         });
+        let resolver = Arc::new(crate::dns_resolve::CustomResolver::new(
+            crate::dns::DnsConfig::new(dns_addr.to_string(), Some("udp"), 0, 2, false, false)
+                .unwrap(),
+            None,
+        ));
+        (resolver, responder)
+    }
+
+    #[tokio::test]
+    async fn custom_dns_tries_second_address_when_first_connection_fails() {
+        let server = MockServer::start().await;
+        route(&server, "/", 200, "").await;
+        let (dns, responder) = alternate_address_dns().await;
         let target = Url::parse(&server.uri().replace("127.0.0.1", "alternate.test")).unwrap();
         let client = FetchClient::new(ClientConfig {
             policy: DestinationPolicy {
                 origin: Some(target.clone()),
                 allow_internal: false,
             },
-            dns: Some(Arc::new(crate::dns_resolve::CustomResolver::new(
-                crate::dns::DnsConfig::new(dns_addr.to_string(), Some("udp"), 0, 2, false, false)
-                    .unwrap(),
-                None,
-            ))),
+            dns: Some(dns),
             ..ClientConfig::default()
         })
         .unwrap();

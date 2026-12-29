@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -47,8 +47,7 @@ fn check_cancelled(cancel: &CancellationToken) -> Result<(), Html5Error> {
     Ok(())
 }
 
-fn fingerprint(archive: &Path, cancel: &CancellationToken) -> Result<String, Html5Error> {
-    let mut f = fs::File::open(archive)?;
+fn fingerprint(f: &mut fs::File, cancel: &CancellationToken) -> Result<String, Html5Error> {
     let mut h = Sha256::new();
     let mut buf = vec![0_u8; 1024 * 1024];
     loop {
@@ -59,6 +58,7 @@ fn fingerprint(archive: &Path, cancel: &CancellationToken) -> Result<String, Htm
         }
         h.update(&buf[..n]);
     }
+    f.rewind()?;
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -111,12 +111,11 @@ struct ValidatedArchive {
 }
 
 fn validated_archive(
-    archive: &Path,
+    file: fs::File,
     cancel: &CancellationToken,
 ) -> Result<ValidatedArchive, Html5Error> {
     check_cancelled(cancel)?;
-    let mut zip = cyoa_storage::archive::open_validated_zip(fs::File::open(archive)?, limits())
-        .map_err(other)?;
+    let mut zip = cyoa_storage::archive::open_validated_zip(file, limits()).map_err(other)?;
     let list = members(&mut zip)?;
     if list.iter().any(|m| m.2) {
         return Err(Html5Error::Encrypted);
@@ -147,7 +146,7 @@ fn validated_archive(
 
 /// Extract an HTML5 ZIP after validating its members.
 fn extract_validated(
-    archive: &Path,
+    archive: ValidatedArchive,
     destination: &Path,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, Html5Error> {
@@ -155,7 +154,7 @@ fn extract_validated(
         mut zip,
         members,
         entry,
-    } = validated_archive(archive, cancel)?;
+    } = archive;
     let Some(entry) = entry else { return Ok(None) };
     let dest = destination.to_string_lossy();
     let mut total = 0_u64;
@@ -237,8 +236,10 @@ fn read_marker(path: &Path) -> Option<Map<String, Value>> {
 fn staging_dir(parent: &Path) -> Result<PathBuf, Html5Error> {
     for n in 0..10_000_u32 {
         let p = parent.join(format!("itch-html5-{}-{n}", std::process::id()));
-        if fs::create_dir(&p).is_ok() {
-            return Ok(p);
+        match fs::create_dir(&p) {
+            Ok(()) => return Ok(p),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
         }
     }
     Err(other("could not create an HTML5 staging folder"))
@@ -279,13 +280,19 @@ pub(crate) fn materialize_itch_html5_archive_cancellable(
     if !is_zip {
         return Ok((None, false, true));
     }
-    let digest = fingerprint(&archive, cancel)?;
+    // Hash and read the same open archive, even if another app replaces the
+    // pathname while this operation is in progress.
+    let mut file = fs::File::open(&archive)?;
+    let digest = fingerprint(&mut file, cancel)?;
     let stem = archive
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let parent = archive.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut destination = parent.join(format!("{stem}_offline"));
+    // Serialize selection of the plain and fingerprinted destinations, including
+    // retries that update an existing incomplete localization.
+    let _lease = crate::output::SiteFolder::lock_cancellable(&destination, cancel)?;
     let mut marker_path = destination.join(HTML5_MARKER_FILENAME);
     if destination.exists() {
         let marker = read_marker(&marker_path).unwrap_or_default();
@@ -320,7 +327,7 @@ pub(crate) fn materialize_itch_html5_archive_cancellable(
         else {
             return Err(other("HTML5 offline manifest has no entry point"));
         };
-        let validated = validated_archive(&archive, cancel)?;
+        let validated = validated_archive(file, cancel)?;
         if validated.entry.as_deref() != Some(entry.as_str()) {
             return Err(other(
                 "HTML5 offline entry point does not match the archive",
@@ -354,7 +361,8 @@ pub(crate) fn materialize_itch_html5_archive_cancellable(
 
     let staging = staging_dir(&parent)?;
     let result = (|| {
-        let Some(entry) = extract_validated(&archive, &staging, cancel)? else {
+        let Some(entry) = extract_validated(validated_archive(file, cancel)?, &staging, cancel)?
+        else {
             return Ok((None, false, true));
         };
         let index = cyoa_core::paths::safe_archive_join(&dest_str, &entry, false).map_err(other)?;
@@ -511,6 +519,47 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn html5_materialization_respects_a_destination_lease() {
+        use crate::offline_viewer::NoNetwork;
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("game.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file("index.html", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"<p>game</p>").unwrap();
+        drop(zip.finish().unwrap());
+        let path = temp.path().join("game_offline");
+        let lease = crate::output::SiteFolder::try_lock(path.clone())
+            .unwrap()
+            .unwrap();
+        let other = archive.clone();
+        let worker = std::thread::spawn(move || {
+            let cancel = CancellationToken::new();
+            let trigger = cancel.clone();
+            let timer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                trigger.cancel();
+            });
+            let result = materialize_itch_html5_archive_cancellable(
+                &other,
+                "https://dev.itch.io/game",
+                &NoNetwork,
+                &cancel,
+            );
+            timer.join().unwrap();
+            result
+        });
+        assert!(worker.join().unwrap().is_err());
+        assert!(!path.exists());
+        drop(lease);
+        assert_eq!(
+            materialize_itch_html5_archive(&archive, "https://dev.itch.io/game", &NoNetwork)
+                .unwrap(),
+            (Some(path.join("index.html")), false, true),
+        );
+    }
+
+    #[test]
     fn matching_cache_marker_cannot_reuse_a_corrupt_zip() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("game.zip");
@@ -518,7 +567,11 @@ mod tests {
         fs::create_dir(&offline).unwrap();
         fs::write(&zip, b"broken zip").unwrap();
         fs::write(offline.join("index.html"), "<p>old</p>").unwrap();
-        let digest = fingerprint(&zip, &CancellationToken::new()).unwrap();
+        let digest = fingerprint(
+            &mut fs::File::open(&zip).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
         fs::write(
             offline.join(HTML5_MARKER_FILENAME),
             marker_json(&digest, "index.html", true),
@@ -531,6 +584,39 @@ mod tests {
                 &crate::offline_viewer::NoNetwork,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn validated_html5_archive_reads_the_same_file_that_was_fingerprinted() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        zip.start_file("index.html", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"<p>original</p>").unwrap();
+        drop(zip.finish().unwrap());
+        let mut file = fs::File::open(&path).unwrap();
+        let cancel = CancellationToken::new();
+        let digest = fingerprint(&mut file, &cancel).unwrap();
+        fs::rename(&path, temp.path().join("old.zip")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert_ne!(
+            digest,
+            fingerprint(&mut fs::File::open(path).unwrap(), &cancel).unwrap()
+        );
+        let validated = validated_archive(file, &cancel).unwrap();
+        let output = temp.path().join("output");
+        fs::create_dir(&output).unwrap();
+        assert_eq!(
+            extract_validated(validated, &output, &cancel)
+                .unwrap()
+                .as_deref(),
+            Some("index.html")
+        );
+        assert_eq!(
+            fs::read_to_string(output.join("index.html")).unwrap(),
+            "<p>original</p>"
         );
     }
 

@@ -32,10 +32,10 @@ calamine = "0.38.0"
 chromiumoxide = "0.9.1"
 futures-util = "0.3.34"
 base64 = "0.22"
+tempfile = "3"
 
 [dev-dependencies]
 wiremock = "0.6.5"
-tempfile = "3"
 
 [lints]
 workspace = true

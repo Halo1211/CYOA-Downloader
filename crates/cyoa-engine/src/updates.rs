@@ -39,11 +39,14 @@ pub fn release_update(data: &Value, local_version: &str) -> Result<Option<Update
         .get("tag_name")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim_start_matches(['v', 'V'])
         .trim()
+        .trim_start_matches(['v', 'V'])
         .to_owned();
     if tag.is_empty() {
         return Err("Update check failed: release tag is missing".into());
+    }
+    if !tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Err("Update check failed: invalid release version".into());
     }
     if parse_version(&tag) <= parse_version(local_version) {
         return Ok(None);
@@ -119,18 +122,15 @@ pub fn identity_total_length(h: &HeaderMap) -> Option<u64> {
         // `bytes\s+`: at least one whitespace after the unit.
         if rest.len() < lower.len() - 5
             && let Some((range, total)) = rest.split_once('/')
+            && let Some(total) = header_number(total)
         {
-            {
-                let range_ok = range == "*"
-                    || range.split_once('-').is_some_and(|(a, b)| {
-                        !a.is_empty()
-                            && !b.is_empty()
-                            && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
-                    });
-                if range_ok && !total.is_empty() && total.bytes().all(|c| c.is_ascii_digit()) {
-                    return total.parse().ok();
-                }
-            }
+            let valid = range == "*"
+                || range.split_once('-').is_some_and(|(first, last)| {
+                    header_number(first)
+                        .zip(header_number(last))
+                        .is_some_and(|(first, last)| first <= last && last < total)
+                });
+            return valid.then_some(total);
         }
     }
     // A partial response without a numeric total (`bytes 0-0/*`): its
@@ -138,7 +138,15 @@ pub fn identity_total_length(h: &HeaderMap) -> Option<u64> {
     if !cr.is_empty() {
         return None;
     }
-    get("content-length").parse().ok()
+    header_number(&get("content-length"))
+}
+
+fn header_number(value: &str) -> Option<u64> {
+    value
+        .bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +164,24 @@ fn meta_str(meta: &Map<String, Value>, k: &str) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),
         Some(v) => v.to_string(),
+    }
+}
+
+fn history_name(meta: &Map<String, Value>) -> String {
+    let name = meta_str(meta, "filename");
+    if name.is_empty() {
+        meta_str(meta, "file_name")
+    } else {
+        name
+    }
+}
+
+fn history_date(meta: &Map<String, Value>) -> String {
+    let date = meta_str(meta, "date");
+    if date.is_empty() {
+        meta_str(meta, "last_downloaded")
+    } else {
+        date
     }
 }
 
@@ -194,10 +220,10 @@ pub fn precheck(url: &str, meta: &Map<String, Value>) -> Option<HistoryCheck> {
     };
     Some(HistoryCheck {
         url: url.into(),
-        name: meta_str(meta, "filename"),
+        name: history_name(meta),
         status: "error".into(),
         reason: reason.into(),
-        date: String::new(),
+        date: history_date(meta),
     })
 }
 
@@ -208,8 +234,9 @@ pub fn compare_entry(
     status: u16,
     h: &HeaderMap,
 ) -> HistoryCheck {
-    let name = meta_str(meta, "filename");
-    if status == 0 || status >= 400 {
+    let name = history_name(meta);
+    let date = history_date(meta);
+    if !(200..300).contains(&status) {
         let code = if status == 0 {
             "request failed".to_owned()
         } else {
@@ -220,7 +247,7 @@ pub fn compare_entry(
             name,
             status: "unreachable".into(),
             reason: format!("HTTP {code}"),
-            date: String::new(),
+            date,
         };
     }
     let header = |k: &str| {
@@ -229,42 +256,115 @@ pub fn compare_entry(
             .unwrap_or("")
             .to_owned()
     };
-    let old_cl = match meta.get("content_length") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => v.to_string(),
-    };
-    let new_cl = identity_total_length(h)
-        .map(|n| n.to_string())
-        .unwrap_or_default();
+    let old_cl = meta_str(meta, "content_length").trim().parse::<u64>().ok();
+    let new_cl = probe_total_length(status, h);
     let mut reasons = Vec::new();
     let (old_etag, new_etag) = (meta_str(meta, "etag"), header("etag"));
-    if !old_etag.is_empty() && !new_etag.is_empty() && old_etag != new_etag {
+    let etag_comparable = !old_etag.is_empty() && !new_etag.is_empty();
+    if etag_comparable && old_etag != new_etag {
         reasons.push("ETag".to_owned());
     }
     let (old_lm, new_lm) = (meta_str(meta, "last_modified"), header("last-modified"));
-    if !old_lm.is_empty() && !new_lm.is_empty() && old_lm != new_lm {
+    let date_comparable = !old_lm.is_empty() && !new_lm.is_empty();
+    if date_comparable && old_lm != new_lm {
         reasons.push("Last-Modified".to_owned());
     }
-    if !old_cl.is_empty() && !new_cl.is_empty() && old_cl != new_cl {
-        reasons.push(format!("size {old_cl}→{new_cl}"));
+    let sizes = old_cl.zip(new_cl);
+    if let Some((old, new)) = sizes
+        && old != new
+    {
+        reasons.push(format!("size {old}→{new}"));
     }
-    let date = match meta_str(meta, "date") {
-        d if d.is_empty() => meta_str(meta, "last_downloaded"),
-        d => d,
-    };
+    let comparable = etag_comparable || date_comparable || sizes.is_some();
     HistoryCheck {
         url: url.into(),
         name,
-        status: if reasons.is_empty() {
+        status: if !comparable {
+            "error"
+        } else if reasons.is_empty() {
             "current"
         } else {
             "updated"
         }
         .into(),
-        reason: reasons.join(", "),
+        reason: if comparable {
+            reasons.join(", ")
+        } else {
+            "No matching metadata available to compare.".into()
+        },
         date,
     }
+}
+
+fn probe_total_length(status: u16, headers: &HeaderMap) -> Option<u64> {
+    if matches!(status, 204 | 205) {
+        return None;
+    }
+    if status == 206 {
+        let range = headers.get("content-range")?.to_str().ok()?;
+        if !range
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|part| !part.starts_with('*'))
+        {
+            return None;
+        }
+    }
+    identity_total_length(headers)
+}
+
+async fn probe_response(
+    client: &FetchClient,
+    url: &url::Url,
+    cancel: &CancellationToken,
+) -> Result<cyoa_net::client::FetchResponse, cyoa_net::client::FetchError> {
+    let opts = FetchOptions {
+        headers: headers(&[
+            ("user-agent", "Mozilla/5.0"),
+            ("range", "bytes=0-0"),
+            ("accept-encoding", "identity"),
+        ]),
+        priority: 20,
+        return_error_response: true,
+        domain: None,
+        follow_redirects: true,
+    };
+    client.get(url, &opts, cancel).await
+}
+
+pub(crate) async fn probe_history_baseline(
+    client: &FetchClient,
+    url: &url::Url,
+    cancel: &CancellationToken,
+) -> cyoa_storage::history::HistoryProbe {
+    use cyoa_storage::history::{HistoryMetadata, HistoryProbe};
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return HistoryProbe::Cancelled,
+        result = tokio::time::timeout(std::time::Duration::from_secs(4), probe_response(client, url, cancel)) => result,
+    };
+    if cancel.is_cancelled() {
+        return HistoryProbe::Cancelled;
+    }
+    let Ok(Ok(response)) = response else {
+        return HistoryProbe::Unavailable;
+    };
+    if !response.status.is_success() {
+        return HistoryProbe::Unavailable;
+    }
+    let header = |key| {
+        response
+            .headers
+            .get(key)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    HistoryProbe::Response(HistoryMetadata {
+        etag: header("etag"),
+        last_modified: header("last-modified"),
+        content_length: probe_total_length(response.status.as_u16(), &response.headers),
+    })
 }
 
 /// Python `_batch_check_updates`: bounded concurrent probes (1..=32 workers).
@@ -275,28 +375,38 @@ pub async fn batch_check_updates(
     cancel: &CancellationToken,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Vec<HistoryCheck>, crate::run::RunError> {
-    let entries = checkable_entries(history);
+    if cancel.is_cancelled() {
+        return Err(crate::run::RunError::Cancelled);
+    }
+    let mut entries = checkable_entries(history).into_iter();
     let total = entries.len();
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(max_workers.clamp(1, 32)));
     let mut set = tokio::task::JoinSet::new();
-    for (url, meta) in entries {
-        let (client, cancel, gate) = (client.clone(), cancel.clone(), gate.clone());
-        set.spawn(async move {
-            let _permit = gate.acquire_owned().await.ok();
-            probe_entry(&client, &url, &meta, &cancel).await
-        });
+    let spawn_probe = |set: &mut tokio::task::JoinSet<_>,
+                       (url, meta): (String, Map<String, Value>)| {
+        let (client, cancel) = (client.clone(), cancel.clone());
+        set.spawn(async move { probe_entry(&client, &url, &meta, &cancel).await });
+    };
+    for entry in entries.by_ref().take(max_workers.clamp(1, 32)) {
+        spawn_probe(&mut set, entry);
     }
     let mut out = Vec::new();
-    while let Some(joined) = set.join_next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(crate::run::RunError::Cancelled),
+            next = set.join_next() => next,
+        };
+        let Some(joined) = next else { break };
+        let result = joined.map_err(|error| {
+            crate::run::RunError::Website(format!("Update check worker failed: {error}"))
+        })?;
+        out.push(result);
+        progress(out.len(), total);
         if cancel.is_cancelled() {
-            // Python `check_cancelled()` raises: a partial check must not be
-            // presented as a completed one.
-            set.abort_all();
             return Err(crate::run::RunError::Cancelled);
         }
-        if let Ok(r) = joined {
-            out.push(r);
-            progress(out.len(), total);
+        if let Some(entry) = entries.next() {
+            spawn_probe(&mut set, entry);
         }
     }
     Ok(out)
@@ -314,25 +424,14 @@ async fn probe_entry(
     let Ok(parsed) = url::Url::parse(url) else {
         return compare_entry(url, meta, 0, &HeaderMap::new());
     };
-    let opts = FetchOptions {
-        headers: headers(&[
-            ("user-agent", "Mozilla/5.0"),
-            ("range", "bytes=0-0"),
-            ("accept-encoding", "identity"),
-        ]),
-        priority: 20,
-        return_error_response: true,
-        domain: None,
-        follow_redirects: true,
-    };
-    match client.get(&parsed, &opts, cancel).await {
+    match probe_response(client, &parsed, cancel).await {
         Ok(resp) => compare_entry(url, meta, resp.status.as_u16(), &resp.headers),
         Err(e) => HistoryCheck {
             url: url.into(),
-            name: meta_str(meta, "filename"),
+            name: history_name(meta),
             status: "error".into(),
             reason: e.to_string().chars().take(80).collect(),
-            date: String::new(),
+            date: history_date(meta),
         },
     }
 }
@@ -341,6 +440,92 @@ async fn probe_entry(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn update_errors_keep_legacy_history_details() {
+        let meta = Map::from_iter([
+            ("file_name".into(), Value::from("Older archive")),
+            ("last_downloaded".into(), Value::from("2026-12-27")),
+            ("metadata_state".into(), Value::from("unavailable")),
+        ]);
+        let pending = precheck("https://example.test/", &meta).unwrap();
+        let unreachable = compare_entry("https://example.test/", &meta, 404, &HeaderMap::new());
+        for row in [pending, unreachable] {
+            assert_eq!(row.name, "Older archive");
+            assert_eq!(row.date, "2026-12-27");
+        }
+        assert!(release_update(&serde_json::json!({"tag_name": "latest"}), "1.0").is_err());
+        assert!(
+            release_update(&serde_json::json!({"tag_name": " v2.0 "}), "1.0")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn history_probe_records_the_full_length_of_a_partial_response() {
+        use cyoa_storage::history::{
+            HistoryProbe, load_history, merge_history_metadata, record_history,
+        };
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(path("/project.json"))
+            .and(header("range", "bytes=0-0"))
+            .and(header("accept-encoding", "identity"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Content-Range", "bytes 0-0/128")
+                    .insert_header("ETag", "\"original\"")
+                    .set_body_bytes(b"x".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url: url::Url = format!("{}/project.json", server.uri()).parse().unwrap();
+        let client = FetchClient::new(cyoa_net::client::ClientConfig {
+            policy: cyoa_net::policy::DestinationPolicy {
+                origin: Some(url.clone()),
+                allow_internal: true,
+            },
+            proxy: cyoa_net::proxy::ProxyConfig::disabled(),
+            ..Default::default()
+        })
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let probe = probe_history_baseline(&client, &url, &cancel).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        record_history(
+            &path,
+            url.as_str(),
+            "Game",
+            "embed",
+            true,
+            || "2026-12-27T00:00:00".into(),
+            "1",
+        )
+        .unwrap();
+        merge_history_metadata(&path, url.as_str(), "1", probe).unwrap();
+        let metadata = load_history(path);
+        let entry = metadata[url.as_str()].as_object().unwrap();
+        assert_eq!(entry["content_length"], "128");
+        let changed = compare_entry(
+            url.as_str(),
+            entry,
+            200,
+            &headers(&[("etag", "\"changed\"")]),
+        );
+        assert_eq!(changed.status, "updated");
+        cancel.cancel();
+        assert!(matches!(
+            probe_history_baseline(&client, &url, &cancel).await,
+            HistoryProbe::Cancelled
+        ));
+    }
 
     #[test]
     fn version_parse_matches_python() {
@@ -459,5 +644,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(checkable_entries(&hist).len(), 1);
+    }
+
+    #[test]
+    fn invalid_partial_ranges_cannot_establish_a_file_size() {
+        let meta = serde_json::json!({"content_length": 99});
+        for range in [
+            "bytes 4-1/99",
+            "bytes 0-99/99",
+            "bytes */99",
+            "bytes 0-0/+99",
+        ] {
+            let result = compare_entry(
+                "u",
+                meta.as_object().unwrap(),
+                206,
+                &h(&[("content-range", range), ("content-length", "1")]),
+            );
+            assert_eq!(result.status, "error", "{range}");
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_callback_cancelling_the_final_result_cancels_the_update_check() {
+        let client = FetchClient::new(Default::default()).unwrap();
+        let history = serde_json::json!({"https://example.test": {
+            "success": true, "metadata_state": "pending"
+        }});
+        let cancel = CancellationToken::new();
+        let result = batch_check_updates(
+            &client,
+            history.as_object().unwrap(),
+            1,
+            &cancel,
+            &|done, total| {
+                assert_eq!((done, total), (1, 1));
+                cancel.cancel();
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(crate::run::RunError::Cancelled)));
+    }
+
+    #[test]
+    fn update_check_requires_shared_metadata_and_ignores_partial_body_length() {
+        let meta =
+            serde_json::json!({"filename": "game", "content_length": "00020", "etag": "\"old\""})
+                .as_object()
+                .unwrap()
+                .clone();
+        let insufficient = compare_entry("u", &meta, 206, &h(&[("content-length", "1")]));
+        assert_eq!(insufficient.status, "error");
+        let same_etag = compare_entry(
+            "u",
+            &meta,
+            206,
+            &h(&[("content-length", "1"), ("etag", "\"old\"")]),
+        );
+        assert_eq!(same_etag.status, "current");
+        let same_size = compare_entry("u", &meta, 200, &h(&[("content-length", "20")]));
+        assert_eq!(same_size.status, "current");
     }
 }

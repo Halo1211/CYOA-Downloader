@@ -619,8 +619,11 @@ fn reusable(dir: &Path, hash: &str) -> bool {
     let is_real_dir = fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
     let marker = dir.join(MARKER);
     is_real_dir
+        && !cyoa_core::paths::is_link_or_junction(dir)
         && fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file())
+        && !cyoa_core::paths::is_link_or_junction(&marker)
         && fs::read_to_string(&marker).is_ok_and(|t| t.trim() == hash)
+        && find_project_json(dir).is_some()
 }
 
 /// Extract the already validated archive (same handle that was hashed and
@@ -669,13 +672,17 @@ fn find_project_json(root: &Path) -> Option<PathBuf> {
             let Ok(ft) = e.file_type() else { continue };
             // DirEntry::file_type does not follow links: linked dirs/files
             // and special files (FIFOs) are skipped.
+            let path = e.path();
+            if cyoa_core::paths::is_link_or_junction(&path) {
+                continue;
+            }
             if ft.is_dir() {
-                stack.push((e.path(), depth + 1));
+                stack.push((path, depth + 1));
             } else if ft.is_file()
                 && is_project_json(&e.file_name())
-                && best.as_ref().is_none_or(|(d, _)| depth < *d)
+                && best.as_ref().is_none_or(|(d, p)| (depth, &path) < (*d, p))
             {
-                best = Some((depth, e.path()));
+                best = Some((depth, path));
             }
         }
     }
@@ -711,6 +718,22 @@ pub fn add_archive_to_cyoa_manager(
     if !archive.is_file() || !is_zip {
         return AddOutcome::Failed;
     }
+    // Folder selection, extraction and registration form one operation.
+    // A second import must not mistake the first one's unfinished folder
+    // for an unrelated archive and create a second library entry.
+    let Some(stem_for_lock) = archive.file_stem() else {
+        return AddOutcome::Failed;
+    };
+    let mut lock_name = stem_for_lock.to_os_string();
+    lock_name.push(".manager-import");
+    let lock_target = archive.with_file_name(".cyoa-site-locks").join(lock_name);
+    let _lease = match cyoa_storage::atomic_io::lock_sibling(&lock_target) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::error!("CYOA Manager: cannot lock ZIP import: {error}");
+            return AddOutcome::Failed;
+        }
+    };
     let opened = File::open(&archive).and_then(|mut f| sha256_reader(&mut f).map(|h| (f, h)));
     let (file, hash) = match opened {
         Ok(v) => v,
@@ -748,7 +771,11 @@ pub fn add_archive_to_cyoa_manager(
             fs::create_dir(&dest).map_err(|e| e.to_string())?;
             created = true;
             extract(&mut zip, &dest)?;
-            fs::write(dest.join(MARKER), &hash).map_err(|e| e.to_string())?;
+            if find_project_json(&dest).is_none() {
+                return Err("project.json missing from archive".into());
+            }
+            cyoa_storage::atomic_io::atomic_write_text(dest.join(MARKER), &hash)
+                .map_err(|e| e.to_string())?;
         }
         let project = find_project_json(&dest).ok_or("project.json missing from archive")?;
         let opts = AddOptions {
@@ -1044,6 +1071,69 @@ mod tests {
         assert_eq!(
             add_archive_to_cyoa_manager(&zip_path, "", "", &db),
             AddOutcome::AlreadyPresent
+        );
+    }
+
+    #[test]
+    fn concurrent_imports_register_the_same_archive_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("game.zip");
+        let db = temp.path().join("library.sqlite3");
+        write_zip(&archive, &[("project.json", r#"{"rows":[]}"#)]);
+        let start = std::sync::Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        add_archive_to_cyoa_manager(&archive, "", "", &db)
+                    })
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            results
+                .iter()
+                .filter(|&&result| result == AddOutcome::Added)
+                .count(),
+            1,
+            "{results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .all(|&result| matches!(result, AddOutcome::Added | AddOutcome::AlreadyPresent))
+        );
+        assert_eq!(list_projects(Some(&db)).len(), 1);
+    }
+
+    #[test]
+    fn import_recovers_when_a_previous_extraction_lost_its_project_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("game.zip");
+        let db = temp.path().join("library.sqlite3");
+        write_zip(&archive, &[("project.json", r#"{"rows":[]}"#)]);
+        let first = temp.path().join("game_manager");
+        fs::create_dir(&first).unwrap();
+        let hash = sha256_reader(&mut File::open(&archive).unwrap()).unwrap();
+        fs::write(first.join(MARKER), &hash).unwrap();
+        fs::write(first.join("notes.txt"), "keep my notes").unwrap();
+        assert_eq!(
+            add_archive_to_cyoa_manager(&archive, "", "", &db),
+            AddOutcome::Added
+        );
+        assert!(
+            temp.path()
+                .join(format!("game_manager_{}/project.json", &hash[..12]))
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_to_string(first.join("notes.txt")).unwrap(),
+            "keep my notes"
         );
     }
 

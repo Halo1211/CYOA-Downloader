@@ -140,7 +140,9 @@ fn latin1(raw: &[u8]) -> String {
     raw.iter().map(|b| char::from(*b)).collect()
 }
 
-fn decode_preferred(raw: &[u8], label: &str) -> Option<String> {
+/// Decode bytes with an explicit charset, returning `None` on invalid data or
+/// an unknown label. Callers that support BOMs should handle those first.
+pub fn decode_with_charset(raw: &[u8], label: &str) -> Option<String> {
     match label.to_ascii_lowercase().as_str() {
         "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => Some(latin1(raw)),
         "ascii" | "us-ascii" => raw.is_ascii().then(|| latin1(raw)),
@@ -217,12 +219,12 @@ pub fn try_decode_bytes(raw: &[u8], preferred_encoding: &str) -> String {
         && !latin
             .iter()
             .any(|e| preferred_encoding.eq_ignore_ascii_case(e))
-        && let Some(s) = decode_preferred(raw, preferred_encoding)
+        && let Some(s) = decode_with_charset(raw, preferred_encoding)
     {
         return s;
     }
     for label in ["shift-jis", "euc-kr", "gb2312", "big5"] {
-        if let Some(s) = decode_preferred(raw, label) {
+        if let Some(s) = decode_with_charset(raw, label) {
             return s;
         }
     }
@@ -644,7 +646,23 @@ pub fn parse_jsonish_text(text: &str) -> Option<Value> {
         vec![trimmed]
     };
     for candidate in candidates {
-        if let Ok(value) = serde_json::from_str(candidate) {
+        if let Ok(mut value) = serde_json::from_str(candidate) {
+            // Preserve integer tokens exactly. Project floats keep their
+            // existing finite-f64 representation and overflow becomes null.
+            let mut values = vec![&mut value];
+            while let Some(item) = values.pop() {
+                match item {
+                    Value::Array(items) => values.extend(items),
+                    Value::Object(items) => values.extend(items.values_mut()),
+                    Value::Number(number) if number.as_str().contains(['.', 'e', 'E']) => {
+                        *item = number
+                            .as_f64()
+                            .and_then(serde_json::Number::from_f64)
+                            .map_or(Value::Null, Value::Number);
+                    }
+                    _ => {}
+                }
+            }
             return Some(value);
         }
         if let Some(value) = json5_bounded(candidate) {
@@ -662,10 +680,14 @@ const JSON5_MAX_DEPTH: usize = 128;
 /// `JSON5_MAX_DEPTH`. Strings and comments are skipped while counting.
 pub fn json5_bounded(text: &str) -> Option<Value> {
     let b = text.as_bytes();
-    let (mut i, mut depth) = (0usize, 0usize);
+    let mut i = 0;
+    let mut stack = Vec::new();
+    let mut expects_value = true;
+    let mut wide = Vec::new();
     while i < b.len() {
         match b[i] {
             q @ (b'"' | b'\'') => {
+                expects_value = false;
                 i += 1;
                 while i < b.len() && b[i] != q {
                     i += if b[i] == b'\\' { 2 } else { 1 };
@@ -686,20 +708,119 @@ pub fn json5_bounded(text: &str) -> Option<Value> {
                 while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
                     i += 1;
                 }
-                i += 1;
+                i = (i + 2).min(b.len());
+                continue;
             }
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > JSON5_MAX_DEPTH {
+            opening @ (b'[' | b'{') => {
+                stack.push(opening);
+                if stack.len() > JSON5_MAX_DEPTH {
                     return None;
                 }
+                expects_value = opening == b'[';
             }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
+            b']' | b'}' => {
+                stack.pop();
+                expects_value = false;
+            }
+            b':' => expects_value = true,
+            b',' => expects_value = stack.last() == Some(&b'['),
+            b'0'..=b'9' | b'+' | b'-' if expects_value => {
+                let start = i;
+                i += 1;
+                while b
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c))
+                {
+                    i += 1;
+                }
+                if let Some(number) = wide_json5_integer(&text[start..i]) {
+                    wide.push((start..i, number));
+                }
+                expects_value = false;
+                continue;
+            }
+            _ => {
+                let c = text[i..].chars().next()?;
+                if !json5::char::is_json5_whitespace(c) && !json5::char::is_json5_line_terminator(c)
+                {
+                    expects_value = false;
+                }
+                i += c.len_utf8();
+                continue;
+            }
         }
         i += 1;
     }
-    json5::from_str(text).ok()
+    if wide.is_empty() {
+        return json5::from_str(text).ok();
+    }
+    // Parse with two distinct marker sets. A literal string in the input
+    // appears identically in both trees, even when written with escapes.
+    let parse = |prefix: &str| {
+        use std::fmt::Write;
+        let mut input = String::with_capacity(text.len());
+        let mut previous = 0;
+        for (index, (span, _)) in wide.iter().enumerate() {
+            input.push_str(&text[previous..span.start]);
+            write!(input, "\"{prefix}{index}\"").ok()?;
+            previous = span.end;
+        }
+        input.push_str(&text[previous..]);
+        json5::from_str::<Value>(&input).ok()
+    };
+    let mut value = parse("cyoa-left-")?;
+    restore_json5_integers(&mut value, parse("cyoa-right-")?, &wide)?;
+    Some(value)
+}
+
+fn wide_json5_integer(token: &str) -> Option<serde_json::Number> {
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        if hex.len() < 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut n = num_bigint::BigInt::parse_bytes(hex.as_bytes(), 16)?;
+        if token.starts_with('-') {
+            n = -n;
+        }
+        return n.to_string().parse().ok();
+    }
+    if digits.len() < 19 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.strip_prefix('+').unwrap_or(token).parse().ok()
+}
+
+fn restore_json5_integers(
+    left: &mut Value,
+    right: Value,
+    wide: &[(std::ops::Range<usize>, serde_json::Number)],
+) -> Option<()> {
+    match (&mut *left, right) {
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (l, r) in a.iter_mut().zip(b) {
+                restore_json5_integers(l, r, wide)?;
+            }
+        }
+        (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
+            for (key, right) in b {
+                restore_json5_integers(a.get_mut(&key)?, right, wide)?;
+            }
+        }
+        (Value::String(a), Value::String(b)) if *a != b => {
+            let index = a.strip_prefix("cyoa-left-")?;
+            if b.strip_prefix("cyoa-right-")? != index {
+                return None;
+            }
+            *left = Value::Number(wide.get(index.parse::<usize>().ok()?)?.1.clone());
+        }
+        (a, b) if *a == b => {}
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Python: `json.dumps(obj, ensure_ascii=False, separators=(",", ":"))` == serde_json compact.
@@ -745,6 +866,36 @@ pub fn extract_project_text_from_payload(text: &str) -> Option<String> {
 #[cfg(test)]
 mod brace_comment_tests {
     use super::*;
+
+    #[test]
+    fn json5_preserves_wide_decimal_and_hex_integers_without_editing_strings() {
+        let source = r#"{rows: [], image: "image.png",
+            decimal: +123456789012345678901234567890,
+            nested: [ /* comment */ -18446744073709551617, 0x100000000000000000000000000000000,
+                -0x10000000000000000, 1.234567890123456789e19 ],
+            markers: ["cyoa-left-0", "\u0063yoa-right-2", "123456789012345678901"],
+            "123456789012345678901": 4,
+            duplicate: 99999999999999999999999999, duplicate: "last"}"#;
+        let parsed = json5_bounded(source).unwrap_or_default();
+        assert_eq!(
+            parsed["decimal"].to_string(),
+            "123456789012345678901234567890"
+        );
+        assert_eq!(parsed["nested"][0].to_string(), "-18446744073709551617");
+        assert_eq!(
+            parsed["nested"][1].to_string(),
+            "340282366920938463463374607431768211456"
+        );
+        assert_eq!(parsed["nested"][2].to_string(), "-18446744073709551616");
+        assert!(parsed["nested"][3].is_f64());
+        assert_eq!(
+            parsed["markers"],
+            serde_json::json!(["cyoa-left-0", "cyoa-right-2", "123456789012345678901"])
+        );
+        assert_eq!(parsed["123456789012345678901"], 4);
+        assert_eq!(parsed["duplicate"], "last");
+        assert!(json5_bounded("{123456789012345678901: 1}").is_none());
+    }
 
     #[test]
     fn json5_accepts_comments_strings_keys_and_extended_numbers() {

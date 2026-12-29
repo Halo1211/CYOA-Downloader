@@ -43,12 +43,17 @@ fn retry_assets_recovers_and_rewrites_reports() {
     .unwrap();
     fs::write(
         site.join("backup_report.txt"),
-        format!("BACKUP REPORT\nStart URL : {base}\n\n✗ {base}images/a.png (HTTP 503)\n✗ {base}gone.css (HTTP 503)\n"),
+        format!("BACKUP REPORT\n\n✗ {base}images/a.png (HTTP 503)\n✗ {base}gone.css (HTTP 503)\n\nPATH COLLISIONS\n====\nURL      : {base}images/a.png\nWanted   : a.png\nSaved as : a-1.png\n"),
     )
     .unwrap();
     fs::write(
         site.join("failed_assets.txt"),
-        format!("Asset Download Failures\nSource    : {base}\n  URL  : {base}images/a.png\n"),
+        format!("Asset Download Failures\n  URL  : {base}images/a.png\n"),
+    )
+    .unwrap();
+    fs::write(
+        site.join("archive_manifest.json"),
+        format!("\u{feff}{}", serde_json::json!({"source_url": base})),
     )
     .unwrap();
     assert!(has_website_recovery_work(tmp.path()));
@@ -76,6 +81,10 @@ fn retry_assets_recovers_and_rewrites_reports() {
         "{report}"
     );
     assert!(report.contains(&format!("✗ {base}gone.css")), "{report}");
+    assert!(
+        report.contains(&format!("URL      : {base}images/a.png")),
+        "{report}"
+    );
     let failed = fs::read_to_string(site.join("failed_assets.txt")).unwrap();
     assert!(
         failed.contains("gone.css") && !failed.contains("a.png"),

@@ -28,16 +28,24 @@ pub fn default_history_path() -> Option<PathBuf> {
 
 /// Port of `storage/history.py` load: non-object entries are dropped; corrupt files are empty.
 pub fn load_history(path: impl AsRef<Path>) -> Map<String, Value> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Map::new();
+    try_load_history(path).unwrap_or_default()
+}
+
+/// Read a snapshot and report I/O or parsing errors to the caller.
+pub fn try_load_history(path: impl AsRef<Path>) -> std::io::Result<Map<String, Value>> {
+    let path = path.as_ref();
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(error),
     };
-    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&text) else {
-        return Map::new();
-    };
-    object
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let object = serde_json::from_slice::<Map<String, Value>>(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    Ok(object
         .into_iter()
         .filter(|(_, entry)| entry.is_object())
-        .collect()
+        .collect())
 }
 
 pub fn save_history(
@@ -51,29 +59,10 @@ pub fn save_history(
     Ok(())
 }
 
-/// Port of `storage/history.py::_record_history` in background mode (the GUI path):
-/// successful entries are written with `metadata_state: "pending"` for the later
-/// metadata worker. Metadata probing/merging (F-009 background part) is ported with
-/// the network stage.
-pub fn record_history(
-    path: impl AsRef<Path>,
-    url: &str,
-    file_name: &str,
-    mode: &str,
-    success: bool,
-    clock: impl FnOnce() -> String,
-    metadata_id: &str,
-) -> Result<(), HistoryError> {
-    let path = path.as_ref();
+fn lock_history(path: &Path) -> std::io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    // Serialize read-modify-write within the process: two workers recording
-    // different URLs must not both load the same snapshot and drop one entry.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let mut file_lock = fs::OpenOptions::new()
@@ -87,10 +76,39 @@ pub fn record_history(
         && let Err(error) = file_lock.write_all(&[0])
         && file_lock.metadata()?.len() == 0
     {
-        return Err(error.into());
+        return Err(error);
     }
-    file_lock.lock()?;
-    let mut history = load_history(path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match file_lock.try_lock() {
+            Ok(()) => return Ok(file_lock),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "download history is locked",
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Successful entries are written immediately with pending comparison metadata.
+pub fn record_history(
+    path: impl AsRef<Path>,
+    url: &str,
+    file_name: &str,
+    mode: &str,
+    success: bool,
+    clock: impl FnOnce() -> String,
+    metadata_id: &str,
+) -> Result<(), HistoryError> {
+    let path = path.as_ref();
+    let _lock = lock_history(path)?;
+    let mut history = try_load_history(path)?;
     let mut entry = Map::new();
     entry.insert("last_downloaded".into(), Value::String(clock()));
     entry.insert("file_name".into(), Value::String(file_name.into()));
@@ -125,10 +143,144 @@ pub fn record_history(
     save_history(path, &history)
 }
 
+#[derive(Debug, Default)]
+pub struct HistoryMetadata {
+    pub etag: String,
+    pub last_modified: String,
+    pub content_length: Option<u64>,
+}
+
+pub enum HistoryProbe {
+    Response(HistoryMetadata),
+    Unavailable,
+    Cancelled,
+}
+
+/// Apply a probe only to the download that started it. A newer download,
+/// or an entry removed while the probe ran, takes precedence.
+pub fn merge_history_metadata(
+    path: &Path,
+    url: &str,
+    metadata_id: &str,
+    probe: HistoryProbe,
+) -> Result<(), HistoryError> {
+    let _lock = lock_history(path)?;
+    let mut history = try_load_history(path)?;
+    let Some(entry) = history.get_mut(url).and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    if entry.get("_metadata_id").and_then(Value::as_str) != Some(metadata_id)
+        || entry.get("success").and_then(Value::as_bool) != Some(true)
+        || entry.get("metadata_state").and_then(Value::as_str) == Some("ready")
+    {
+        return Ok(());
+    }
+    let state = match probe {
+        HistoryProbe::Response(metadata) => {
+            let has_baseline = !metadata.etag.is_empty()
+                || !metadata.last_modified.is_empty()
+                || metadata.content_length.is_some();
+            entry.insert("etag".into(), metadata.etag.into());
+            entry.insert("last_modified".into(), metadata.last_modified.into());
+            let length = metadata
+                .content_length
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            entry.insert("content_length".into(), length.into());
+            if has_baseline { "ready" } else { "unavailable" }
+        }
+        HistoryProbe::Unavailable => "unavailable",
+        HistoryProbe::Cancelled => "cancelled",
+    };
+    entry.insert("metadata_state".into(), state.into());
+    save_history(path, &history)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_from_an_older_attempt_cannot_replace_the_current_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let url = "https://example.test/game";
+        for id in ["previous", "current"] {
+            record_history(
+                &path,
+                url,
+                "game",
+                "embed",
+                true,
+                || "2026-12-27T00:00:00".into(),
+                id,
+            )
+            .unwrap();
+        }
+        merge_history_metadata(
+            &path,
+            url,
+            "current",
+            HistoryProbe::Response(HistoryMetadata {
+                etag: "new".into(),
+                content_length: Some(0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        merge_history_metadata(&path, url, "previous", HistoryProbe::Cancelled).unwrap();
+        merge_history_metadata(&path, url, "current", HistoryProbe::Unavailable).unwrap();
+        let history = load_history(path);
+        assert_eq!(history[url]["metadata_state"], "ready");
+        assert_eq!(history[url]["etag"], "new");
+        assert_eq!(history[url]["content_length"], "0");
+    }
+
+    #[test]
+    fn recording_history_preserves_invalid_files_and_reads_a_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let record = || {
+            record_history(
+                &path,
+                "https://new.test/",
+                "new",
+                "icc",
+                true,
+                || "2026-12-27T00:00:00".into(),
+                "test",
+            )
+        };
+        for invalid in [b"[\"old\"]".as_slice(), b"{\"old\": {"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_history(&path).is_empty());
+            assert!(matches!(record(), Err(HistoryError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidData));
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::write(&path, b"\xef\xbb\xbf{\"https://old.test/\":{}}").unwrap();
+        record().unwrap();
+        assert_eq!(load_history(path).len(), 2);
+    }
+
+    #[test]
+    fn recording_history_propagates_a_read_error_before_updating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        fs::create_dir(&path).unwrap();
+        let result = record_history(
+            &path,
+            "https://example.test/",
+            "game",
+            "icc",
+            true,
+            || panic!("must read existing history before recording"),
+            "test",
+        );
+        assert!(matches!(result, Err(HistoryError::Io(_))));
+        assert!(path.is_dir());
+    }
 
     #[test]
     fn history_lock_is_initialized_before_python_can_contend() {

@@ -93,6 +93,45 @@ fn normalise(path: &str, bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn offline_viewer_fails_if_project_json_cannot_be_written() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = fs::File::create(tmp.path().join("viewer.zip")).unwrap();
+    let mut zip = zip::ZipWriter::new(archive);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("index.html", options).unwrap();
+    zip.write_all(b"<html><head></head></html>").unwrap();
+    zip.start_file("project.json/asset.txt", options).unwrap();
+    zip.write_all(b"asset").unwrap();
+    zip.finish().unwrap();
+
+    let output = tmp.path().join("out");
+    let meta = serde_json::json!({"zip_filename": "viewer.zip"});
+    let fetcher = Fake {
+        web: BTreeMap::new(),
+        requested: RefCell::new(Vec::new()),
+    };
+    let result = apply_offline_viewer(ApplyOptions {
+        viewers_dir: tmp.path(),
+        output_dir: &output,
+        project_json_str: "{}",
+        viewer_meta: meta.as_object().unwrap(),
+        file_name: "game",
+        asset_source_dirs: None,
+        source_html: "",
+        source_url: "",
+        preserved_asset_cache_dir: None,
+        fetcher: &fetcher,
+        allow_internal: false,
+        cheat_panel: false,
+    });
+    assert!(result.is_none());
+    assert!(output.is_dir());
+    assert!(fs::read_dir(&output).unwrap().next().is_none());
+}
+
+#[test]
 fn apply_offline_viewer_matches_python_trees() {
     let f: Value = serde_json::from_str(
         &fs::read_to_string(

@@ -14,8 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 /// `(url, report folder)` pairs in first-seen order; `None` = no report file.
 pub fn skipped_audio_entries(outdir: &Path) -> Option<Vec<(String, PathBuf)>> {
-    let mut files = Vec::new();
-    collect(outdir, &mut files);
+    let files = crate::image_retry::retry_files(outdir);
     let reports: Vec<&PathBuf> = files
         .iter()
         .filter(|p| {
@@ -45,26 +44,6 @@ pub fn skipped_audio_entries(outdir: &Path) -> Option<Vec<(String, PathBuf)>> {
     Some(entries)
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    let mut dirs = Vec::new();
-    for p in entries {
-        if cyoa_core::paths::is_link_or_junction(&p) {
-            continue;
-        }
-        if p.is_dir() {
-            dirs.push(p);
-        } else {
-            out.push(p);
-        }
-    }
-    for d in dirs {
-        collect(&d, out);
-    }
-}
-
 fn reference_keys(url: &str) -> Vec<String> {
     static ID: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})").ok()
@@ -92,8 +71,7 @@ pub fn group_entries(
     outdir: &Path,
     entries: &[(String, PathBuf)],
 ) -> BTreeMap<PathBuf, AudioGroup> {
-    let mut files = Vec::new();
-    collect(outdir, &mut files);
+    let files = crate::image_retry::retry_files(outdir);
     let candidates: BTreeMap<PathBuf, String> = files
         .into_iter()
         .filter(|p| {
@@ -191,12 +169,23 @@ pub fn retry_audio_groups(
         if cancel.is_cancelled() {
             break;
         }
-        for (path, snapshot) in &group.projects {
-            // yt-dlp can run for minutes: patch the file as it is now, not the
-            // grouping-time snapshot, so edits made meanwhile survive.
-            let text = &std::fs::read_to_string(path).unwrap_or_else(|_| snapshot.clone());
-            let new = patch_youtube_refs_in_json(text, &result);
-            if &new == text {
+        for path in group.projects.keys() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+                || cyoa_core::paths::is_link_or_junction(path)
+            {
+                continue;
+            }
+            // yt-dlp can run for minutes. The saved snapshot must never
+            // recreate a deleted project or overwrite an unreadable one.
+            let Ok(text) = fs::read_to_string(path) else {
+                tracing::warn!("Cannot read audio project {}", path.display());
+                continue;
+            };
+            let new = patch_youtube_refs_in_json(&text, &result);
+            if new == text {
                 continue;
             }
             match cyoa_storage::atomic_io::atomic_write_text(path, &new) {
@@ -306,5 +295,33 @@ mod tests {
         assert_eq!(downloaded, 1);
         assert_eq!(patched, 0);
         assert_eq!(fs::read_to_string(&project).unwrap(), original);
+    }
+
+    #[test]
+    fn retry_does_not_recreate_a_deleted_project_from_the_grouping_snapshot() {
+        let t = tempfile::tempdir().unwrap();
+        let project = t.path().join("deleted.json");
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let cancel = CancellationToken::new();
+        let fake = CancelOnSecondRun {
+            cancel: cancel.clone(),
+            calls: 0.into(),
+        };
+        let group = AudioGroup {
+            urls: BTreeSet::from([url.to_owned()]),
+            projects: BTreeMap::from([(project.clone(), format!(r#"{{"a":"{url}"}}"#))]),
+        };
+        let cfg = AudioConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let result = retry_audio_groups(
+            &BTreeMap::from([(t.path().to_path_buf(), group)]),
+            &cfg,
+            &fake,
+            &cancel,
+        );
+        assert_eq!(result, (1, 0));
+        assert!(!project.exists());
     }
 }

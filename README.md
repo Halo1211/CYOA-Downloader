@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/Halo1211/CYOA-Downloader/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Halo1211/CYOA-Downloader/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/Halo1211/CYOA-Downloader/releases/latest"><img alt="Version" src="https://img.shields.io/badge/version-v1.1.11-20c997.svg"></a>
+  <a href="https://github.com/Halo1211/CYOA-Downloader/releases/latest"><img alt="Version" src="https://img.shields.io/badge/version-v1.1.12-20c997.svg"></a>
   <img alt="Rust 1.100+" src="https://img.shields.io/badge/Rust-1.100%2B-3aa6d0.svg">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green.svg"></a>
 </p>
@@ -39,6 +39,7 @@ Download the standalone Rust desktop app from [GitHub Releases](https://github.c
 - Modernize compatible offline viewers while preserving original files.
 - Configure proxies, DNS, Cloudflare recovery, and an optional VPN interface guard.
 - Browse CYOA Manager libraries and serve downloaded projects locally.
+- Check previously downloaded CYOAs for changes in the desktop Batch Check Center. Both the CLI and desktop save completed downloads in the shared history.
 - Use the English or Indonesian desktop interface, including Settings and reports.
 
 ## Quick start
@@ -98,6 +99,11 @@ JavaScript site, choose **Pure Website Folder**, open
 depth caps, add the URL, and download. Use **Serve** to open the result through
 local HTTP; modules, fetch, and service workers may fail under `file://`.
 
+ICC, CYOAP Vue, and Pure Website downloads with the same output name use separate folders
+while both are active. After a crash, run the same URL, mode, and output name
+again to restart in its interrupted folder. The output directory keeps a
+`.cyoa-site-locks` subdirectory for coordination between running instances.
+
 | Archive strategy | Behavior |
 | --- | --- |
 | Classic | Saves the entry page and statically discoverable assets |
@@ -132,7 +138,29 @@ cargo run --release -p cyoa-cli -- --verify "output/story_site" --write-manifest
 
 Run `cargo run --release -p cyoa-cli -- --help` for all options. Queue mode editing,
 CSV/TXT export, and import formats are covered in the
-[GUI queue guide](docs/GUI_QUEUE_GUIDE.md). Use `--serve` with a single folder
+[GUI queue guide](docs/GUI_QUEUE_GUIDE.md). For a remote `--list`, the CLI reports
+HTTP errors and uses the final `.csv` or `.txt` URL after redirects to select the
+parser. Press Ctrl+C to cancel the fetch.
+
+ZIP packaging skips linked files and directory junctions. Checksum manifest
+generation reports linked or unreadable entries before publishing a manifest.
+
+The desktop waits for active downloads before retrying assets, images, or audio.
+Image retry leaves project files alone if they change while an image is fetched.
+Batch update checks report when no shared metadata is available for comparison.
+Website recovery skips archives being written by another instance. Cancelling
+recovery keeps the original failure report for the interrupted archive.
+
+Pre-flight checks validate project data before reporting a candidate as found.
+CYOA Manager previews of the same project share a build lock and reuse completed
+viewers whose entry page is in a subfolder.
+
+The itch.io workflow prepares only ZIPs for the requested game or files it
+downloaded during that run. Concurrent imports of the same ZIP into CYOA
+Manager share an import lock. Failed image and audio reports retain existing
+entries when multiple instances append to them.
+
+Use `--serve` with a single folder
 download to preview it over local HTTP. The CLI keeps saved game progress
 unless **Start with cleared browser storage** is enabled in the Serve preview settings.
 Default output names drop a trailing `index.html`, `index.htm`, or `index.php`

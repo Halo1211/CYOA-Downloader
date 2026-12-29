@@ -46,6 +46,10 @@ pub fn default_root() -> Result<PathBuf, CheckpointError> {
 /// Python `os.path.realpath(os.path.abspath(p))`: resolve the existing prefix,
 /// keep the missing suffix, and drop the `\\?\` verbatim prefix Rust adds on Windows.
 pub fn py_realpath(path: &Path) -> Result<PathBuf, CheckpointError> {
+    #[cfg(windows)]
+    if path.to_str().is_none() {
+        return Err(CheckpointError::UnsafePath(path.display().to_string()));
+    }
     let absolute = if path.is_absolute() {
         platform_normpath(path)
     } else {
@@ -108,7 +112,9 @@ fn posix_normpath(path: &Path) -> PathBuf {
 /// drive or UNC prefix (Python's `abspath` does this before `realpath`).
 #[cfg(windows)]
 fn py_normpath(path: &Path) -> PathBuf {
+    let path = strip_verbatim(path);
     let text = path.to_string_lossy().replace('/', "\\");
+    let unc_path = text.starts_with("\\\\");
     let (prefix, rest) = if let Some(unc) = text.strip_prefix("\\\\") {
         let mut it = unc.splitn(3, '\\');
         let server = it.next().unwrap_or("");
@@ -120,7 +126,9 @@ fn py_normpath(path: &Path) -> PathBuf {
     } else {
         (String::new(), text.clone())
     };
-    let rooted = rest.starts_with('\\');
+    // Splitting off a UNC server and share consumes the separator before
+    // the remaining path. The suffix is still rooted at the share.
+    let rooted = unc_path || rest.starts_with('\\');
     let mut parts: Vec<&str> = Vec::new();
     for part in rest.split('\\') {
         match part {
@@ -132,7 +140,7 @@ fn py_normpath(path: &Path) -> PathBuf {
         }
     }
     let mut out = prefix;
-    if rooted || out.is_empty() {
+    if (rooted && (!unc_path || !parts.is_empty())) || out.is_empty() {
         out.push('\\');
     }
     out.push_str(&parts.join("\\"));
@@ -173,7 +181,12 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Python `ArchiveCheckpoint.path_for` under an injectable checkpoint root.
 pub fn path_for(folder: &Path, root: &Path) -> Result<PathBuf, CheckpointError> {
-    let canonical = normcase(&py_realpath(folder)?.to_string_lossy());
+    let folder = py_realpath(folder)?;
+    let canonical = normcase(
+        folder
+            .to_str()
+            .ok_or_else(|| CheckpointError::UnsafePath(folder.display().to_string()))?,
+    );
     Ok(root.join(format!(
         "{}.sqlite3",
         hex(&Sha256::digest(canonical.as_bytes()))
@@ -517,10 +530,38 @@ impl ArchiveCheckpoint {
         &self.path
     }
 
-    fn connect(&self) -> Result<Connection, CheckpointError> {
-        let db = Connection::open(&self.path)?;
+    /// Retire an archive only after its output has been published.
+    pub fn finish(&self) -> Result<(), CheckpointError> {
+        let Some(mut db) = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
+            return Ok(());
+        };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "DELETE FROM owner WHERE id=1 AND generation=?",
+            [&self.generation],
+        )? != 0
+        {
+            tx.execute("DELETE FROM records", [])?;
+            tx.execute("DELETE FROM archive WHERE id=1", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn connect(&self, flags: OpenFlags) -> Result<Option<Connection>, CheckpointError> {
+        let db = match Connection::open_with_flags(&self.path, flags) {
+            Ok(db) => db,
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::CannotOpen
+                    && fs::symlink_metadata(&self.path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         db.busy_timeout(BUSY)?;
-        Ok(db)
+        Ok(Some(db))
     }
 
     fn relative(&self, file: &Path) -> Result<String, CheckpointError> {
@@ -528,7 +569,11 @@ impl ArchiveCheckpoint {
         let rel = real
             .strip_prefix(&self.folder)
             .map_err(|_| CheckpointError::UnsafePath(file.display().to_string()))?;
-        Ok(rel.to_string_lossy().replace('\\', "/"))
+        let rel = rel
+            .to_str()
+            .filter(|name| cfg!(windows) || !name.contains('\\'))
+            .ok_or_else(|| CheckpointError::UnsafePath(file.display().to_string()))?;
+        Ok(rel.replace('\\', "/"))
     }
 
     /// Record a verified file; returns false if the file changed while hashing
@@ -558,7 +603,9 @@ impl ArchiveCheckpoint {
         data.insert("size".into(), Value::from(before.0));
         data.insert("sha256".into(), Value::String(digest));
         let payload = python_json(&Value::Object(data));
-        let mut db = self.connect()?;
+        let Some(mut db) = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
+            return Ok(false);
+        };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner: Option<Option<String>> = tx
             .query_row("SELECT generation FROM owner WHERE id=1", [], |r| r.get(0))
@@ -580,7 +627,9 @@ impl ArchiveCheckpoint {
         kind: &str,
         url: &str,
     ) -> Result<Option<Map<String, Value>>, CheckpointError> {
-        let mut db = self.connect()?;
+        let Some(mut db) = self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
+            return Ok(None);
+        };
         let tx = db.transaction()?;
         let owner: Option<Option<String>> = tx
             .query_row("SELECT generation FROM owner WHERE id=1", [], |r| r.get(0))
@@ -638,9 +687,14 @@ impl ArchiveCheckpoint {
     }
 
     pub fn urls(&self, kind: &str) -> Result<Vec<String>, CheckpointError> {
-        let db = self.connect()?;
-        let mut stmt = db.prepare("SELECT url FROM records WHERE kind=?")?;
-        let rows = stmt.query_map([kind], |row| row.get(0))?;
+        let Some(db) = self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = db.prepare(
+            "SELECT records.url FROM records JOIN owner ON owner.id=1
+             WHERE records.kind=? AND owner.generation=?",
+        )?;
+        let rows = stmt.query_map(params![kind, self.generation], |row| row.get(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
@@ -688,17 +742,28 @@ pub fn relocate(source_folder: &Path, destination: &Path, root: &Path) -> bool {
     let Ok(previous) = py_realpath(source_folder) else {
         return false;
     };
-    // Fold committed WAL pages into the main file and record the new folder
-    // before the move: moving only the main file would leave WAL records
-    // behind, and a failed update after the move would orphan the database.
+    // Switching to rollback journaling folds committed WAL pages into the
+    // main file and fails if an active connection prevents the switch.
+    // A busy WAL checkpoint can otherwise return a successful query with
+    // status 1, leaving data in a sidecar that would be lost during the move.
+    let standalone = Connection::open_with_flags(&old, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(|db| {
+            db.busy_timeout(BUSY)?;
+            db.query_row("PRAGMA journal_mode=DELETE", [], |row| {
+                row.get::<_, String>(0)
+            })
+        })
+        .is_ok_and(|mode| mode.eq_ignore_ascii_case("delete"));
+    if !standalone {
+        return false;
+    }
     let set_folder = |db_path: &Path, folder: &Path| {
-        Connection::open(db_path).and_then(|db| {
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|db| {
             db.busy_timeout(BUSY)?;
             db.execute(
                 "UPDATE archive SET folder=? WHERE id=1",
                 params![folder.to_string_lossy()],
-            )?;
-            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            )
         })
     };
     if set_folder(&old, &real).is_err() {
@@ -766,6 +831,27 @@ pub fn interrupted(output_root: &Path, root: &Path) -> Vec<(PathBuf, String)> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_windows_paths_keep_verbatim_and_unc_components_separate() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        assert_eq!(
+            py_realpath(&archive).unwrap(),
+            py_realpath(&archive.canonicalize().unwrap()).unwrap()
+        );
+        for raw in [
+            r"\\server\share\folder\..\site",
+            r"\\?\UNC\server\share\folder\..\site",
+        ] {
+            assert_eq!(
+                py_normpath(Path::new(raw)),
+                Path::new(r"\\server\share\site")
+            );
+        }
+    }
 
     thread_local! {
         pub(super) static BEFORE_RECORD_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -934,6 +1020,71 @@ mod tests {
         assert!(!relocate(&old, &new, &root));
         assert_eq!(source(from.db_path()), "https://x.test/old");
         assert_eq!(source(to.db_path()), "https://x.test/new");
+    }
+
+    #[test]
+    fn relocate_waits_for_wal_reader_and_keeps_committed_records() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("ckpt");
+        let old = base.path().join("staging");
+        let new = base.path().join("archive");
+        fs::create_dir(&old).unwrap();
+        let asset = old.join("asset.png");
+        fs::write(&asset, b"saved payload").unwrap();
+        let checkpoint = ArchiveCheckpoint::open(&old, &root, "ctx", false, "").unwrap();
+        let reader = Connection::open(checkpoint.db_path()).unwrap();
+        reader.pragma_update(None, "journal_mode", "WAL").unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            reader
+                .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            checkpoint
+                .put("asset", "saved", &asset, Map::new())
+                .unwrap()
+        );
+        assert!(!relocate(&old, &new, &root));
+        assert!(!path_for(&new, &root).unwrap().exists());
+        assert!(checkpoint.get("asset", "saved").unwrap().is_some());
+        drop(reader);
+        fs::rename(&old, &new).unwrap();
+        assert!(relocate(&old, &new, &root));
+        assert!(checkpoint.get("asset", "saved").unwrap().is_none());
+        assert!(checkpoint.urls("asset").unwrap().is_empty());
+        fs::create_dir(&old).unwrap();
+        fs::write(&asset, b"other payload").unwrap();
+        assert!(!checkpoint.put("asset", "late", &asset, Map::new()).unwrap());
+        assert!(!checkpoint.db_path().exists());
+        let reopened = ArchiveCheckpoint::open(&new, &root, "ctx", true, "").unwrap();
+        assert!(reopened.get("asset", "saved").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_rejects_unrepresentable_unix_names() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let site = base.path().join("archive");
+        let root = base.path().join("ckpt");
+        fs::create_dir(&site).unwrap();
+        let checkpoint = ArchiveCheckpoint::open(&site, &root, "ctx", false, "").unwrap();
+        for name in [b"bad\xff.png".as_slice(), b"literal\\name.png"] {
+            let path = site.join(std::ffi::OsStr::from_bytes(name));
+            fs::write(&path, b"saved").unwrap();
+            assert!(matches!(
+                checkpoint.put("asset", "url", &path, Map::new()),
+                Err(CheckpointError::UnsafePath(_))
+            ));
+        }
+        let invalid_folder = site.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+        assert!(matches!(
+            path_for(&invalid_folder, &root),
+            Err(CheckpointError::UnsafePath(_))
+        ));
     }
 
     #[test]

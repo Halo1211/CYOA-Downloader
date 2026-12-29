@@ -229,8 +229,11 @@ pub fn download_static_record(
             let response = fetch
                 .fetch(&url)
                 .ok_or_else(|| "HTTP request failed".to_owned())?;
-            if response.status >= 400 {
+            if !(200..300).contains(&response.status) {
                 return Err(format!("HTTP {}", response.status));
+            }
+            if response.body.is_empty() {
+                return Err("empty image response".into());
             }
             let ct = response
                 .content_type
@@ -295,6 +298,23 @@ pub fn download_static_record(
     )
     .map_err(|e| e.to_string())?;
     Ok(manifest)
+}
+
+pub(crate) fn failed_assets(record: &Value, manifest: &Value) -> Vec<crate::pipeline::FailedAsset> {
+    manifest["failures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|failure| {
+            let name = failure["source_name"].as_str().unwrap_or_default();
+            crate::pipeline::FailedAsset {
+                url: build_cyoa_cafe_file_url(record, name).unwrap_or_default(),
+                path: name.to_owned(),
+                error: failure["error"].as_str().unwrap_or_default().to_owned(),
+                kind: failure["kind"].as_str().unwrap_or_default().to_owned(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -366,5 +386,36 @@ mod tests {
             assert_eq!(bytes, expected_bytes, "{name}");
         }
         assert_eq!(seen, expected.keys().cloned().collect());
+    }
+
+    #[test]
+    fn invalid_image_responses_are_listed_as_failed_assets() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../fixtures/cafe_static.json")).unwrap();
+        let record = &fixture["record"];
+        let pages: Vec<_> = record_files(record)
+            .into_iter()
+            .filter(|entry| entry.0 == "page")
+            .collect();
+        assert!(pages.len() >= 2);
+        let url = build_cyoa_cafe_file_url(record, &pages[0].1).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        for (status, error) in [(302, "HTTP 302"), (204, "empty image response")] {
+            let mut files = fixture["files"].clone();
+            files[&url] = json!({"status": status, "ct": "image/png", "body": ""});
+            let result = download_static_record(
+                record,
+                temp.path(),
+                "https://cyoa.cafe/game/rec123abc",
+                1,
+                &Fake(files),
+            )
+            .unwrap();
+            let failures = failed_assets(record, &result);
+            assert!(failures.iter().any(|failure| failure.url == url
+                && failure.path == pages[0].1
+                && failure.error == error));
+            assert!(!temp.path().join(&pages[0].2).exists());
+        }
     }
 }

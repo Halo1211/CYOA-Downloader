@@ -446,56 +446,84 @@ pub struct ItchResult {
     pub offline_entries: Vec<PathBuf>,
 }
 
-fn snapshot(root: &Path) -> HashMap<String, (u64, u128)> {
-    fn walk(root: &Path, current: &Path, found: &mut HashMap<String, (u64, u128)>) {
-        let Ok(entries) = fs::read_dir(current) else {
-            return;
+fn snapshot(root: &Path) -> HashMap<PathBuf, (u64, u128)> {
+    let mut found = HashMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
         };
-        let entries: Vec<_> = entries.flatten().collect();
-        let skip: Vec<PathBuf> = entries
-            .iter()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter(|entry| entry.path().join(HTML5_MARKER).is_file())
-            .map(|entry| entry.path())
-            .collect();
-        for entry in entries {
+        for entry in entries.flatten() {
             let path = entry.path();
-            if skip.contains(&path) {
+            if cyoa_core::paths::is_link_or_junction(&path) {
                 continue;
             }
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                walk(root, &path, found);
-            } else if let Ok(metadata) = entry.metadata() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !path.join(HTML5_MARKER).is_file()
+                    && !crate::output::is_site_lock_directory(&path)
+                {
+                    pending.push(path);
+                }
+            } else if kind.is_file()
+                && let Ok(metadata) = entry.metadata()
+            {
                 let modified = metadata
                     .modified()
                     .ok()
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_nanos());
                 if let Ok(relative) = path.strip_prefix(root) {
-                    found.insert(
-                        relative.to_string_lossy().replace('\\', "/"),
-                        (metadata.len(), modified),
-                    );
+                    found.insert(relative.to_path_buf(), (metadata.len(), modified));
                 }
             }
         }
     }
-    let mut found = HashMap::new();
-    walk(root, root, &mut found);
     found
+}
+
+fn game_folder(page_url: &str) -> Option<(String, String)> {
+    let url = Url::parse(page_url).ok()?;
+    let host = url.host_str()?;
+    let author = host
+        .strip_suffix(".itch.io")
+        .or_else(|| host.strip_suffix(".itch.zone"))?;
+    let slug = url.path_segments()?.find(|part| !part.is_empty())?;
+    let slug = percent_encoding::percent_decode_str(slug)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    Some((author.to_owned(), slug))
+}
+
+fn belongs_to_game(path: &Path, game: Option<&(String, String)>) -> bool {
+    let Some((author, slug)) = game else {
+        return false;
+    };
+    let mut parts = path.iter();
+    parts
+        .next()
+        .and_then(|part| part.to_str())
+        .is_some_and(|part| part.eq_ignore_ascii_case(author))
+        && parts
+            .next()
+            .and_then(|part| part.to_str())
+            .is_some_and(|part| part.eq_ignore_ascii_case(slug))
+        && parts.next().is_some()
 }
 
 /// itch.py 410-444: expand every saved HTML5 ZIP into an offline folder.
 fn prepare_html5_archives(
     dest: &Path,
-    after: &HashMap<String, (u64, u128)>,
+    mut relatives: Vec<PathBuf>,
     page_url: &str,
     fetcher: &dyn crate::offline_viewer::AssetFetcher,
     result: &mut ItchResult,
     cancel: &CancellationToken,
 ) {
     use crate::itch_html5::{Html5Error, materialize_itch_html5_archive_cancellable};
-    let mut relatives: Vec<&String> = after.keys().collect();
     relatives.sort();
     for relative in relatives {
         if cancel.is_cancelled() {
@@ -503,18 +531,13 @@ fn prepare_html5_archives(
             result.message = "itch.io: cancelled while preparing HTML5 archives.".into();
             return;
         }
-        if !relative.to_lowercase().ends_with(".zip") {
-            continue;
-        }
-        // Snapshot keys rewrite `\` to `/`; on Unix a file literally named
-        // `..\..\x.zip` would become a traversal. Never leave `dest`.
-        if relative
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+        if !relative
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
         {
             continue;
         }
-        let archive = dest.join(relative);
+        let archive = dest.join(&relative);
         match materialize_itch_html5_archive_cancellable(&archive, page_url, fetcher, cancel) {
             Ok((None, _, _)) => {}
             Ok((Some(entry), reused, complete)) => {
@@ -536,11 +559,17 @@ fn prepare_html5_archives(
             Err(_) if cancel.is_cancelled() => break,
             Err(Html5Error::Encrypted) => {
                 result.offline_encrypted += 1;
-                tracing::warn!("[itch] ZIP needs a password; original retained: {relative}");
+                tracing::warn!(
+                    "[itch] ZIP needs a password; original retained: {}",
+                    relative.display()
+                );
             }
             Err(e) => {
                 result.offline_failed += 1;
-                tracing::warn!("[itch] HTML5 offline preparation failed for {relative}: {e}");
+                tracing::warn!(
+                    "[itch] HTML5 offline preparation failed for {}: {e}",
+                    relative.display()
+                );
             }
         }
     }
@@ -604,6 +633,9 @@ pub fn download_itch_assets_with(
     html5: Option<&dyn crate::offline_viewer::AssetFetcher>,
 ) -> Result<ItchResult, RunError> {
     let mut result = ItchResult::default();
+    if cancel.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
     if !is_itch_url(page_url) {
         result.message = "Not an itch.io URL.".into();
         return Ok(result);
@@ -617,6 +649,18 @@ pub fn download_itch_assets_with(
     };
     let resolved = resolve_key();
     let dest = output_dir.join("itch_assets");
+    let _lease = match crate::output::SiteFolder::lock_cancellable(&dest, cancel) {
+        Ok(lease) => lease,
+        Err(_) if cancel.is_cancelled() => return Err(RunError::Cancelled),
+        Err(error) => {
+            result.message = format!("Cannot lock itch_assets folder: {error}");
+            return Ok(result);
+        }
+    };
+    if cyoa_core::paths::is_link_or_junction(&dest) {
+        result.message = "itch_assets must be a regular directory".into();
+        return Ok(result);
+    }
     if let Err(error) = fs::create_dir_all(&dest) {
         result.message = format!("Cannot create itch_assets folder: {error}");
         return Ok(result);
@@ -643,6 +687,7 @@ pub fn download_itch_assets_with(
     );
     let before = snapshot(&dest);
     match backend.run(&command, cancel) {
+        Ok(_) if cancel.is_cancelled() => return Err(RunError::Cancelled),
         Ok((code, output_tail)) => {
             result.returncode = Some(code);
             let after = snapshot(&dest);
@@ -650,25 +695,18 @@ pub fn download_itch_assets_with(
                 .iter()
                 .filter(|(path, meta)| before.get(*path) != Some(*meta))
                 .count();
-            result.existing = after.len().saturating_sub(result.saved);
-            // `itch_assets/` is shared by every itch.io game in this output
-            // folder: files of an earlier game do not show this one worked.
-            // itch-dl saves under `<author>/<game-slug>/`.
-            let slug = url::Url::parse(page_url)
-                .ok()
-                .and_then(|u| {
-                    u.path_segments()
-                        .and_then(|mut s| s.rfind(|p| !p.is_empty()).map(str::to_lowercase))
-                })
-                .unwrap_or_default();
-            let ours = result.saved > 0
-                || (!slug.is_empty()
-                    && after.keys().any(|p| {
-                        format!("/{}", p.to_lowercase().replace('\\', "/"))
-                            .contains(&format!("/{slug}/"))
-                    }));
+            let game = game_folder(page_url);
+            let mut owned = Vec::new();
+            for (path, meta) in after {
+                if before.get(&path) != Some(&meta) {
+                    owned.push(path);
+                } else if belongs_to_game(&path, game.as_ref()) {
+                    result.existing += 1;
+                    owned.push(path);
+                }
+            }
             if code == 0 {
-                if after.is_empty() || !ours {
+                if owned.is_empty() {
                     result.failed = 1;
                     result.message = format!(
                         "itch-dl exited successfully via {label}, but no files were saved in itch_assets/. Check whether this page offers downloadable files."
@@ -682,7 +720,7 @@ pub fn download_itch_assets_with(
                     if let Some(fetcher) = html5 {
                         prepare_html5_archives(
                             &dest,
-                            &after,
+                            owned,
                             page_url,
                             fetcher,
                             &mut result,
@@ -936,8 +974,10 @@ mod tests {
                         .unwrap(),
                 );
                 // itch-dl skips files it already has.
-                if !dest.join("game.zip").exists() {
-                    fs::write(dest.join("game.zip"), b"zip").map_err(|error| error.to_string())?;
+                let game = dest.join("dev/game");
+                fs::create_dir_all(&game).map_err(|error| error.to_string())?;
+                if !game.join("game.zip").exists() {
+                    fs::write(game.join("game.zip"), b"zip").map_err(|error| error.to_string())?;
                 }
             }
             Ok((self.code, "diagnostic".into()))
@@ -974,7 +1014,7 @@ mod tests {
         };
         prepare_html5_archives(
             output.path(),
-            &HashMap::from([("game.zip".to_owned(), (0, 0))]),
+            vec![PathBuf::from("game.zip")],
             "https://dev.itch.io/game",
             &CancellingFetcher(&cancel),
             &mut result,
@@ -984,7 +1024,12 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert!(!result.ok);
         assert!(result.offline_entries.is_empty());
-        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 1);
+        let visible: Vec<_> = fs::read_dir(output.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !crate::output::is_site_lock_directory(path))
+            .collect();
+        assert_eq!(visible, vec![archive.clone()]);
         assert!(archive.is_file());
     }
 
@@ -1020,6 +1065,80 @@ mod tests {
         .unwrap();
         assert_eq!((first.saved, first.existing), (1, 0));
         assert_eq!((second.saved, second.existing), (0, 1));
+        assert!(second.ok);
+    }
+
+    #[test]
+    fn itch_cached_files_and_html5_preparation_are_scoped_to_one_game() {
+        use crate::offline_viewer::{AssetFetcher, FetchedAsset};
+        use std::io::Write;
+        struct NoNetwork;
+        impl AssetFetcher for NoNetwork {
+            fn fetch(&self, _: &str) -> Option<FetchedAsset> {
+                panic!("unrelated archive was prepared")
+            }
+        }
+        let output = tempfile::tempdir().unwrap();
+        let unrelated = output.path().join("itch_assets/other/game");
+        fs::create_dir_all(&unrelated).unwrap();
+        let archive = unrelated.join("game.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("index.html", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"<script src="https://example.test/unrelated.js"></script>"#)
+            .unwrap();
+        drop(zip.finish().unwrap());
+        let backend = FakeBackend {
+            code: 0,
+            create_file: false,
+            calls: Mutex::new(0),
+        };
+        let run = || {
+            download_itch_assets(
+                "https://dev.itch.io/game",
+                output.path(),
+                Some("key"),
+                false,
+                1,
+                &CancellationToken::new(),
+                &backend,
+                Some(&NoNetwork),
+            )
+            .unwrap()
+        };
+        assert!(!run().ok);
+        let current = output.path().join("itch_assets/dev/game");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("asset.txt"), "current game").unwrap();
+        let result = run();
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.existing, 1);
+        assert!(result.offline_entries.is_empty());
+        assert!(!unrelated.join("game_offline").exists());
+    }
+
+    #[test]
+    fn cancelled_itch_run_does_not_start_its_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = FakeBackend {
+            code: 0,
+            create_file: true,
+            calls: Mutex::new(0),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = download_itch_assets(
+            "https://dev.itch.io/game",
+            tmp.path(),
+            Some("key"),
+            false,
+            1,
+            &cancel,
+            &backend,
+            None,
+        );
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert_eq!(*backend.calls.lock().unwrap(), 0);
     }
 
     #[test]

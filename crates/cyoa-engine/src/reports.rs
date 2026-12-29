@@ -279,7 +279,6 @@ pub fn write_failed_url_log(
     failed: &[(String, String)],
     output_dir: &Path,
 ) -> std::io::Result<Option<std::path::PathBuf>> {
-    use std::io::Write;
     if failed.is_empty() {
         return Ok(None);
     }
@@ -289,41 +288,62 @@ pub fn write_failed_url_log(
         std::env::current_dir()?
     };
     let path = dir.join("failed_urls.txt");
-    let is_new = fs::metadata(&path).map_or(true, |m| m.len() == 0);
-    let clean = |s: &str| {
-        s.split(['\r', '\n', '\t'])
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-            .trim()
-            .to_owned()
-    };
-    let mut text = String::new();
-    if is_new {
-        text.push_str("# Failed batch URL downloads\n# Format: url<TAB>error_message\n\n");
-    }
-    text.push_str(&format!(
-        "# --- {} ({} failed) ---\n",
-        local_timestamp(),
-        failed.len()
-    ));
-    for (url, err) in failed {
-        text.push_str(&format!("{}\t{}\n", clean(url), clean(err)));
-    }
-    text.push('\n');
-    // Never follow a planted link/junction out of the output folder.
-    if cyoa_core::paths::is_link_or_junction(&path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Refusing to append to linked report: {}", path.display()),
+    append_report(&path, |is_new| {
+        let clean = |s: &str| {
+            s.split(['\r', '\n', '\t'])
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .to_owned()
+        };
+        let mut text = String::new();
+        if is_new {
+            text.push_str("# Failed batch URL downloads\n# Format: url<TAB>error_message\n\n");
+        }
+        text.push_str(&format!(
+            "# --- {} ({} failed) ---\n",
+            local_timestamp(),
+            failed.len()
         ));
-    }
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    f.write_all(os_text(&text).as_bytes())?;
+        for (url, err) in failed {
+            text.push_str(&format!("{}\t{}\n", clean(url), clean(err)));
+        }
+        text.push('\n');
+        text
+    })?;
     Ok(Some(path))
+}
+
+pub(crate) fn append_report(
+    path: &Path,
+    section: impl FnOnce(bool) -> String,
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    // Use one stable handle for the length check and append. Parallel CLI
+    // runs must agree on which run writes the header.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || cyoa_core::paths::is_link_or_junction(path) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to append to non-regular report: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    let is_new = file.seek(SeekFrom::End(0))? == 0;
+    file.write_all(os_text(&section(is_new)).as_bytes())
 }
 
 /// One `downloaded` / `failed` entry (Python dict; missing keys read as "").
@@ -427,6 +447,36 @@ pub fn format_backup_report_text(r: &BackupReport, generated: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_failed_url_logs_keep_one_header_and_all_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    write_failed_url_log(
+                        &[(format!("https://example.test/{index}"), "error".into())],
+                        root,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let report = fs::read_to_string(root.join("failed_urls.txt")).unwrap();
+        assert_eq!(report.matches("# Failed batch URL downloads").count(), 1);
+        for index in 0..8 {
+            assert_eq!(
+                report
+                    .matches(&format!("https://example.test/{index}\terror"))
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn backup_report_text_matches_python() {

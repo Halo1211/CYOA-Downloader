@@ -71,20 +71,7 @@ pub fn atomic_write_bytes(
     path: impl AsRef<Path>,
     data: &[u8],
 ) -> Result<PathBuf, AtomicWriteError> {
-    let target = absolute(path.as_ref())?;
-    let (part, mut file) = temp_path(&target)?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&part, &target)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&part);
-        return Err(error.into());
-    }
-    Ok(target)
+    atomic_write_with(path.as_ref(), |file| file.write_all(data))
 }
 
 /// Stream `source` into a sibling `.part` file, sync it, then atomically replace the target.
@@ -92,10 +79,21 @@ pub fn atomic_copy_file(
     source: impl AsRef<Path>,
     path: impl AsRef<Path>,
 ) -> Result<PathBuf, AtomicWriteError> {
-    let target = absolute(path.as_ref())?;
+    atomic_write_with(path.as_ref(), |file| {
+        io::copy(&mut File::open(source.as_ref())?, file)?;
+        Ok(())
+    })
+}
+
+/// Fill a sibling temporary file and replace the target only after a successful sync.
+pub fn atomic_write_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<PathBuf, AtomicWriteError> {
+    let target = absolute(path)?;
     let (part, mut file) = temp_path(&target)?;
     let result = (|| -> io::Result<()> {
-        io::copy(&mut File::open(source.as_ref())?, &mut file)?;
+        fill(&mut file)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
@@ -128,5 +126,25 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
         Ok(path.to_path_buf())
     } else {
         Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_stream_preserves_existing_file_and_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("queue.csv");
+        fs::write(&target, "original").unwrap();
+        let result = atomic_write_with(&target, |file| {
+            file.write_all(b"partial new contents")?;
+            Err(io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

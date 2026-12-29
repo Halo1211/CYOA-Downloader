@@ -243,6 +243,13 @@ impl PluginRegistry {
     /// a descendant process that inherits the handles cannot keep a reader
     /// thread or the caller waiting past the deadline (Sol review 2026-11-21).
     fn call(&self, plugin: &Plugin, request: &Value) -> Result<Value, String> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            return Err("cancelled".into());
+        }
         let io_dir = IoDir::create()?;
         let request_path = io_dir.0.join("request.json");
         let reply_path = io_dir.0.join("reply.json");
@@ -251,7 +258,13 @@ impl PluginRegistry {
         std::fs::write(&request_path, &body).map_err(|e| e.to_string())?;
         let stdin = std::fs::File::open(&request_path).map_err(|e| e.to_string())?;
         let stdout = std::fs::File::create(&reply_path).map_err(|e| e.to_string())?;
-        let mut child = Command::new(self.program(&plugin.command))
+        let mut command = Command::new(self.program(&plugin.command));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
             .args(&plugin.command[1..])
             .current_dir(&self.dir)
             .stdin(Stdio::from(stdin))
@@ -285,7 +298,10 @@ impl PluginRegistry {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    kill_tree(&mut child);
+                    return Err(e.to_string());
+                }
             }
         }
         let mut bytes = Vec::new();
@@ -321,9 +337,15 @@ fn scanner_urls(reply: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Kill the plugin and its descendants: on Windows killing the parent leaves
-/// a wrapper's worker running (and holding the temp files open).
+/// Stop the plugin and descendants that share its process group.
 fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(group) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -361,6 +383,48 @@ mod tests {
 
     fn write(dir: &Path, name: &str, body: &str) {
         std::fs::write(dir.join(name), body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_plugin_stops_its_descendants() {
+        let Some(py) = python() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(
+            dir,
+            "parent.py",
+            r#"
+import pathlib
+import subprocess
+import sys
+import time
+subprocess.Popen([sys.executable, "-c", "import pathlib,time; time.sleep(2); pathlib.Path('escaped').touch()"])
+pathlib.Path("started").touch()
+time.sleep(30)
+"#,
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut registry = PluginRegistry::load(dir);
+        registry.timeout = Duration::from_secs(5);
+        registry.cancel = Some(cancel.clone());
+        let plugin = Plugin {
+            name: "parent".into(),
+            kind: PluginKind::AssetScanner,
+            command: vec![py, "parent.py".into()],
+        };
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| registry.call(&plugin, &json!({})));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !dir.join("started").is_file() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(dir.join("started").is_file());
+            cancel.cancel();
+            assert_eq!(running.join().unwrap(), Err("cancelled".into()));
+        });
+        std::thread::sleep(Duration::from_millis(2300));
+        assert!(!dir.join("escaped").exists());
     }
 
     #[test]

@@ -402,6 +402,28 @@ fn sniff_mime(data: &[u8]) -> Option<&'static str> {
     })
 }
 
+pub(crate) fn looks_like_html(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    let mut head = text.trim_start_matches('\u{feff}').trim_start();
+    while let Some(rest) = head.strip_prefix("<!--") {
+        let Some((_, after)) = rest.split_once("-->") else {
+            return false;
+        };
+        head = after.trim_start();
+    }
+    let start = head
+        .get(..head.len().min(16))
+        .unwrap_or(head)
+        .to_ascii_lowercase();
+    ["<!doctype html", "<html", "<head", "<body"]
+        .into_iter()
+        .any(|tag| {
+            start
+                .strip_prefix(tag)
+                .is_some_and(|tail| tail.starts_with('>') || tail.starts_with(char::is_whitespace))
+        })
+}
+
 pub(crate) fn guess_mime_from_url(url: &str) -> Option<&'static str> {
     let path = Url::parse(url).ok()?.path().to_ascii_lowercase();
     let ext = path.rsplit_once('.').map(|(_, ext)| ext)?;

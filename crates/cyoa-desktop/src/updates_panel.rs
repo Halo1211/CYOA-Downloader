@@ -18,6 +18,7 @@ enum Msg {
     App(Result<Option<UpdateInfo>, String>),
     History(Vec<HistoryCheck>),
     HistoryCancelled,
+    HistoryFailed(String),
 }
 
 pub struct UpdatesPanel {
@@ -28,7 +29,7 @@ pub struct UpdatesPanel {
     results: Vec<HistoryCheck>,
     rx: Option<Receiver<Msg>>,
     done: Arc<AtomicUsize>,
-    total: usize,
+    total: Arc<AtomicUsize>,
     cancel: CancellationToken,
     filter: &'static str,
     page: usize,
@@ -48,7 +49,11 @@ fn client(net: &crate::net::NetRuntime) -> Result<cyoa_net::client::FetchClient,
     .map_err(|e| e.to_string())
 }
 
-fn run_bg<F, Fut>(ctx: &egui::Context, work: F) -> Option<Receiver<Msg>>
+fn run_bg<F, Fut>(
+    ctx: &egui::Context,
+    on_error: impl FnOnce(String) -> Msg + Send + 'static,
+    work: F,
+) -> Option<Receiver<Msg>>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Msg>,
@@ -64,7 +69,7 @@ where
                 .build()
             {
                 Ok(rt) => rt.block_on(work()),
-                Err(e) => Msg::App(Err(e.to_string())),
+                Err(e) => on_error(e.to_string()),
             };
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -100,7 +105,7 @@ impl UpdatesPanel {
             results: Vec::new(),
             rx: None,
             done: Arc::new(AtomicUsize::new(0)),
-            total: 0,
+            total: Arc::default(),
             cancel: CancellationToken::new(),
             filter: "all",
             page: 0,
@@ -139,7 +144,7 @@ impl UpdatesPanel {
             }
             Ok(Msg::History(results)) => {
                 self.rx = None;
-                self.history_status = if results.is_empty() && self.total == 0 {
+                self.history_status = if results.is_empty() {
                     "No download history yet.".into()
                 } else {
                     summary(&results)
@@ -151,6 +156,13 @@ impl UpdatesPanel {
                 self.history_status = crate::i18n::pick(
                     "Update check cancelled.".to_owned(),
                     "Pemeriksaan update dibatalkan.".to_owned(),
+                );
+            }
+            Ok(Msg::HistoryFailed(error)) => {
+                self.rx = None;
+                self.history_status = crate::i18n::pick(
+                    format!("History check failed: {error}"),
+                    format!("Pemeriksaan riwayat gagal: {error}"),
                 );
             }
             Err(TryRecvError::Disconnected) => self.rx = None,
@@ -265,8 +277,9 @@ impl UpdatesPanel {
                                 .color(p.fg),
                         );
                         ui.add_space(8.0);
-                        let frac = if self.total > 0 {
-                            self.done.load(Ordering::Relaxed) as f32 / self.total as f32
+                        let total = self.total.load(Ordering::Relaxed);
+                        let frac = if total > 0 {
+                            self.done.load(Ordering::Relaxed) as f32 / total as f32
                         } else if self.results.is_empty() {
                             0.04
                         } else {
@@ -527,37 +540,51 @@ impl UpdatesPanel {
         }
         if start_app || start_history {
             match net() {
+                Err(error) if start_history && !start_app => self.history_status = error,
                 Err(e) => self.app_status = e,
                 Ok(net) => {
                     self.cancel = CancellationToken::new();
                     let cancel = self.cancel.clone();
                     if start_app {
                         self.app_status = "Checking…".into();
-                        self.rx = run_bg(ctx, move || async move {
-                            Msg::App(match client(&net) {
-                                Ok(c) => {
-                                    cyoa_engine::updates::check_for_app_updates(&c, &cancel).await
-                                }
-                                Err(e) => Err(format!("Update check failed: {e}")),
-                            })
-                        });
+                        self.rx = run_bg(
+                            ctx,
+                            |error| Msg::App(Err(error)),
+                            move || async move {
+                                Msg::App(match client(&net) {
+                                    Ok(c) => {
+                                        cyoa_engine::updates::check_for_app_updates(&c, &cancel)
+                                            .await
+                                    }
+                                    Err(e) => Err(format!("Update check failed: {e}")),
+                                })
+                            },
+                        );
                     } else {
-                        let history = cyoa_storage::history::default_history_path()
-                            .map(cyoa_storage::history::load_history)
-                            .unwrap_or_default();
-                        self.total = cyoa_engine::updates::checkable_entries(&history).len();
+                        self.total.store(0, Ordering::Relaxed);
                         self.done.store(0, Ordering::Relaxed);
-                        self.history_status =
-                            format!("Checking {} previously downloaded CYOAs…", self.total);
+                        self.history_status = crate::i18n::pick(
+                            "Checking download history…".into(),
+                            "Memeriksa riwayat unduhan…".into(),
+                        );
                         self.results.clear();
                         let done = self.done.clone();
+                        let total = self.total.clone();
                         let repaint = ctx.clone();
-                        self.rx = run_bg(ctx, move || async move {
+                        self.rx = run_bg(ctx, Msg::HistoryFailed, move || async move {
+                            let history = match cyoa_storage::history::default_history_path()
+                                .map(cyoa_storage::history::try_load_history)
+                                .transpose()
+                            {
+                                Ok(history) => history.unwrap_or_default(),
+                                Err(error) => return Msg::HistoryFailed(error.to_string()),
+                            };
                             let c = match client(&net) {
                                 Ok(c) => c,
-                                Err(_) => return Msg::History(Vec::new()),
+                                Err(error) => return Msg::HistoryFailed(error),
                             };
-                            let progress = move |d: usize, _t: usize| {
+                            let progress = move |d: usize, t: usize| {
+                                total.store(t, Ordering::Relaxed);
                                 done.store(d, Ordering::Relaxed);
                                 repaint.request_repaint();
                             };
@@ -567,9 +594,16 @@ impl UpdatesPanel {
                             .await
                             {
                                 Ok(v) => Msg::History(v),
-                                Err(_) => Msg::HistoryCancelled,
+                                Err(cyoa_engine::run::RunError::Cancelled) => Msg::HistoryCancelled,
+                                Err(error) => Msg::HistoryFailed(error.to_string()),
                             }
                         });
+                        if self.rx.is_none() {
+                            self.history_status = crate::i18n::pick(
+                                "Could not start history check.".into(),
+                                "Pemeriksaan riwayat gagal dimulai.".into(),
+                            );
+                        }
                     }
                 }
             }

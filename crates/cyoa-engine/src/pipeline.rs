@@ -204,30 +204,28 @@ fn write_failed_log(
     }
     fs::create_dir_all(dir)?;
     let path = dir.join("failed_images.txt");
-    // Existing bytes are kept as-is; only the appended section gets Python's
-    // text-mode newline translation (CRLF on Windows).
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let mut text = String::new();
-    if !path.exists() {
-        text.push_str("# Failed image downloads\n# Note: Failed images keep their original external URL in the project JSON.\n#       They will load normally when the original site is online.\n\n");
-    }
-    text.push_str(&format!("# --- {} ---\n", local_timestamp()));
-    if !source.is_empty() {
-        text.push_str(&format!("# Source CYOA : {source}\n"));
-    }
-    if !base_url.is_empty() {
-        text.push_str(&format!(
-            "# Project Base : {}\n",
-            crate::logfile::redact(base_url)
-        ));
-    }
-    text.push_str(&format!("# Count       : {}\n", failed.len()));
-    for item in failed {
-        text.push_str(&format!("{}\t{}\n", item.url, item.error));
-    }
-    text.push('\n');
-    let text = existing + &crate::reports::os_text(&text);
-    cyoa_storage::atomic_io::atomic_write_text(path, &text)?;
+    crate::reports::append_report(&path, |is_new| {
+        let mut text = String::new();
+        if is_new {
+            text.push_str("# Failed image downloads\n# Note: Failed images keep their original external URL in the project JSON.\n#       They will load normally when the original site is online.\n\n");
+        }
+        text.push_str(&format!("# --- {} ---\n", local_timestamp()));
+        if !source.is_empty() {
+            text.push_str(&format!("# Source CYOA : {source}\n"));
+        }
+        if !base_url.is_empty() {
+            text.push_str(&format!(
+                "# Project Base : {}\n",
+                crate::logfile::redact(base_url)
+            ));
+        }
+        text.push_str(&format!("# Count       : {}\n", failed.len()));
+        for item in failed {
+            text.push_str(&format!("{}\t{}\n", item.url, item.error));
+        }
+        text.push('\n');
+        text
+    })?;
     Ok(())
 }
 
@@ -468,6 +466,17 @@ pub async fn process_images(
     opts: &ProcessOptions,
     progress: Option<Sender<Progress>>,
 ) -> Result<ProcessResult, PipelineError> {
+    process_images_guarded(input, base_url, ctx, opts, progress, None).await
+}
+
+pub(crate) async fn process_images_guarded(
+    input: &str,
+    base_url: &str,
+    ctx: Arc<FetchCtx>,
+    opts: &ProcessOptions,
+    progress: Option<Sender<Progress>>,
+    site: Option<&crate::output::SiteFolder>,
+) -> Result<ProcessResult, PipelineError> {
     if ctx.cancel.is_cancelled() {
         return Err(PipelineError::Cancelled);
     }
@@ -520,7 +529,7 @@ pub async fn process_images(
                 .clone()
                 .unwrap_or_else(|| audio_root.clone());
             let (cfg, source, cancel) = (cfg.clone(), opts.source_url.clone(), ctx.cancel.clone());
-            youtube_downloads = tokio::task::spawn_blocking(move || {
+            youtube_downloads = crate::output::spawn_site_blocking(site, move || {
                 crate::audio::download_youtube_audio(
                     &urls,
                     &audio_root,
@@ -763,7 +772,7 @@ pub async fn process_images(
             let data = data.clone();
             let cancel = ctx.cancel.clone();
             let reserved = opts.site_folder.clone();
-            let written = tokio::task::spawn_blocking(move || {
+            let written = crate::output::spawn_site_blocking(site, move || {
                 write_no_clobber(&root, &rel_for_write, &data, &cancel, reserved.as_deref())
             })
             .await?;
@@ -799,7 +808,7 @@ pub async fn process_images(
         let source = opts.source_url.clone();
         let all_fails = failed.clone();
         let base_url = base_url.to_owned();
-        tokio::task::spawn_blocking(move || -> Result<(), PipelineError> {
+        crate::output::spawn_site_blocking(site, move || -> Result<(), PipelineError> {
             write_failed_log(&image_fails, &dir, &source, &base_url)?;
             let items: Vec<_> = all_fails
                 .iter()
@@ -920,6 +929,47 @@ pub async fn process_images(
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_failure_log_preserves_existing_bytes_and_serializes_appends() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("failed_images.txt");
+        let old = [b'#', b' ', 0xff, b'\n'];
+        fs::write(&path, old).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    write_failed_log(
+                        &[FailedAsset {
+                            url: format!("https://example.test/{index}"),
+                            path: String::new(),
+                            error: "failed".into(),
+                            kind: "image".into(),
+                        }],
+                        root,
+                        "",
+                        "",
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(&bytes[..old.len()], &old);
+        let added = String::from_utf8_lossy(&bytes[old.len()..]);
+        for index in 0..4 {
+            assert_eq!(
+                added
+                    .matches(&format!("https://example.test/{index}\tfailed"))
+                    .count(),
+                1
+            );
+        }
+    }
     use crate::fetch::FetchCtx;
     use cyoa_net::{
         client::{ClientConfig, FetchClient},

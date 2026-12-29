@@ -310,43 +310,39 @@ pub fn write_youtube_skip_log(
     source_url: &str,
     reasons: &BTreeMap<String, String>,
 ) -> io::Result<()> {
-    use std::io::Write;
     if items.is_empty() {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
     let path = dir.join("skipped_youtube_audio.txt");
-    let is_new = !path.exists();
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    let mut s = String::new();
-    if is_new {
-        s.push_str("# Skipped YouTube audio URLs\n# ============================================================\n# WHY these cannot be made offline:\n#   YouTube ToS prohibits downloading streams.\n#   Streams use signed time-limited URLs (DASH/HLS) — no static file.\n#   Old ICC viewer (Vue) creates YT.Player via JavaScript.\n#   The original reference is preserved; no placeholder is generated.\n#\n# WORKAROUND (manual, personal archival only):\n#   1. pip install yt-dlp\n#   2. yt-dlp -x --audio-format mp3 <youtube_url>\n#   3. Place .mp3 in: <output_folder>/audio/\n#   4. Edit project.json: bgmId -> 'audio/filename.mp3', useAudioURL -> true\n#   Respect copyright — for personal use only.\n# ============================================================\n\n");
-    }
-    s.push_str(&format!(
-        "# --- {} ---\n",
-        crate::reports::local_timestamp()
-    ));
-    if !source_url.is_empty() {
-        s.push_str(&format!("# Source CYOA : {source_url}\n"));
-    }
-    s.push_str(&format!("# Count       : {}\n", items.len()));
-    for u in items {
-        s.push_str(u);
-        s.push('\n');
-        if let Some(r) = reasons.get(u)
-            && !r.is_empty()
-        {
-            s.push_str(&format!(
-                "# Reason      : {}\n",
-                r.chars().take(500).collect::<String>()
-            ));
+    crate::reports::append_report(&path, |is_new| {
+        let mut s = String::new();
+        if is_new {
+            s.push_str("# Skipped YouTube audio URLs\n# ============================================================\n# WHY these cannot be made offline:\n#   YouTube ToS prohibits downloading streams.\n#   Streams use signed time-limited URLs (DASH/HLS) — no static file.\n#   Old ICC viewer (Vue) creates YT.Player via JavaScript.\n#   The original reference is preserved; no placeholder is generated.\n#\n# WORKAROUND (manual, personal archival only):\n#   1. pip install yt-dlp\n#   2. yt-dlp -x --audio-format mp3 <youtube_url>\n#   3. Place .mp3 in: <output_folder>/audio/\n#   4. Edit project.json: bgmId -> 'audio/filename.mp3', useAudioURL -> true\n#   Respect copyright — for personal use only.\n# ============================================================\n\n");
         }
-    }
-    s.push('\n');
-    f.write_all(crate::reports::os_text(&s).as_bytes())?;
+        s.push_str(&format!(
+            "# --- {} ---\n",
+            crate::reports::local_timestamp()
+        ));
+        if !source_url.is_empty() {
+            s.push_str(&format!("# Source CYOA : {source_url}\n"));
+        }
+        s.push_str(&format!("# Count       : {}\n", items.len()));
+        for u in items {
+            s.push_str(u);
+            s.push('\n');
+            if let Some(r) = reasons.get(u)
+                && !r.is_empty()
+            {
+                s.push_str(&format!(
+                    "# Reason      : {}\n",
+                    r.chars().take(500).collect::<String>()
+                ));
+            }
+        }
+        s.push('\n');
+        s
+    })?;
     tracing::warn!(
         "{} YouTube audio URL(s) kept as external links (cannot go offline). See: {}",
         items.len(),
@@ -910,6 +906,9 @@ pub fn download_youtube_audio(
     ytdlp: &dyn YtDlp,
     cancel: &CancellationToken,
 ) -> Vec<(String, String)> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     let target = if log_dir.as_os_str().is_empty() {
         out_dir
     } else {
@@ -1332,6 +1331,40 @@ mod flow_tests {
             .join("\n")
             + "\n"
     }
+    #[test]
+    fn concurrent_audio_failure_reports_write_each_section_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("skipped_youtube_audio.txt");
+        fs::write(&path, "").unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    write_youtube_skip_log(
+                        &[format!("https://example.test/{index}")],
+                        root,
+                        "",
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let report = fs::read_to_string(path).unwrap();
+        assert_eq!(report.matches("# Skipped YouTube audio URLs").count(), 1);
+        for index in 0..4 {
+            assert_eq!(
+                report
+                    .matches(&format!("https://example.test/{index}"))
+                    .count(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn fixture_download_flows() {
         let f = fixture();

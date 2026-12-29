@@ -1,8 +1,12 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use thiserror::Error;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -108,19 +112,17 @@ pub fn build_output_name(raw_url: &str) -> String {
             .map(|p| clean_url_path_component(p))
             .collect::<Vec<_>>()
             .join("_");
-        // Three long segments can exceed the 255-byte filesystem name limit;
-        // keep the name bounded (char-safe, no trailing `.`/space for Windows).
-        let full = if full.chars().count() > 150 {
-            full.chars()
-                .take(150)
-                .collect::<String>()
-                .trim_end_matches(['.', ' ', '_'])
-                .to_owned()
+        // Leave room for the archive suffix and its lock file even when the
+        // URL contains several long, multibyte path segments.
+        let char_end = full.char_indices().nth(150).map_or(full.len(), |(i, _)| i);
+        let bounded = truncate_bytes(&full[..char_end], MAX_NAME_BYTES);
+        let full = if bounded.len() < full.len() {
+            bounded.trim_end_matches(['.', ' ', '_'])
         } else {
-            full
+            bounded
         };
         if !GENERIC.contains(&full.to_lowercase().trim_matches('_')) && full.chars().count() > 1 {
-            return full;
+            return full.to_owned();
         }
         if sub_ok {
             return if full.is_empty() {
@@ -349,22 +351,31 @@ fn safe_entry_name(name: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-fn files_sorted(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    let mut entries = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
+fn files_sorted(root: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Vec<PathBuf>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(path) = pending.pop() {
+        check_cancelled(cancelled)?;
+        let kind = fs::symlink_metadata(&path)?.file_type();
+        if kind.is_symlink() || (kind.is_dir() && cyoa_core::paths::is_link_or_junction(&path)) {
             continue;
         }
         if kind.is_dir() {
-            files_sorted(root, &path, out)?;
-        } else if kind.is_file() && path != root {
-            out.push(path);
+            if path != root && is_site_lock_directory(&path) {
+                continue;
+            }
+            let mut children = Vec::new();
+            for entry in fs::read_dir(&path)? {
+                check_cancelled(cancelled)?;
+                children.push(entry?.path());
+            }
+            children.sort_unstable();
+            pending.extend(children.into_iter().rev());
+        } else if kind.is_file() {
+            files.push(path);
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 fn zip_method(path: &Path) -> CompressionMethod {
@@ -433,17 +444,31 @@ pub fn zip_package_cancellable(
     directory: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, OutputError> {
-    if !folder.is_dir() {
+    zip_package_inner(folder, filename, directory, cancelled, false)
+}
+
+fn zip_package_inner(
+    folder: &Path,
+    filename: &str,
+    directory: &Path,
+    cancelled: &dyn Fn() -> bool,
+    skip_incomplete_marker: bool,
+) -> Result<PathBuf, OutputError> {
+    check_cancelled(cancelled)?;
+    if !folder.is_dir() || cyoa_core::paths::is_link_or_junction(folder) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Not a directory: {}", folder.display()),
         )
         .into());
     }
-    let mut paths = Vec::new();
-    files_sorted(folder, folder, &mut paths)?;
+    let paths = files_sorted(folder, cancelled)?;
     let mut entries = Vec::with_capacity(paths.len());
+    let marker = folder.join(INCOMPLETE_MARKER);
     for path in paths {
+        if skip_incomplete_marker && path == marker {
+            continue;
+        }
         let relative = path
             .strip_prefix(folder)
             .map_err(|_| io::Error::other("entry outside package folder"))?
@@ -464,6 +489,7 @@ pub fn zip_package_cancellable(
     let fill_zip = |file| {
         let mut archive = ZipWriter::new(file);
         let res = (|| -> Result<(), OutputError> {
+            let mut buf = vec![0u8; 1 << 20];
             for (relative, path) in &entries {
                 if cancelled() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "ZIP cancelled").into());
@@ -478,7 +504,6 @@ pub fn zip_package_cancellable(
                 archive.start_file(relative.as_str(), options)?;
                 // Check for cancel between chunks, not only between members.
                 let mut src = File::open(path)?;
-                let mut buf = vec![0u8; 1 << 20];
                 loop {
                     let n = io::Read::read(&mut src, &mut buf)?;
                     if n == 0 {
@@ -518,6 +543,313 @@ pub fn zip_package_cancellable(
 /// Written into a website folder while it downloads and removed when the
 /// download finishes; a folder that still has it was interrupted.
 pub const INCOMPLETE_MARKER: &str = ".cyoa_download_incomplete";
+const INCOMPLETE_MESSAGE: &str =
+    "This download did not finish. Download it again to complete it.\n";
+const SITE_LOCK_DIR: &str = ".cyoa-site-locks";
+
+pub(crate) fn is_site_lock_directory(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(SITE_LOCK_DIR))
+}
+
+/// The lock lives outside the archive so restarting or zipping can leave its
+/// inode intact. The OS releases it if the process exits, including on a crash.
+#[derive(Clone)]
+pub(crate) struct SiteFolder {
+    path: PathBuf,
+    _lock: Arc<File>,
+    pub(crate) checkpoint: Option<Arc<cyoa_storage::archive_checkpoint::ArchiveCheckpoint>>,
+    pub(crate) resume_assets: Arc<BTreeMap<String, ResumeAsset>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResumeAsset {
+    pub local: String,
+    pub kind: String,
+    pub effective_url: String,
+    pub size: u64,
+}
+
+impl SiteFolder {
+    pub(crate) fn claim(base: &Path, url: &str, mode: &str) -> io::Result<Self> {
+        Self::claim_with_checkpoint(base, url, mode, None)
+    }
+
+    pub(crate) fn claim_with_checkpoint(
+        base: &Path,
+        url: &str,
+        mode: &str,
+        checkpoint: Option<(&Path, &str)>,
+    ) -> io::Result<Self> {
+        let base = std::path::absolute(base)?;
+        let parent = base
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing output parent"))?;
+        let name = base
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::other("Invalid site folder name"))?;
+        let url = url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.to_string());
+        let identity = cyoa_storage::resume::resume_job_key(&url, "", mode);
+        let marker = format!("{INCOMPLETE_MESSAGE}{identity}\n");
+        fs::create_dir_all(parent)?;
+
+        // A suffix can remain after the unsuffixed archive was zipped or moved.
+        // Look for interrupted copies before claiming any vacant slot.
+        let mut incomplete = Vec::new();
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if let Some(suffix) = entry
+                .file_name()
+                .to_str()
+                .and_then(|candidate| site_suffix(name, candidate))
+                && is_incomplete(&entry.path())
+            {
+                incomplete.push((suffix, entry.path()));
+            }
+        }
+        incomplete.sort_unstable();
+        for (_, path) in incomplete {
+            if let Some(mut site) = Self::try_lock(path)?
+                && restartable_site(site.path(), &marker)?
+            {
+                tracing::info!(
+                    "Restarting an interrupted download in {}",
+                    site.path().display()
+                );
+                // Upgrade legacy markers before resetting the folder so a
+                // crash mid-cleanup still leaves an identified archive.
+                site.write_marker(&marker)?;
+                site.open_checkpoint(checkpoint, &url, true);
+                let keep = site
+                    .resume_assets
+                    .values()
+                    .map(|asset| site.path.join(&asset.local))
+                    .collect::<BTreeSet<_>>();
+                clean_interrupted_site(site.path(), &keep)?;
+                return Ok(site);
+            }
+        }
+        for path in folder_candidates(&base).take(100_000) {
+            let Some(mut site) = Self::try_lock(path)? else {
+                continue;
+            };
+            match fs::create_dir(site.path()) {
+                Ok(()) => {
+                    if let Err(error) = site.write_marker(&marker) {
+                        let _ = fs::remove_dir(site.path());
+                        return Err(error);
+                    }
+                    site.open_checkpoint(checkpoint, &url, false);
+                    return Ok(site);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(no_free_output_name())
+    }
+
+    fn open_checkpoint(&mut self, config: Option<(&Path, &str)>, url: &str, resume: bool) {
+        use cyoa_storage::archive_checkpoint::ArchiveCheckpoint;
+
+        let Some((root, context)) = config else {
+            return;
+        };
+        match ArchiveCheckpoint::open(&self.path, root, context, resume, url) {
+            Ok(checkpoint) => {
+                if checkpoint.compatible {
+                    let assets = checkpoint.urls("asset").unwrap_or_else(|error| {
+                        tracing::warn!("Could not list checkpointed assets: {error}");
+                        Vec::new()
+                    });
+                    self.resume_assets = Arc::new(
+                        assets
+                            .into_iter()
+                            .filter_map(|url| {
+                                let record = checkpoint.get("asset", &url).ok()??;
+                                if record.get("reusable")?.as_bool() != Some(true) {
+                                    return None;
+                                }
+                                let local = record.get("local")?.as_str()?.to_owned();
+                                let kind = record.get("kind")?.as_str()?;
+                                if !matches!(kind, "images" | "media" | "fonts") {
+                                    return None;
+                                }
+                                let effective_url =
+                                    record.get("effective_url")?.as_str()?.to_owned();
+                                let size = record.get("size")?.as_u64()?;
+                                Some((
+                                    url,
+                                    ResumeAsset {
+                                        local,
+                                        kind: kind.to_owned(),
+                                        effective_url,
+                                        size,
+                                    },
+                                ))
+                            })
+                            .collect(),
+                    );
+                }
+                self.checkpoint = Some(Arc::new(checkpoint));
+            }
+            Err(error) => tracing::warn!("Website checkpoint unavailable: {error}"),
+        }
+    }
+
+    pub(crate) fn try_lock(path: PathBuf) -> io::Result<Option<Self>> {
+        let path = std::path::absolute(path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing output parent"))?;
+        let mut name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Missing site folder name"))?
+            .to_os_string();
+        name.push(".lock");
+        let lock_dir = parent.join(SITE_LOCK_DIR);
+        fs::create_dir_all(&lock_dir)?;
+        let lock_path = lock_dir.join(name);
+        if [&lock_dir, &lock_path]
+            .into_iter()
+            .any(|path| cyoa_core::paths::is_link_or_junction(path))
+        {
+            return Err(io::Error::other(
+                "Site lock path must not be a symlink or junction",
+            ));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                path,
+                _lock: Arc::new(file),
+                checkpoint: None,
+                resume_assets: Arc::default(),
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    pub(crate) fn lock_cancellable(
+        path: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> io::Result<Self> {
+        loop {
+            check_cancelled(&|| cancel.is_cancelled())?;
+            if let Some(lease) = Self::try_lock(path.to_path_buf())? {
+                check_cancelled(&|| cancel.is_cancelled())?;
+                return Ok(lease);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    fn write_marker(&self, marker: &str) -> io::Result<()> {
+        cyoa_storage::atomic_io::atomic_write_text(self.path.join(INCOMPLETE_MARKER), marker)
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn finish_checkpoint(&self) {
+        if let Some(checkpoint) = &self.checkpoint
+            && let Err(error) = checkpoint.finish()
+        {
+            tracing::warn!("Could not retire website checkpoint: {error}");
+        }
+    }
+
+    /// A blocking stage can outlive its waiter. Hold a clone until it exits.
+    pub(crate) fn spawn_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let site = self.clone();
+        tokio::task::spawn_blocking(move || work(site.path()))
+    }
+}
+
+fn clean_interrupted_site(root: &Path, keep: &BTreeSet<PathBuf>) -> io::Result<()> {
+    let marker = root.join(INCOMPLETE_MARKER);
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path == marker || keep.contains(&path) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() && !cyoa_core::paths::is_link_or_junction(&path) {
+                if keep
+                    .range(path.clone()..)
+                    .next()
+                    .is_some_and(|asset| asset.starts_with(&path))
+                {
+                    directories.push(path);
+                } else {
+                    fs::remove_dir_all(path)?;
+                }
+            } else if entry.file_type()?.is_symlink() && path.is_dir() && cfg!(windows) {
+                fs::remove_dir(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_site_blocking<T: Send + 'static>(
+    site: Option<&SiteFolder>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match site {
+        Some(site) => site.spawn_blocking(move |_| work()),
+        None => tokio::task::spawn_blocking(work),
+    }
+}
+
+fn site_suffix(base: &str, candidate: &str) -> Option<u32> {
+    #[cfg(windows)]
+    let (base, candidate) = (&base.to_lowercase()[..], &candidate.to_lowercase()[..]);
+    if base == candidate {
+        return Some(0);
+    }
+    let suffix = candidate.strip_prefix(base)?.strip_prefix('_')?;
+    let number: u32 = suffix.parse().ok()?;
+    (number > 0 && number.to_string() == suffix).then_some(number)
+}
+
+fn restartable_site(path: &Path, expected: &str) -> io::Result<bool> {
+    if !is_incomplete(path) {
+        return Ok(false);
+    }
+    let marker = path.join(INCOMPLETE_MARKER);
+    if cyoa_core::paths::is_link_or_junction(&marker) {
+        return Ok(false);
+    }
+    // The marker is a short application-owned text file. Limit reads even if
+    // an unrelated folder happens to contain a file with the same name.
+    let file = match File::open(marker) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut contents = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut contents)?;
+    Ok(contents == expected.as_bytes() || contents == INCOMPLETE_MESSAGE.as_bytes())
+}
 
 /// Whether `folder` holds an interrupted download (see [`INCOMPLETE_MARKER`]).
 pub fn is_incomplete(folder: &Path) -> bool {
@@ -550,6 +882,29 @@ pub fn unique_folder(base: &Path) -> PathBuf {
         }
         counter += 1;
     }
+}
+
+/// Atomically claim a fresh folder, keeping existing output untouched.
+pub(crate) fn create_unique_folder(base: &Path) -> io::Result<PathBuf> {
+    if let Some(parent) = base.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    for candidate in folder_candidates(base).take(100_000) {
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(no_free_output_name())
+}
+
+pub(crate) fn folder_candidates(base: &Path) -> impl Iterator<Item = PathBuf> {
+    std::iter::once(base.to_path_buf()).chain((1..).map(|suffix| {
+        let mut name = base.as_os_str().to_owned();
+        name.push(format!("_{suffix}"));
+        PathBuf::from(name)
+    }))
 }
 
 /// `core.output.prepare_clean_output_folder`: never delete existing data; a
@@ -589,10 +944,7 @@ pub fn prepare_clean_output_folder(folder: &Path) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(&target)?;
-    fs::write(
-        target.join(INCOMPLETE_MARKER),
-        "This download did not finish. Download it again to complete it.\n",
-    )
+    fs::write(target.join(INCOMPLETE_MARKER), INCOMPLETE_MESSAGE)
 }
 
 /// `package._finalize_site_folder`: in ZIP mode write `<file_name>_site.zip`
@@ -615,11 +967,25 @@ pub fn finalize_site_folder_cancellable(
     directory: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<PathBuf>, OutputError> {
-    match fs::remove_file(site_folder.join(INCOMPLETE_MARKER)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    finalize_site_archive_cancellable(
+        site_folder,
+        &format!("{file_name}_site.zip"),
+        zip_output,
+        directory,
+        cancelled,
+    )
+}
+
+pub(crate) fn finalize_site_archive_cancellable(
+    site_folder: &Path,
+    zip_name: &str,
+    zip_output: bool,
+    directory: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<PathBuf>, OutputError> {
+    check_cancelled(cancelled)?;
     if !zip_output {
+        remove_incomplete_marker(site_folder)?;
         tracing::info!("ICC folder kept: {}", site_folder.display());
         return Ok(None);
     }
@@ -664,12 +1030,28 @@ pub fn finalize_site_folder_cancellable(
             ),
         )));
     }
-    let zip_name = format!("{file_name}_site.zip");
     tracing::info!("Zipping → {zip_name}");
-    let zip = zip_package_cancellable(site_folder, &zip_name, directory, cancelled)?;
-    let _ = fs::remove_dir_all(site_folder);
-    tracing::info!("Folder {} deleted after zipping.", site_folder.display());
+    let zip = zip_package_inner(site_folder, zip_name, directory, cancelled, true)?;
+    // The ZIP is already published. Clear the marker before cleanup so a
+    // retained folder is not mistaken for a download that needs restarting.
+    if let Err(e) =
+        remove_incomplete_marker(site_folder).and_then(|()| fs::remove_dir_all(site_folder))
+    {
+        tracing::warn!(
+            "Could not clean up {} after zipping: {e}",
+            site_folder.display()
+        );
+    } else {
+        tracing::info!("Folder {} deleted after zipping.", site_folder.display());
+    }
     Ok(Some(zip))
+}
+
+fn remove_incomplete_marker(site_folder: &Path) -> io::Result<()> {
+    match fs::remove_file(site_folder.join(INCOMPLETE_MARKER)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -678,16 +1060,181 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zip_does_not_follow_linked_directories_and_manifest_reports_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&site).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(site.join("index.html"), "site").unwrap();
+        fs::write(outside.join("unrelated.txt"), "outside").unwrap();
+        let link = site.join("linked");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let result = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let result = zip_package(&site, "site.zip", tmp.path()).unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(result).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert!(archive.by_name("index.html").is_ok());
+        assert!(!crate::verify::write_package_manifest(&site).0);
+        assert!(!site.join(crate::verify::MANIFEST_NAME).exists());
+    }
+
+    #[test]
+    fn cancellation_during_zip_enumeration_leaves_no_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("site");
+        fs::create_dir(&source).unwrap();
+        for i in 0..20 {
+            fs::write(source.join(format!("{i}.txt")), "content").unwrap();
+        }
+        let target = tmp.path().join("out");
+        let checks = std::cell::Cell::new(0);
+        let result = zip_package_cancellable(&source, "site.zip", &target, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 8
+        });
+        assert!(
+            matches!(result, Err(OutputError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn coordination_files_are_not_archived_or_checksummed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("site");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("index.html"), "<html></html>").unwrap();
+        let lease = SiteFolder::try_lock(root.join("nested")).unwrap().unwrap();
+        assert!(root.join(SITE_LOCK_DIR).join("nested.lock").is_file());
+
+        let zip = zip_package(&root, "site.zip", temp.path()).unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(zip).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert!(archive.by_name("index.html").is_ok());
+        assert!(crate::verify::write_package_manifest(&root).0);
+        let manifest = fs::read_to_string(root.join(crate::verify::MANIFEST_NAME)).unwrap();
+        assert!(!manifest.contains(SITE_LOCK_DIR));
+        let (ok, report) = crate::verify::verify_output_package(&root);
+        assert!(ok, "{report}");
+        drop(lease);
+    }
+
+    #[test]
+    fn interrupted_suffix_is_reused_and_other_jobs_are_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("game");
+        let url = "https://example.test/game/";
+        let original = SiteFolder::claim(&base, url, "icc").unwrap();
+        let suffix = SiteFolder::claim(&base, url, "icc").unwrap();
+        assert_eq!(suffix.path(), tmp.path().join("game_1"));
+        let partial = suffix.path().join("partial.txt");
+        fs::write(&partial, "incomplete").unwrap();
+        let suffix_path = suffix.path().to_path_buf();
+        drop(suffix);
+
+        let other_site = SiteFolder::claim(&base, "https://example.test/other/", "icc").unwrap();
+        let other_mode = SiteFolder::claim(&base, url, "pure").unwrap();
+        assert_ne!(other_site.path(), suffix_path);
+        assert_ne!(other_mode.path(), suffix_path);
+        assert_eq!(fs::read_to_string(&partial).unwrap(), "incomplete");
+
+        finalize_site_folder(original.path(), "game", true, tmp.path()).unwrap();
+        drop(original);
+        assert!(!base.exists());
+        let restarted = SiteFolder::claim(&base, url, "icc").unwrap();
+        assert_eq!(restarted.path(), suffix_path);
+        assert!(is_incomplete(restarted.path()));
+        assert!(!partial.exists());
+    }
+
+    #[tokio::test]
+    async fn blocking_work_keeps_the_folder_reserved_after_its_waiter_is_aborted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("game");
+        let site = SiteFolder::claim(&base, "https://example.test/", "icc").unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, until_released) = std::sync::mpsc::channel();
+        let worker = site.spawn_blocking(move |_| {
+            let _ = started.send(());
+            until_released.recv().unwrap();
+        });
+        ready.await.unwrap();
+        worker.abort();
+        drop(site);
+        assert!(SiteFolder::try_lock(base.clone()).unwrap().is_none());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        assert!(SiteFolder::try_lock(base).unwrap().is_some());
+    }
+
+    #[test]
+    fn derived_site_name_leaves_room_for_suffixes_with_multibyte_urls() {
+        let segment = "界".repeat(45);
+        let stem = build_output_name(&format!(
+            "https://example.test/{segment}/{segment}/{segment}/"
+        ));
+        assert!(stem.starts_with('界'));
+        assert!(stem.len() <= MAX_NAME_BYTES);
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(SiteFolder::claim(&tmp.path().join(stem), "https://example.test/", "icc").is_ok());
+    }
+
+    #[test]
     fn cancelled_zip_publishes_nothing_and_keeps_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let site = tmp.path().join("site");
-        fs::create_dir(&site).unwrap();
+        prepare_clean_output_folder(&site).unwrap();
         fs::write(site.join("index.html"), "x").unwrap();
         let out = tmp.path().join("out");
         fs::create_dir(&out).unwrap();
         assert!(finalize_site_folder_cancellable(&site, "game", true, &out, &|| true).is_err());
+        assert!(is_incomplete(&site));
+        assert!(finalize_site_folder_cancellable(&site, "game", false, &out, &|| true).is_err());
+        assert!(is_incomplete(&site));
+        assert!(finalize_site_folder(&site, "game", true, &site).is_err());
+        assert!(is_incomplete(&site));
         assert!(site.join("index.html").is_file());
         assert!(fs::read_dir(&out).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn parallel_folder_creators_claim_distinct_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("game_offline");
+        fs::write(&base, "existing file").unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let claim = || {
+                start.wait();
+                create_unique_folder(&base).unwrap()
+            };
+            let first = scope.spawn(claim);
+            let second = scope.spawn(claim);
+            let mut folders = [first.join().unwrap(), second.join().unwrap()];
+            folders.sort();
+            assert_eq!(
+                folders,
+                [
+                    tmp.path().join("game_offline_1"),
+                    tmp.path().join("game_offline_2")
+                ]
+            );
+        });
+        assert_eq!(fs::read_to_string(&base).unwrap(), "existing file");
     }
 
     #[test]

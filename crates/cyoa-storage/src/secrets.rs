@@ -172,6 +172,29 @@ const CREDENTIALS: &[(&str, &str, &str)] = &[
     ("discord_bot_token", "", "discord_bot_token"),
 ];
 
+fn legacy_credentials(
+    settings: &Settings,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str, &str)> {
+    CREDENTIALS.iter().filter_map(|&(key, mode, account)| {
+        if !mode.is_empty() && settings.get(mode).and_then(|v| v.as_str()) == Some("plain") {
+            return None;
+        }
+        let value = settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())?;
+        Some((key, mode, account, value))
+    })
+}
+
+pub(crate) fn needs_legacy_migration(settings: &Settings) -> bool {
+    legacy_credentials(settings).next().is_some()
+}
+
+pub(crate) fn same_legacy_credentials(before: &Settings, after: &Settings) -> bool {
+    legacy_credentials(before).eq(legacy_credentials(after))
+}
+
 /// Move known legacy plaintext credentials into the selected backend. Empty
 /// fields remain present for schema parity. On any failure the input map stays
 /// unchanged; successful earlier writes are idempotent and safe to retry.
@@ -181,20 +204,11 @@ pub fn migrate_legacy_json<B: SecretBackend + ?Sized>(
     backend: &B,
 ) -> Result<(), SecretError> {
     let mut migrated = settings.clone();
-    for &(key, mode, account) in CREDENTIALS {
-        if !mode.is_empty() && settings.get(mode).and_then(|v| v.as_str()) == Some("plain") {
-            continue;
-        }
-        if let Some(value) = settings
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-        {
-            backend.set(account, value)?;
-            migrated.insert(key.into(), "".into());
-            if !mode.is_empty() {
-                migrated.insert(mode.into(), "keyring".into());
-            }
+    for (key, mode, account, value) in legacy_credentials(settings) {
+        backend.set(account, value)?;
+        migrated.insert(key.into(), "".into());
+        if !mode.is_empty() {
+            migrated.insert(mode.into(), "keyring".into());
         }
     }
     *settings = migrated;

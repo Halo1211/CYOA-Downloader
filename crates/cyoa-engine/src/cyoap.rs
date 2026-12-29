@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -348,6 +348,9 @@ async fn fetch_remote(
     if status != 200 {
         return Err(format!("HTTP {status}"));
     }
+    if body.is_empty() {
+        return Err("empty response".into());
+    }
     let charset = ct
         .split(';')
         .skip(1)
@@ -396,7 +399,7 @@ fn url_ext(url: &str) -> String {
 
 fn replace_values(v: &Value, map: &BTreeMap<String, String>) -> Value {
     match v {
-        Value::String(s) => Value::String(map.get(s).cloned().unwrap_or_else(|| s.clone())),
+        Value::String(s) => Value::String(map.get(s.trim()).cloned().unwrap_or_else(|| s.clone())),
         Value::Array(a) => Value::Array(a.iter().map(|x| replace_values(x, map)).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
@@ -407,43 +410,44 @@ fn replace_values(v: &Value, map: &BTreeMap<String, String>) -> Value {
     }
 }
 
-fn json_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(root) else { return };
-    for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            json_files(&e.path(), out);
-        } else if ft.is_file() && e.path().extension().is_some_and(|x| x == "json") {
-            out.push(e.path());
+fn free_asset_path(
+    path: &Path,
+    occupied: impl Fn(&Path) -> Result<bool, String>,
+) -> Result<PathBuf, String> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    for suffix in 1.. {
+        let candidate = path.with_file_name(format!("{stem}_{suffix}{extension}"));
+        if !occupied(&candidate)? {
+            return Ok(candidate);
         }
     }
+    Err("could not allocate a CYOAP asset path".into())
 }
 
-fn reserve_output_folder(base: &Path) -> io::Result<PathBuf> {
-    if let Some(parent) = base.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut candidate = base.to_path_buf();
-    let mut counter = 1u64;
-    loop {
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let mut name = base.as_os_str().to_owned();
-                name.push(format!("_{counter}"));
-                candidate = PathBuf::from(name);
-                counter += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+fn project_asset_reference(root: &Path, base: &Path, path: &Path, raw: &str) -> Option<String> {
+    let offline_url = |path| {
+        Url::parse(&format!(
+            "https://offline.invalid/{}",
+            quote_path(&rel_of(root, path))
+        ))
+        .ok()
+    };
+    let mut dest = offline_url(path)?;
+    dest.set_fragment(raw.split_once('#').map(|(_, fragment)| fragment));
+    offline_url(base)?.make_relative(&dest)
 }
 
-/// An HTML document (error page or SPA shell) rather than a media file.
-fn looks_like_html(body: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
-    let head = head.trim_start_matches('\u{feff}').trim_start();
-    head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with("<head")
+fn is_html_response(content_type: &str, body: &[u8]) -> bool {
+    content_type.split(';').next().is_some_and(|mime| {
+        matches!(
+            mime.trim().to_ascii_lowercase().as_str(),
+            "text/html" | "application/xhtml+xml"
+        )
+    }) || crate::fetch::looks_like_html(body)
 }
 
 async fn fetch_dist(
@@ -541,7 +545,19 @@ pub(crate) async fn download_cyoap_vue_site(
     let mut res = Results::default();
     let mut corrected: BTreeMap<String, String> = BTreeMap::new();
     tracing::info!("cyoap_vue detected: using dist/platform.json + dist/nodes/list.json flow");
-    let output_folder = &reserve_output_folder(output_base).map_err(|e| e.to_string())?;
+    let folder = crate::run::claim_site_folder(
+        output_base.to_path_buf(),
+        start_url,
+        "cyoap-vue",
+        None,
+        cancel,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::run::RunError::Cancelled => CYOAP_CANCELLED.to_owned(),
+        error => error.to_string(),
+    })?;
+    let output_folder = folder.path();
     let project_local = |remote: &str| match remote.strip_prefix(base) {
         Some(relative) if base != archive_base => {
             local(output_folder, &join(archive_base, relative))
@@ -558,8 +574,10 @@ pub(crate) async fn download_cyoap_vue_site(
     let list_local = project_local(&list_url)?;
     write_text_mode(&list_local, &list_text)?;
     res.success(output_folder, &list_url, &list_local, "json");
+    let mut project_files = vec![platform_local, list_local];
 
     let mut seen_nodes = BTreeSet::new();
+    let nodes_base = join(base, "dist/nodes/");
     for name in file_list
         .iter()
         .filter_map(Value::as_str)
@@ -568,14 +586,32 @@ pub(crate) async fn download_cyoap_vue_site(
         if cancel.is_cancelled() {
             return Err(CYOAP_CANCELLED.into());
         }
-        if !seen_nodes.insert(name) {
-            continue;
-        }
         let name = cyoa_core::paths::py_strip(name);
-        if name.is_empty() {
+        if name.is_empty() || !seen_nodes.insert(name) {
             continue;
         }
-        let node_url = join(base, &format!("dist/nodes/{name}"));
+        let node_url = join(&nodes_base, name);
+        let in_nodes = Url::parse(&node_url)
+            .ok()
+            .zip(Url::parse(&nodes_base).ok())
+            .is_some_and(|(node, base)| {
+                node.origin() == base.origin()
+                    && node.path().starts_with(base.path())
+                    && node.path() != base.path()
+            });
+        if !in_nodes {
+            res.failed(&node_url, "json", "node path is outside dist/nodes/");
+            continue;
+        }
+        let node_local = project_local(&node_url)?;
+        if node_local.try_exists().map_err(|e| e.to_string())? {
+            res.failed(
+                &node_url,
+                "json",
+                "node path conflicts with another project file",
+            );
+            continue;
+        }
         let text = match fetch_remote(client, &node_url, &list_url, cancel).await {
             Ok(r) => text_of(&r.body, &r.charset),
             Err(e) => {
@@ -589,9 +625,9 @@ pub(crate) async fn download_cyoap_vue_site(
             res.failed(&node_url, "json", "not a JSON node (error page?)");
             continue;
         };
-        let node_local = project_local(&node_url)?;
         write_text_mode(&node_local, &text)?;
         res.success(output_folder, &node_url, &node_local, "json");
+        project_files.push(node_local);
         scan_cyoap_assets(&v, &mut images, &mut media);
     }
 
@@ -614,122 +650,120 @@ pub(crate) async fn download_cyoap_vue_site(
             assets.len()
         );
     }
-    enum Outcome {
-        Saved(String, PathBuf),
-        Corrected(String, Option<(String, PathBuf)>),
-        Missing,
-    }
-    // Fetched in parallel; results are applied in the original (sorted)
-    // order so reports stay deterministic.
-    let project_local = &project_local;
-    let suffix_re = &suffix_re;
-    // Two remote URLs can map to one local file (query or host dropped);
-    // in parallel the last response to finish would win. The first asset in
-    // sorted order owns the path, so the result is the same on every run.
-    let claimed: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> =
-        std::sync::Mutex::new(std::collections::HashMap::new());
-    let claimed = &claimed;
-    // A local write error (disk full) ends the run: stop starting new work.
-    let fatal = std::sync::atomic::AtomicBool::new(false);
-    let fatal = &fatal;
-    let claim = move |p: &PathBuf, idx: usize| -> bool {
-        let mut c = claimed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let owner = c.entry(p.clone()).or_insert(idx);
-        if idx < *owner {
-            *owner = idx;
+    let entry_url = if page_is_html {
+        page_url.to_owned()
+    } else if !crate::localize::py_urlparse(page_url).path.ends_with('/')
+        && matches!(url_ext(start_url).as_str(), ".html" | ".htm")
+    {
+        start_url.to_owned()
+    } else {
+        join(archive_base, "index.html")
+    };
+    let entry_path = local(output_folder, &entry_url)?;
+    let reference_base = local(output_folder, &join(archive_base, "index.html"))?;
+    let mut saved = BTreeMap::<String, (PathBuf, String)>::new();
+    let mut paths = BTreeMap::<String, String>::new();
+    let key = |path: &Path| {
+        let relative = rel_of(output_folder, path);
+        if cfg!(windows) {
+            relative.to_lowercase()
+        } else {
+            relative
         }
-        *owner == idx
     };
-    let mut outcomes: Vec<(usize, String, &'static str, Result<Outcome, String>)> = {
+    let reserved = key(&entry_path);
+    let suffix_re = &suffix_re;
+    let mut outcomes = {
         use futures_util::StreamExt;
-        futures_util::stream::iter(assets.into_iter().enumerate())
-            .map(
-                |(idx, (item, is_media)): (usize, (String, bool))| async move {
-                    let bucket: &'static str = if is_media { "media" } else { "images" };
-                    if fatal.load(std::sync::atomic::Ordering::Relaxed) {
-                        return (idx, item, bucket, Ok(Outcome::Missing));
-                    }
-                    let r: Result<Outcome, String> = async {
-                        for remote in candidate_urls_for_cyoap_asset(base, &item, bucket) {
-                            let Ok(response) = fetch_remote(client, &remote, base, cancel).await
-                            else {
-                                continue;
-                            };
-                            // A SPA shell answering 200 for every path is not
-                            // the asset; try the next candidate.
-                            if looks_like_html(&response.body) {
-                                continue;
-                            }
-                            let p = project_local(&remote)?;
-                            if claim(&p, idx) {
-                                write_raw(&p, &response.body)?;
-                            }
-                            return Ok(Outcome::Saved(remote, p));
-                        }
-                        let fixed = match (suffix_re, bucket) {
-                            (Some(re), "images") => re.replace(&item, "$1").into_owned(),
-                            _ => item.clone(),
+        futures_util::stream::iter(assets)
+            .map(|(item, is_media)| async move {
+                let bucket = if is_media { "media" } else { "images" };
+                let fixed = match (suffix_re, bucket) {
+                    (Some(re), "images") => re.replace(&item, "$1").into_owned(),
+                    _ => item.clone(),
+                };
+                let mut found = None;
+                for value in std::iter::once(&item).chain((fixed != item).then_some(&fixed)) {
+                    for remote in candidate_urls_for_cyoap_asset(base, value, bucket) {
+                        let Ok(response) = fetch_remote(client, &remote, base, cancel).await else {
+                            continue;
                         };
-                        if fixed != item {
-                            for remote in candidate_urls_for_cyoap_asset(base, &fixed, bucket) {
-                                let p = project_local(&remote)?;
-                                if p.is_file() {
-                                    return Ok(Outcome::Corrected(fixed, None));
-                                }
-                                let Ok(response) =
-                                    fetch_remote(client, &remote, base, cancel).await
-                                else {
-                                    continue;
-                                };
-                                if looks_like_html(&response.body) {
-                                    continue;
-                                }
-                                if claim(&p, idx) {
-                                    write_raw(&p, &response.body)?;
-                                }
-                                return Ok(Outcome::Corrected(fixed, Some((remote, p))));
-                            }
+                        if !is_html_response(&response.content_type, &response.body) {
+                            found = Some((remote, response.body, value == &fixed && fixed != item));
+                            break;
                         }
-                        Ok(Outcome::Missing)
                     }
-                    .await;
-                    if r.is_err() {
-                        fatal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if found.is_some() || cancel.is_cancelled() {
+                        break;
                     }
-                    (idx, item, bucket, r)
-                },
-            )
-            .buffer_unordered(workers)
-            .collect()
-            .await
-    };
-    if cancel.is_cancelled() {
-        return Err(CYOAP_CANCELLED.into());
-    }
-    outcomes.sort_by_key(|o| o.0);
-    for (_, item, bucket, r) in outcomes {
-        match r? {
-            Outcome::Saved(remote, p) => res.success(output_folder, &remote, &p, bucket),
-            Outcome::Corrected(fixed, saved) => {
-                corrected.insert(item.clone(), fixed);
-                if let Some((remote, p)) = saved {
-                    res.success(output_folder, &remote, &p, bucket);
                 }
-            }
-            Outcome::Missing => res.failed(
+                (item, fixed, bucket, found)
+            })
+            .buffered(workers)
+    };
+    use futures_util::StreamExt;
+    while let Some((item, fixed, bucket, found)) = outcomes.next().await {
+        if cancel.is_cancelled() {
+            return Err(CYOAP_CANCELLED.into());
+        }
+        let Some((mut remote, body, was_corrected)) = found else {
+            res.failed(
                 &item,
                 bucket,
                 "asset not found in candidate cyoap_vue locations",
-            ),
+            );
+            continue;
+        };
+        if let Some(offset) = remote.find('#') {
+            remote.truncate(offset);
         }
+        if was_corrected {
+            corrected.insert(item.clone(), fixed);
+        }
+        let preferred = project_local(&remote)?;
+        let occupied = |path: &Path| {
+            let name = key(path);
+            if name == reserved || paths.contains_key(&name) {
+                Ok(true)
+            } else {
+                path.try_exists().map_err(|error| error.to_string())
+            }
+        };
+        if let Some((path, _)) = saved.get(&remote) {
+            if path != &preferred {
+                let reference =
+                    project_asset_reference(output_folder, &reference_base, path, &item)
+                        .ok_or("could not localize a CYOAP asset reference")?;
+                corrected.insert(item, reference);
+            }
+            continue;
+        }
+        let mut path = preferred.clone();
+        if occupied(&preferred)? {
+            if let Some(owner) = paths.get(&key(&preferred))
+                && let Some((first_path, first_item)) = saved.get(owner)
+            {
+                let reference =
+                    project_asset_reference(output_folder, &reference_base, first_path, first_item)
+                        .ok_or("could not localize a CYOAP asset reference")?;
+                corrected.insert(first_item.clone(), reference);
+            }
+            path = free_asset_path(&preferred, occupied)?;
+            let reference = project_asset_reference(output_folder, &reference_base, &path, &item)
+                .ok_or("could not localize a CYOAP asset reference")?;
+            corrected.insert(item.clone(), reference);
+        }
+        write_raw(&path, &body)?;
+        res.success(output_folder, &remote, &path, bucket);
+        paths.insert(key(&path), remote.clone());
+        saved.insert(remote, (path, item));
+    }
+    if cancel.is_cancelled() {
+        return Err(CYOAP_CANCELLED.into());
     }
 
     if !corrected.is_empty() {
-        let mut files = Vec::new();
-        json_files(output_folder, &mut files);
-        for path in files {
+        for path in project_files {
             let Ok(bytes) = fs::read(&path) else { continue };
             let text =
                 String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
@@ -759,6 +793,8 @@ pub(crate) async fn download_cyoap_vue_site(
         let text = text_of(body, &response.charset);
         if text.trim().is_empty() {
             Err("empty entry page")
+        } else if !text.trim_start().starts_with('<') {
+            Err("entry response does not contain HTML")
         } else {
             Ok(text)
         }
@@ -767,16 +803,7 @@ pub(crate) async fn download_cyoap_vue_site(
         Err(e) => res.failed(start_url, "html", e),
         Ok(page_text) => {
             entry_ok = true;
-            let entry_url = if page_is_html {
-                page_url.to_owned()
-            } else if !crate::localize::py_urlparse(page_url).path.ends_with('/')
-                && matches!(url_ext(start_url).as_str(), ".html" | ".htm")
-            {
-                start_url.to_owned()
-            } else {
-                join(archive_base, "index.html")
-            };
-            let page_local = local(output_folder, &entry_url)?;
+            let page_local = entry_path;
             if let Some(dir) = page_local.parent() {
                 fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
@@ -796,7 +823,7 @@ pub(crate) async fn download_cyoap_vue_site(
                 cancel,
             )
             .await?;
-            match localize_page(client, &page_local, page_url, cancel).await {
+            match localize_page(&folder, client, &page_local, page_url, cancel).await {
                 Ok((styles, loaders)) => {
                     if styles > 0 {
                         tracing::info!("Localized {styles} external cyoap_vue style reference(s)");
@@ -858,38 +885,36 @@ pub(crate) async fn download_cyoap_vue_site(
             "cyoap_vue entry page could not be downloaded: {start_url}"
         ));
     }
-    let written = if zip_output {
-        let name = output_folder
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let parent = output_folder.parent().unwrap_or(Path::new("."));
-        tracing::info!("Zipping → {name}.zip");
-        let (folder, parent) = (output_folder.to_path_buf(), parent.to_path_buf());
-        let cancel_b = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let zip = crate::output::zip_package_cancellable(
-                &folder,
-                &format!("{name}.zip"),
+    let name = output_folder
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let zip_name = format!("{name}.zip");
+    let parent = output_folder
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let cancel_b = cancel.clone();
+    let written = folder
+        .spawn_blocking(move |path| {
+            crate::output::finalize_site_archive_cancellable(
+                path,
+                &zip_name,
+                zip_output,
                 &parent,
                 &|| cancel_b.is_cancelled(),
             )
-            .map_err(|e| {
-                if cancel_b.is_cancelled() {
-                    CYOAP_CANCELLED.to_owned()
-                } else {
-                    e.to_string()
-                }
-            })?;
-            let _ = fs::remove_dir_all(&folder);
-            Ok::<PathBuf, String>(zip)
         })
         .await
-        .map_err(|e| e.to_string())??
-    } else {
-        tracing::info!("ICC folder kept: {}", output_folder.display());
-        output_folder.to_path_buf()
-    };
+        .map_err(|e| e.to_string())?
+        .map_err(|e| {
+            if cancel.is_cancelled() {
+                CYOAP_CANCELLED.to_owned()
+            } else {
+                e.to_string()
+            }
+        })?
+        .unwrap_or_else(|| output_folder.to_path_buf());
     tracing::info!("cyoap_vue website download complete.");
     let failed_assets = res
         .bad
@@ -1019,19 +1044,20 @@ async fn site_assets(
                 .split(';')
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/css"));
+        if (is_css
+            || matches!(ext.as_str(), ".js" | ".mjs" | ".json")
+            || BINARY_SITE_EXT.contains(&ext.as_str()))
+            && is_html_response(&content_type, &body)
+        {
+            res.failed(
+                &remote,
+                "assets",
+                "received HTML instead of the requested asset",
+            );
+            continue;
+        }
         if path_exists(&p, &occupied_paths)? {
-            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-            let ext = p
-                .extension()
-                .map(|ext| format!(".{}", ext.to_string_lossy()))
-                .unwrap_or_default();
-            for suffix in 1.. {
-                let candidate = p.with_file_name(format!("{stem}_{suffix}{ext}"));
-                if !path_exists(&candidate, &occupied_paths)? {
-                    p = candidate;
-                    break;
-                }
-            }
+            p = free_asset_path(&p, |candidate| path_exists(candidate, &occupied_paths))?;
             relocated_assets.insert((remote.clone(), saved_url.clone()), p.clone());
         }
         occupied_paths.insert(path_key(&p), remote.clone());
@@ -1216,6 +1242,7 @@ fn collect_mut(
 /// folder (Python uses a `WebsiteDownloader` there); same-origin references
 /// are left untouched.
 async fn localize_page(
+    site: &crate::output::SiteFolder,
     client: &FetchClient,
     page: &Path,
     page_url: &str,
@@ -1228,7 +1255,7 @@ async fn localize_page(
         cancel.clone(),
     );
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
+    site.spawn_blocking(move |_| {
         let folder = page.parent().map(Path::to_path_buf).unwrap_or_default();
         let base = crate::website::js::directory_base_url(&page_url);
         let mut sink = crate::website::mirror::MirrorSink::new(
@@ -1540,6 +1567,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn cyoap_does_not_save_empty_or_html_responses_as_assets() {
+        let (server, client) = mock_cyoap_site(
+            "/demo/",
+            ResponseTemplate::new(200).set_body_string(r#"<html><head><script src="app.js"></script></head><body><img src="empty.png"><img src="ok.png"></body></html>"#),
+        ).await;
+        for (route, response) in [
+            (
+                "/demo/app.js",
+                ResponseTemplate::new(200).set_body_string("<!-- login --><body>Sign in</body>"),
+            ),
+            ("/demo/empty.png", ResponseTemplate::new(200)),
+            (
+                "/demo/ok.png",
+                ResponseTemplate::new(200).set_body_raw(b"PNG", "image/png"),
+            ),
+        ] {
+            Mock::given(path(route))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let site = try_download_cyoap_vue_site(
+            &client,
+            &format!("{}/demo/", server.uri()),
+            &temp.path().join("game"),
+            false,
+            1,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(site.join("demo/ok.png").is_file());
+        assert!(!site.join("demo/empty.png").exists());
+        assert!(!site.join("demo/app.js").exists());
+        let report = fs::read_to_string(site.join("backup_report.txt")).unwrap();
+        assert!(report.contains("received HTML instead of the requested asset"));
+        assert!(report.contains("empty response"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn redirected_entry_is_saved_alongside_its_relative_script() {
         let (server, client) = mock_cyoap_site(
             "/demo/",
@@ -1749,38 +1818,144 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn entry_refuses_to_overwrite_a_downloaded_file() {
-        use wiremock::matchers::query_param;
+    async fn nodes_cannot_escape_or_overwrite_the_node_list() {
         let (server, client) = mock_cyoap_site(
             "/demo/",
             ResponseTemplate::new(200).set_body_string("<html>entry</html>"),
         )
         .await;
         Mock::given(path("/demo/dist/nodes/list.json"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!(["../../index.html?node=1"])),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                "../../index.html?node=1",
+                "list.json?node=1",
+                " a.json ",
+                "a.json"
+            ])))
             .with_priority(1)
             .mount(&server)
             .await;
-        Mock::given(path("/demo/index.html"))
-            .and(query_param("node", "1"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        Mock::given(path("/demo/dist/nodes/a.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
             .mount(&server)
             .await;
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("game");
         let start = format!("{}/demo/", server.uri());
-        let result =
-            try_download_cyoap_vue_site(&client, &start, &out, false, 1, &CancellationToken::new())
-                .await;
-
-        assert!(result.is_err());
+        let (_, failures) =
+            download_cyoap_vue_site(&client, &start, &out, false, 1, &CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            failures
+                .iter()
+                .any(|item| item.error.contains("outside dist/nodes"))
+        );
+        assert!(failures.iter().any(|item| item.error.contains("conflicts")));
+        assert!(
+            fs::read_to_string(out.join("demo/dist/nodes/list.json"))
+                .unwrap()
+                .starts_with('[')
+        );
         assert_eq!(
             fs::read_to_string(out.join("demo/index.html")).unwrap(),
-            "{}"
+            "<html>entry</html>"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cyoap_restart_reuses_only_the_matching_interrupted_folder() {
+        let (server, client) = mock_cyoap_site(
+            "/demo/",
+            ResponseTemplate::new(200).set_body_string("<html>game</html>"),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("game");
+        let start = format!("{}/demo/", server.uri());
+        let unrelated = crate::output::SiteFolder::claim(&out, &start, "icc").unwrap();
+        fs::write(unrelated.path().join("other"), "ICC data").unwrap();
+        drop(unrelated);
+        let interrupted = crate::output::SiteFolder::claim(&out, &start, "cyoap-vue").unwrap();
+        let path = interrupted.path().to_path_buf();
+        fs::write(path.join("leftover"), "interrupted data").unwrap();
+        drop(interrupted);
+        let zip =
+            try_download_cyoap_vue_site(&client, &start, &out, true, 2, &CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(zip, tmp.path().join("game_1.zip"));
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(out.join("other")).unwrap(), "ICC data");
+        let mut archive = zip::ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
+        assert!(archive.by_name("demo/index.html").is_ok());
+        assert!(archive.by_name("leftover").is_err());
+        assert!(archive.by_name(crate::output::INCOMPLETE_MARKER).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cyoap_project_assets_keep_distinct_query_variants() {
+        use wiremock::matchers::query_param;
+        let (server, client) = mock_cyoap_site(
+            "/demo/",
+            ResponseTemplate::new(200).set_body_string("<html>game</html>"),
+        )
+        .await;
+        Mock::given(path("/demo/dist/platform.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "image":"dist/images/hero.png?v=1", "backgroundImage":"dist/images/hero.png?v=2"
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for (query, bytes, delay) in [("1", "first", 100), ("2", "second", 0)] {
+            Mock::given(path("/demo/dist/images/hero.png"))
+                .and(query_param("v", query))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(bytes, "image/png")
+                        .set_delay(std::time::Duration::from_millis(delay)),
+                )
+                .mount(&server)
+                .await;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("game");
+        let start = format!("{}/demo/", server.uri());
+        try_download_cyoap_vue_site(&client, &start, &out, false, 4, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let page = out.join("demo");
+        let data: Value =
+            serde_json::from_slice(&fs::read(page.join("dist/platform.json")).unwrap()).unwrap();
+        for (field, expected) in [("image", "first"), ("backgroundImage", "second")] {
+            assert_eq!(
+                fs::read_to_string(page.join(data[field].as_str().unwrap())).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cyoap_json_response_cannot_be_published_as_the_entry_page() {
+        let (server, client) = mock_cyoap_site(
+            "/demo/",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"error":"unavailable"})),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("game");
+        let start = format!("{}/demo/", server.uri());
+        let result =
+            try_download_cyoap_vue_site(&client, &start, &out, true, 1, &CancellationToken::new())
+                .await;
+        assert!(result.is_err());
+        assert!(crate::output::is_incomplete(&out));
+        assert!(!out.join("demo/index.html").exists());
+        assert!(!out.with_extension("zip").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

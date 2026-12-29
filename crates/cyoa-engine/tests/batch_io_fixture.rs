@@ -109,3 +109,86 @@ fn export_and_remote_import_match_python() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+#[tokio::test]
+async fn remote_batch_uses_redirected_format_and_reports_http_errors() {
+    use cyoa_engine::batch::{BatchError, import_remote_list};
+    use cyoa_net::client::{ClientConfig, FetchClient};
+    use tokio_util::sync::CancellationToken;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let server = MockServer::start().await;
+    for (route, response) in [
+        (
+            "/share.txt",
+            ResponseTemplate::new(302).insert_header("Location", "/queue.csv"),
+        ),
+        (
+            "/queue.csv",
+            ResponseTemplate::new(200).set_body_raw(
+                b"https://example.test/game,Caf\xe9 | \x80 Edition,zip\n",
+                "text/csv; CHARSET = \"windows-1252\"",
+            ),
+        ),
+        (
+            "/download",
+            ResponseTemplate::new(200).set_body_raw(
+                b"https://example.test/game,Name | Edition,zip\n",
+                "text/csv",
+            ),
+        ),
+        (
+            "/gone.csv",
+            ResponseTemplate::new(404).set_body_string("https://should-not-be-downloaded.test/"),
+        ),
+        (
+            "/truncated.txt",
+            ResponseTemplate::new(200)
+                .set_body_raw(b"\xff\xfeh\x00t", "text/plain; charset=windows-1252"),
+        ),
+    ] {
+        Mock::given(path(route))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let client = FetchClient::new(ClientConfig {
+        policy: cyoa_net::policy::DestinationPolicy {
+            origin: None,
+            allow_internal: true,
+        },
+        proxy: cyoa_net::proxy::ProxyConfig::disabled(),
+        ..Default::default()
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        import_remote_list(&client, &format!("{}/truncated.txt", server.uri()), &cancel).await,
+        Err(BatchError::RemoteEncoding)
+    ));
+    let list = import_remote_list(&client, &format!("{}/share.txt", server.uri()), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        list,
+        [BatchItem {
+            url: "https://example.test/game".into(),
+            filename: "Café | € Edition".into(),
+            mode: "zip".into()
+        }]
+    );
+    let list = import_remote_list(&client, &format!("{}/download", server.uri()), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(list[0].filename, "Name | Edition");
+    assert_eq!(list[0].mode, "zip");
+    assert!(matches!(
+        import_remote_list(&client, &format!("{}/gone.csv", server.uri()), &cancel).await,
+        Err(BatchError::HttpStatus(404))
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        import_remote_list(&client, &format!("{}/share.txt", server.uri()), &cancel).await,
+        Err(BatchError::Fetch(cyoa_net::client::FetchError::Cancelled))
+    ));
+}

@@ -39,8 +39,7 @@ are rejected instead of silently switching to a direct connection.
 HTTP and HTTPS overrides take precedence over the common proxy for their
 respective schemes. Manual bypass rules apply to
 HTTP, DoH, browser, FlareSolverr, and gallery-dl traffic. Local-resolution
-SOCKS4 and SOCKS5 try only the first resolved address. For proxy-side resolution,
-use `socks4a://` or `socks5h://` if your proxy supports it. The downloader blocks
+Local-resolution SOCKS4 and SOCKS5 try approved destination addresses in DNS order when a connection fails. For proxy-side resolution, use `socks4a://` or `socks5h://` if your proxy supports it. The downloader blocks
 redirects through a remote-resolving proxy when it cannot pin the destination
 to the addresses it checked.
 

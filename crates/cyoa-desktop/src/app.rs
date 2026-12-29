@@ -38,6 +38,7 @@ pub(crate) fn dns_preset_label(dns: &str) -> String {
 pub const DEFAULT_MAX_WORKERS: usize = 4;
 pub const DEFAULT_WAIT_TIME: u64 = 60;
 const MAX_EVENTS_PER_FRAME: usize = 2000;
+const IMPORT_ROWS_PER_FRAME: usize = 512;
 const LOG_CAPACITY: usize = 5000;
 const SETTINGS_KEY: &str = "cyoa-settings";
 
@@ -431,6 +432,7 @@ pub struct DownloaderApp {
     worker: Option<WorkerHandle>,
     folder_pick: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     list_pick: Option<ListPick>,
+    list_import: Option<(std::vec::IntoIter<BatchItem>, Mode)>,
     /// Built network objects, reused while the settings stay unchanged.
     net_cache: Option<(crate::net::NetSettings, crate::net::NetRuntime)>,
     /// Shared Python-format `settings.json` and the network values last
@@ -483,7 +485,6 @@ pub struct DownloaderApp {
     paused: bool,
     /// Background Retry Assets result.
     retry_rx: Option<std::sync::mpsc::Receiver<layout::RetryResult>>,
-    website_retry_active: bool,
     /// Failed assets reported by finished/running jobs (Reports Center).
     asset_failures: Vec<(JobId, crate::reports_panel::ResultRow)>,
     /// Parent token of the Retry Assets/Images/Audio operations.
@@ -615,6 +616,7 @@ impl DownloaderApp {
             worker,
             folder_pick: None,
             list_pick: None,
+            list_import: None,
             net_cache: None,
             shared,
             manager_synced: manager.clone(),
@@ -645,7 +647,6 @@ impl DownloaderApp {
             logo_light: None,
             paused: false,
             retry_rx: None,
-            website_retry_active: false,
             asset_failures: Vec::new(),
             retry_cancel: tokio_util::sync::CancellationToken::new(),
             retry_threads: Vec::new(),
@@ -662,7 +663,7 @@ impl DownloaderApp {
         self.jobs.get_mut(i)
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         let Some(worker) = &self.worker else { return };
         use std::sync::mpsc::TryRecvError;
         let mut events = Vec::new();
@@ -676,6 +677,9 @@ impl DownloaderApp {
                     break;
                 }
             }
+        }
+        if events.len() == MAX_EVENTS_PER_FRAME {
+            ctx.request_repaint();
         }
         for ev in events {
             self.apply(ev);
@@ -839,38 +843,132 @@ impl DownloaderApp {
     }
 
     fn download_pending(&mut self, checked: Option<&std::collections::HashSet<JobId>>) {
-        if self.website_retry_active {
+        if self.list_import.is_some() {
             self.log.push(
-                crate::i18n::tr("Wait for Retry Assets to finish before starting downloads.")
-                    .into(),
+                crate::i18n::pick(
+                    "Wait for the list import to finish before starting downloads.",
+                    "Tunggu impor daftar selesai sebelum memulai unduhan.",
+                )
+                .into(),
+            );
+            return;
+        }
+        if self.retry_rx.is_some() {
+            self.log.push(
+                crate::i18n::pick(
+                    "Wait for the retry to finish before starting downloads.",
+                    "Tunggu percobaan ulang selesai sebelum memulai unduhan.",
+                )
+                .into(),
             );
             return;
         }
         // Python `_prepare_ytdlp_cookies`: a selected cookie file that no
         // longer exists blocks the run instead of being silently dropped.
-        let cookies =
-            saved_run_toggles(self.shared.as_ref().map(|(p, _)| p.as_path())).ytdlp_cookies;
-        if let Some(err) = cookie_file_error(&cookies) {
-            self.log.push(err);
-            return;
-        }
         let pending = self.pending_indices(checked);
-
         if pending.is_empty() {
             self.log
                 .push("Queue is empty — add a URL first.".to_owned());
             return;
         }
+        let saved = saved_run_toggles(self.shared.as_ref().map(|(p, _)| p.as_path()));
+        if let Some(err) = cookie_file_error(&saved.ytdlp_cookies) {
+            self.log.push(err);
+            return;
+        }
+        let has_mode = |predicate: fn(Mode) -> bool| {
+            pending.iter().any(|&i| {
+                self.jobs[i]
+                    .mode
+                    .as_ref()
+                    .is_ok_and(|mode| predicate(*mode))
+            })
+        };
+        let archive = if has_mode(Mode::is_icc) {
+            archive_policy()
+        } else {
+            Ok(Default::default())
+        };
+        let auto = has_mode(|mode| mode == Mode::Auto).then(cyoa_engine::auto_detect::saved_pref);
+        let manager_db = if self.manager.enabled && has_mode(|mode| !mode.is_icc()) {
+            let db = cyoa_integrations::cyoa_manager::resolve_db(&self.manager.db_path);
+            if db.is_none() {
+                self.log
+                    .push("CYOA Manager: library.sqlite3 not found; registration skipped.".into());
+            }
+            db
+        } else {
+            None
+        };
+        let base = self.batch_options(saved);
+        let mut queued = std::collections::HashSet::new();
         for i in pending {
-            let (id, url, filename, mode) = {
-                let j = &self.jobs[i];
-                (j.id, j.url.clone(), j.filename.clone(), j.mode.clone())
+            let job = &self.jobs[i];
+            let id = job.id;
+            let status = match (&base, &job.mode) {
+                (_, Err(error)) | (Err(error), _) => Status::Failed(error.clone()),
+                (Ok(base), Ok(mode)) => {
+                    let archive = if mode.is_icc() {
+                        archive.clone()
+                    } else {
+                        Ok(Default::default())
+                    };
+                    let archive = match archive {
+                        Ok(archive) => archive,
+                        Err(error) => {
+                            self.jobs[i].status = Status::Failed(error);
+                            continue;
+                        }
+                    };
+                    let opts = RunOptions {
+                        url: job.url.clone(),
+                        file_name: (!job.filename.is_empty()).then(|| job.filename.clone()),
+                        mode: (*mode).into(),
+                        engine: match mode.engine() {
+                            cyoa_engine::run::Engine::Standard => base.engine,
+                            engine => engine,
+                        },
+                        archive,
+                        ai: base
+                            .ai
+                            .as_ref()
+                            .map(cyoa_engine::ai_run::AiRunConfig::for_new_download),
+                        ..base.clone()
+                    };
+                    let spec = crate::worker::JobSpec {
+                        opts,
+                        manager_db: if mode.is_icc() {
+                            None
+                        } else {
+                            manager_db.clone()
+                        },
+                        auto: if *mode == Mode::Auto { auto } else { None },
+                    };
+                    use crate::worker::SubmitError;
+                    match self.worker.as_ref().map(|worker| worker.start(id, spec)) {
+                        Some(Ok(())) => Status::Queued,
+                        Some(Err(SubmitError::Full)) => Status::Pending,
+                        _ => Status::Failed("download worker unavailable".into()),
+                    }
+                }
             };
-            let status = self.start_job(id, url, filename, mode);
+            if status == Status::Pending {
+                self.log.push(
+                    crate::i18n::pick(
+                        "The worker queue is full. Remaining rows are still pending and can be started when capacity is available.",
+                        "Antrean pekerja penuh. Baris yang tersisa masih menunggu dan dapat dimulai saat ada ruang.",
+                    )
+                    .into(),
+                );
+                break;
+            }
             if status == Status::Queued {
-                self.asset_failures.retain(|(job, _)| *job != id);
+                queued.insert(id);
             }
             self.jobs[i].status = status;
+        }
+        if !queued.is_empty() {
+            self.asset_failures.retain(|(job, _)| !queued.contains(job));
         }
     }
 
@@ -885,106 +983,64 @@ impl DownloaderApp {
             .collect()
     }
 
-    fn start_job(
-        &mut self,
-        id: JobId,
-        url: String,
-        filename: String,
-        mode: Result<Mode, String>,
-    ) -> Status {
-        let net = self.net_runtime();
-        // ICC jobs follow the shared `archive_strategy` setting.
-        let archive = match &mode {
-            Ok(m) if m.is_icc() => archive_policy().map(Some),
-            _ => Ok(None),
-        };
-        match (mode, net, archive) {
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Status::Failed(e),
-            (Ok(mode), Ok(net), Ok(archive_auto)) => {
-                let saved_toggles =
-                    saved_run_toggles(self.shared.as_ref().map(|(p, _)| p.as_path()));
-                let shared_settings_path = self
-                    .shared
-                    .as_ref()
-                    .map(|(p, _)| p.clone())
-                    .unwrap_or_else(cyoa_storage::settings::default_path);
-                let opts = RunOptions {
-                    url,
-                    output_dir: PathBuf::from(&self.settings.output_dir),
-                    mode: mode.into(),
-                    workers: self.settings.threads,
-                    wait_time: self.settings.wait_time,
-                    file_name: (!filename.is_empty()).then_some(filename),
-                    proxy: net.proxy,
-                    dns: net.dns,
-                    vpn: net.vpn,
-                    archive: archive_auto.unwrap_or_default(),
-                    engine: match mode.engine() {
-                        cyoa_engine::run::Engine::Standard if saved_toggles.cyoap_vue_first => {
-                            cyoa_engine::run::Engine::Auto
-                        }
-                        e => e,
-                    },
-                    fonts: self.settings.fonts,
-                    bandwidth_kbps: self.settings.bandwidth_kbps,
-                    cloudflare: Some(cloudflare_config()),
-                    // The GUI passes the two checkboxes independently and is
-                    // never analysis-only (Python gui/app.py run_download call).
-                    analyse_fonts: self.settings.analyse_fonts,
-                    analysis_only: false,
-                    cache_limit_mb: image_cache_limit_mb(&shared_settings_path),
-                    offline_viewer: offline_viewer_config(),
-                    ai: crate::ai_panel::run_config(
-                        self.shared.as_ref().map(|(p, _)| p.as_path()),
-                        &self.ai_session,
-                    ),
-                    http2: self.settings.http2,
-                    deep_scan: saved_toggles.deep_scan,
-                    integrations: cyoa_engine::run::Integrations {
-                        ytdlp: self.settings.ytdlp,
-                        ..saved_toggles.integrations
-                    },
-                    ..RunOptions::default()
-                };
-                // Python's ICC branch returns before CYOA Manager registration.
-                let manager_db = if self.manager.enabled && !mode.is_icc() {
-                    let db = cyoa_integrations::cyoa_manager::resolve_db(&self.manager.db_path);
-                    if db.is_none() {
-                        self.log.push(
-                            "CYOA Manager: library.sqlite3 not found; registration skipped."
-                                .to_owned(),
-                        );
-                    }
-                    db
-                } else {
-                    None
-                };
-                let auto = (mode == Mode::Auto).then(cyoa_engine::auto_detect::saved_pref);
-                let spec = crate::worker::JobSpec {
-                    opts,
-                    manager_db,
-                    auto,
-                };
-                if self.worker.as_ref().is_some_and(|w| w.start(id, spec)) {
-                    Status::Queued
-                } else {
-                    Status::Failed("download worker unavailable or queue full".into())
-                }
-            }
-        }
+    fn batch_options(&mut self, saved: RunToggles) -> Result<RunOptions, String> {
+        let net = self.net_runtime()?;
+        let settings_path = self.shared.as_ref().map(|(p, _)| p.as_path());
+        let cache_settings = settings_path
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(cyoa_storage::settings::default_path);
+        Ok(RunOptions {
+            output_dir: PathBuf::from(&self.settings.output_dir),
+            history_path: cyoa_storage::history::default_history_path(),
+            workers: self.settings.threads,
+            wait_time: self.settings.wait_time,
+            proxy: net.proxy,
+            dns: net.dns,
+            vpn: net.vpn,
+            engine: if saved.cyoap_vue_first {
+                cyoa_engine::run::Engine::Auto
+            } else {
+                cyoa_engine::run::Engine::Standard
+            },
+            fonts: self.settings.fonts,
+            bandwidth_kbps: self.settings.bandwidth_kbps,
+            cloudflare: Some(cloudflare_config()),
+            analyse_fonts: self.settings.analyse_fonts,
+            cache_limit_mb: image_cache_limit_mb(&cache_settings),
+            offline_viewer: offline_viewer_config(),
+            ai: crate::ai_panel::run_config(settings_path, &self.ai_session),
+            http2: self.settings.http2,
+            deep_scan: saved.deep_scan,
+            integrations: cyoa_engine::run::Integrations {
+                ytdlp: self.settings.ytdlp,
+                ..saved.integrations
+            },
+            ..RunOptions::default()
+        })
     }
 
-    fn poll_list_import(&mut self) {
+    fn poll_list_import(&mut self, ctx: &egui::Context) {
+        if let Some((mut items, default_mode)) = self.list_import.take() {
+            for item in items.by_ref().take(IMPORT_ROWS_PER_FRAME) {
+                let mode = batch_item_mode(default_mode, &item.mode);
+                self.enqueue_one(item.url, item.filename, mode);
+            }
+            if items.len() > 0 {
+                self.list_import = Some((items, default_mode));
+                ctx.request_repaint();
+            } else {
+                self.log.push("List import complete.".into());
+            }
+            return;
+        }
         let Some(rx) = &self.list_pick else { return };
         match rx.try_recv() {
             Ok(Some(Ok(items))) => {
                 self.list_pick = None;
-                let n = items.len();
-                for item in items {
-                    let mode = batch_item_mode(self.settings.mode, &item.mode);
-                    self.enqueue_one(item.url, item.filename, mode);
-                }
-                self.log.push(format!("Imported {n} item(s) from list."));
+                self.log
+                    .push(format!("Importing {} item(s) from list…", items.len()));
+                self.list_import = Some((items.into_iter(), self.settings.mode));
+                ctx.request_repaint();
             }
             Ok(Some(Err(e))) => {
                 self.list_pick = None;
@@ -1177,8 +1233,8 @@ impl eframe::App for DownloaderApp {
             shots.tick(ui.ctx(), target);
         }
         self.poll_settings_transfer(ui.ctx());
-        self.drain_events();
-        self.poll_list_import();
+        self.drain_events(ui.ctx());
+        self.poll_list_import(ui.ctx());
         self.poll_retry();
         // Python: `_paused.set()` when the run ends.
         if self.paused
@@ -1362,6 +1418,19 @@ mod tests {
         assert!(validate_url("http://").is_err());
     }
 
+    #[test]
+    fn desktop_retries_and_downloads_cannot_overlap() {
+        let mut app = headless_app(1, 0);
+        assert!(app.retry_busy());
+        app.jobs[0].status = Status::Pending;
+        assert!(!app.retry_busy());
+        let (_retry, events) = std::sync::mpsc::channel();
+        app.retry_rx = Some(events);
+        assert!(app.retry_busy());
+        app.download_pending(None);
+        assert_eq!(app.jobs[0].status, Status::Pending);
+    }
+
     fn headless_app(jobs: usize, log_lines: usize) -> DownloaderApp {
         let mut log = RingLog::new(LOG_CAPACITY);
         for i in 0..log_lines {
@@ -1392,6 +1461,7 @@ mod tests {
             worker: None,
             folder_pick: None,
             list_pick: None,
+            list_import: None,
             net_cache: None,
             shared: None,
             manager: crate::net::ManagerPrefs::default(),
@@ -1423,7 +1493,6 @@ mod tests {
             logo_light: None,
             paused: false,
             retry_rx: None,
-            website_retry_active: false,
             asset_failures: Vec::new(),
             retry_cancel: tokio_util::sync::CancellationToken::new(),
             retry_threads: Vec::new(),
@@ -1478,6 +1547,39 @@ mod tests {
             per_frame < std::time::Duration::from_millis(250),
             "{per_frame:?}"
         );
+    }
+
+    #[test]
+    fn large_list_import_keeps_row_order_and_limits_each_frame() {
+        let mut app = headless_app(0, 0);
+        let ctx = egui::Context::default();
+        let count = 100_000;
+        let items: Vec<_> = (0..count)
+            .map(|i| BatchItem {
+                url: format!("https://example.test/{i}"),
+                filename: i.to_string(),
+                mode: String::new(),
+            })
+            .collect();
+        app.list_import = Some((items.into_iter(), Mode::Zip));
+        let start = std::time::Instant::now();
+        let mut max_turn = std::time::Duration::ZERO;
+        while app.list_import.is_some() {
+            let before = app.jobs.len();
+            let turn = std::time::Instant::now();
+            app.poll_list_import(&ctx);
+            max_turn = max_turn.max(turn.elapsed());
+            assert!(app.jobs.len() - before <= IMPORT_ROWS_PER_FRAME);
+        }
+        println!(
+            "100k rows applied in {:?} CPU wall time, longest turn {max_turn:?}",
+            start.elapsed()
+        );
+        assert_eq!(app.jobs.len(), count);
+        for (i, job) in app.jobs.iter().enumerate() {
+            assert_eq!(job.filename, i.to_string());
+            assert_eq!(job.mode, Ok(Mode::Zip));
+        }
     }
 
     #[test]

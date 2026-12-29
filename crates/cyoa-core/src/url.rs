@@ -1,5 +1,6 @@
 use crate::paths::{PathError, py_strip, safe_join};
 use regex::Regex;
+use std::sync::LazyLock;
 use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum UrlError {
@@ -155,15 +156,16 @@ fn resolve_path(path: &str) -> String {
 /// Python counterpart: `core.url_utils.canonicalize_url`.
 pub fn canonicalize_url(input: &str) -> Result<String, UrlError> {
     let text = py_strip(input);
-    let ctl = Regex::new(r"[\x00-\x20\x7f]").ok();
-    if ctl.is_some_and(|r| r.is_match(text)) {
+    if text.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(UrlError::ValueError);
     }
-    let bare=Regex::new(r"(?i)^(?:localhost|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?(?:[/?#]|$)").ok();
+    static BARE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:localhost|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?(?:[/?#]|$)").ok()
+    });
     let mut value = text.to_owned();
     if value.starts_with("//") {
         value = format!("https:{value}")
-    } else if bare.is_some_and(|r| r.is_match(text)) {
+    } else if BARE.as_ref().is_some_and(|r| r.is_match(text)) {
         value = format!("https://{value}")
     }
     let mut p = parse(&value)?;

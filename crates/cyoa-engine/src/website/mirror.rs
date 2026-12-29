@@ -7,8 +7,8 @@
 //! resolve to their local file, and the response charset follows
 //! `_safe_response_text`.
 //!
-//! DEFERRED: archive checkpoint/resume + 304 revalidation, browser/captured
-//! runtime transport, VPN guard, parallel image prefetch, progress events.
+//! Verified binary assets can be reused when restarting the same unfinished
+//! archive. Localized text is rebuilt so its dependencies are rediscovered.
 //!
 //! `MirrorSink` is synchronous: it blocks on the given Tokio runtime handle for
 //! every request, so it must run inside `tokio::task::spawn_blocking`.
@@ -175,6 +175,66 @@ struct Fetched {
     content_type: String,
     charset: String,
     final_url: String,
+    reusable: bool,
+}
+
+pub(super) fn reusable_checkpoint_response(
+    client: &FetchClient,
+    request: &Url,
+    response: &cyoa_net::client::FetchResponse,
+) -> bool {
+    let h = &response.headers;
+    response.status.as_u16() == 200
+        && &response.final_url == request
+        && !["content-range", "vary", "set-cookie", "content-encoding"]
+            .iter()
+            .any(|key| h.contains_key(*key))
+        && !h.get_all("cache-control").iter().any(|value| {
+            value.to_str().map_or(true, |value| {
+                value.split(',').any(|directive| {
+                    let (key, argument) = directive.split_once('=').unwrap_or((directive, ""));
+                    let key = key.trim();
+                    [
+                        "no-store",
+                        "no-cache",
+                        "private",
+                        "must-revalidate",
+                        "proxy-revalidate",
+                    ]
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
+                        || (["max-age", "s-maxage"]
+                            .iter()
+                            .any(|name| key.eq_ignore_ascii_case(name))
+                            && argument.trim().trim_matches('"').parse::<u64>() == Ok(0))
+                })
+            })
+        })
+        && client
+            .browser_session_state(std::slice::from_ref(request))
+            .1
+            .is_empty()
+}
+
+pub(super) fn checkpoint_asset(
+    checkpoint: &cyoa_storage::archive_checkpoint::ArchiveCheckpoint,
+    url: &str,
+    path: &Path,
+    effective_url: &str,
+    kind: &str,
+    reusable: bool,
+) {
+    let metadata = serde_json::Map::from_iter([
+        ("effective_url".into(), effective_url.into()),
+        ("kind".into(), kind.into()),
+        (
+            "reusable".into(),
+            (reusable && matches!(kind, "images" | "media" | "fonts")).into(),
+        ),
+    ]);
+    if let Err(error) = checkpoint.put("asset", url, path, metadata) {
+        tracing::warn!("Could not save website asset checkpoint: {error}");
+    }
 }
 
 /// Synchronous website mirror state (one site).
@@ -225,6 +285,8 @@ pub struct MirrorSink {
     pub(crate) no_overwrite: bool,
     /// `use_runtime_responses`: completed runtime-capture bodies to reuse.
     runtime_store: Option<crate::browser::CapturedStore>,
+    checkpoint: Option<Arc<cyoa_storage::archive_checkpoint::ArchiveCheckpoint>>,
+    resume_assets: Arc<std::collections::BTreeMap<String, crate::output::ResumeAsset>>,
     /// F-043 AI Assist runtime (deep-scan AI round).
     pub ai: Option<Arc<crate::ai_run::AiRuntime>>,
 }
@@ -273,7 +335,19 @@ impl MirrorSink {
             browser_preferred: false,
             no_overwrite: false,
             runtime_store: None,
+            checkpoint: None,
+            resume_assets: Arc::default(),
             ai: None,
+        }
+    }
+
+    pub(crate) fn attach_checkpoint(&mut self, folder: &crate::output::SiteFolder) {
+        self.checkpoint = folder.checkpoint.clone();
+        self.resume_assets = folder.resume_assets.clone();
+        for asset in self.resume_assets.values() {
+            self.alloc.reserve_path(&asset.local);
+            self.source_for_local
+                .insert(asset.local.clone(), asset.effective_url.clone());
         }
     }
 
@@ -320,6 +394,7 @@ impl MirrorSink {
                     charset
                 },
                 final_url: url.to_owned(),
+                reusable: false,
             });
         }
         // Deviation (better than Python): the browser preference applies only
@@ -401,6 +476,8 @@ impl MirrorSink {
             })
             .unwrap_or_default();
         let final_url = response.final_url.to_string();
+        let reusable = self.checkpoint.is_some()
+            && reusable_checkpoint_response(&self.client, &parsed, &response);
         match self
             .handle
             .block_on(FetchClient::bytes(response, self.max_bytes))
@@ -412,6 +489,7 @@ impl MirrorSink {
                     content_type,
                     charset,
                     final_url,
+                    reusable,
                 })
             }
             Err(error) => {
@@ -530,7 +608,23 @@ impl MirrorSink {
         let keys = (requested_full.clone(), requested_key.clone());
         let keys_ref = (keys.0.as_str(), keys.1.as_str());
 
-        // DEFERRED(checkpoint): resume/conditional 304 revalidation.
+        if !self.cancel.is_cancelled()
+            && let Some(asset) = self.resume_assets.get(&requested_full).cloned()
+            && asset.size <= self.max_bytes
+            && asset.size <= self.max_total_bytes.saturating_sub(self.total_bytes)
+            && self.is_file(&asset.local)
+            && self.client.vpn_satisfied()
+            && Url::parse(&requested_full)
+                .is_ok_and(|url| self.client.browser_session_state(&[url]).1.is_empty())
+        {
+            self.total_bytes += asset.size;
+            self.complete(&[keys_ref.0, keys_ref.1], Some(asset.local.clone()));
+            self.source_for_local
+                .insert(asset.local.clone(), asset.effective_url);
+            self.success
+                .push((requested_full, asset.local.clone(), asset.kind));
+            return Some(asset.local);
+        }
         let mut response = self.fetch(&full);
 
         if response.is_none()
@@ -716,6 +810,18 @@ impl MirrorSink {
             source_url.as_str(),
         ] {
             self.set_entry(key, Entry::Done(Some(rel.clone())));
+        }
+        if let Some(checkpoint) = &self.checkpoint
+            && let Some(path) = contained_path(&self.root, &rel)
+        {
+            checkpoint_asset(
+                checkpoint,
+                &requested_full,
+                &path,
+                &source_url,
+                kind,
+                r.reusable && full == requested_full,
+            );
         }
         self.source_for_local.insert(rel.clone(), source_url);
         self.success.push((full, rel.clone(), kind.to_owned()));
@@ -907,8 +1013,19 @@ impl MirrorSink {
             .into_iter()
             .filter(|(_, local)| self.is_file(local))
             .collect();
-        let skip: std::collections::BTreeSet<String> =
-            existing.iter().map(|(u, _)| u.clone()).collect();
+        let skip: std::collections::BTreeSet<String> = existing
+            .iter()
+            .map(|(url, _)| url.clone())
+            .chain(
+                self.resume_assets
+                    .keys()
+                    .filter(|url| {
+                        Url::parse(url)
+                            .is_ok_and(|url| self.client.browser_session_state(&[url]).1.is_empty())
+                    })
+                    .cloned(),
+            )
+            .collect();
         let mut sources: HashMap<PathBuf, String> = self
             .source_for_local
             .iter()
@@ -936,6 +1053,7 @@ impl MirrorSink {
                 source_urls: &mut sources,
                 ai: self.ai.clone(),
                 limits: self.deep_limits,
+                checkpoint: self.checkpoint.as_deref(),
             }
             .run(),
         );
@@ -1349,6 +1467,7 @@ impl MirrorSink {
             content_type,
             charset,
             final_url: fetched.url,
+            reusable: false,
         })
     }
 

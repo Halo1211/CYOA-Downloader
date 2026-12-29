@@ -70,6 +70,9 @@ The offline viewer output-tree fixture compares Rust and Python results, masking
 
 ## Intentional behavior differences (Rust is equal or better; each is covered by a test)
 
+The [Rust application audit](RUST_AUDIT.md) records updated behavior for batch
+imports, desktop queue capacity, image retry feedback, and Deep Scan limits.
+
 1. **DL-5 secrets:** stored in the keyring by default; legacy plaintext is migrated into the keyring and never written back out.
 2. **DL-8 paths:** any link or junction component inside the output root is rejected. This is stricter than Python.
 3. **Checkpoint `get`:** always re-hashes, because NTFS ChangeTime cannot be read without `unsafe`.
@@ -101,7 +104,7 @@ Python source paths in the feature inventory are relative to `old/cyoa_downloade
 | F-006 | ZIP validation and creation | `core/archive.py` | cyoa-storage | 1 | L+S | SEC-5, fuzzing |
 | F-007 | JSON summary and embed streaming | `core/json_summary.py`, `embed_io.py` | cyoa-core | 1 | L | |
 | F-008 | Image cache (index.json) | `storage/cache.py` | cyoa-storage | 2 | L | |
-| F-009 | Download history | `storage/history.py`, `history_metadata.py` | cyoa-storage | 2 | L | |
+| F-009 | Download history | `storage/history.py`, `history_metadata.py` | cyoa-storage | 2 | L | CLI and desktop record completed CYOA downloads and collect comparison headers with a four-second deadline. The history panel loads in the background. The Rust implementation records completed downloads and collects baseline metadata with a separate request. |
 | F-010 | Resume state (`download_state.json`) | `storage/resume.py` | cyoa-storage | 2 | L | |
 | F-011 | SQLite archive checkpoints | `storage/archive_checkpoint.py` | cyoa-storage | 2 | L+S | Same schema |
 | F-012 | HTTP client, headers, sessions, cookies | `network/fetch*.py`, `headers.py`, `sessions.py` | cyoa-net | 3 | L+S | |
@@ -165,6 +168,7 @@ Python source paths in the feature inventory are relative to `old/cyoa_downloade
 - Browser traffic goes through a loopback relay that enforces the destination policy and holds the proxy credentials; Python (Playwright) answered proxy challenges inside the browser and did not check destinations. HTTPS/SOCKS proxies with credentials are not supported for the browser strategy (Python supported them, which exposed the credentials).
 - ZIP image de-duplication picks the representative deterministically (sorted asset path); Python's choice depends on thread timing. Same image content, possibly different file names for duplicates.
 - TLS: on Windows the HTTP client uses the native Schannel stack (like curl); Python uses OpenSSL through requests. Both are accepted by sites that block unusual TLS fingerprints. Website mirror requests send Python's session headers and retry like urllib3 (3x, Retry-After, per-hop budget).
+- Rust coordinates live ICC, Pure Website, and CYOA.CAFE static archive folders across processes. Simultaneous jobs with the same output name use separate folders. An interrupted folder is eligible for restart when its URL and archive family match. Rust also accepts the older marker format for existing interrupted downloads.
 
 ## Ported 2026-11-22
 - F-031 yt-dlp browser-cookie retry: `--cookies-from-browser BROWSER[:PROFILE]` per installed profile, Python order, lock errors skip a browser's remaining profiles. Python's browser_cookie3 header fallback is not repeated (it reads the same profiles yt-dlp already tried).

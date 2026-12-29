@@ -23,8 +23,7 @@ pub struct WebsiteRecoverySummary {
     pub failed_assets: usize,
     pub archives_resumed: usize,
     pub new_routes: usize,
-    /// Archives that still need route continuation (kept for compatibility;
-    /// continuation is now performed, so this stays 0).
+    /// Archives identified for continuation whose resume attempt failed.
     pub archives_pending: usize,
 }
 
@@ -96,19 +95,14 @@ fn py_splitlines(s: &str) -> Vec<&str> {
     out
 }
 
-/// Python `_parse_failure_report`: `(source, urls)` in first-seen order.
-pub fn parse_failure_report_text(text: &str) -> (String, Vec<String>) {
-    let mut source = String::new();
-    let mut urls: Vec<String> = Vec::new();
-    // The PATH COLLISIONS section lists successful downloads that were
-    // renamed, not failures; skip only its records (later sections, such as
-    // appended asset failures, are still parsed). Sol review 2026-11-21.
+/// Track collision rows in both the parser and the report rewriter.
+fn report_lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
     let mut in_collisions = false;
-    for line in py_splitlines(text) {
-        let t = line.trim();
+    py_splitlines(text).into_iter().map(move |line| {
+        let t = line.trim().trim_start_matches('\u{feff}');
         if t == "PATH COLLISIONS" {
             in_collisions = true;
-            continue;
+            return (line, true);
         }
         if in_collisions {
             let collision_line = t.is_empty()
@@ -117,11 +111,24 @@ pub fn parse_failure_report_text(text: &str) -> (String, Vec<String>) {
                 || t.starts_with("The JS/CSS referencing them")
                 || ["URL ", "Wanted ", "Saved as "]
                     .iter()
-                    .any(|p| line.starts_with(p));
+                    .any(|p| t.starts_with(p));
             if collision_line {
-                continue;
+                return (line, true);
             }
             in_collisions = false;
+        }
+        (line, false)
+    })
+}
+
+/// Python `_parse_failure_report`: `(source, urls)` in first-seen order.
+pub fn parse_failure_report_text(text: &str) -> (String, Vec<String>) {
+    let mut source = String::new();
+    let mut urls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (line, collision) in report_lines(text.strip_prefix('\u{feff}').unwrap_or(text)) {
+        if collision {
+            continue;
         }
         if source.is_empty()
             && let Some(s) = cap(&SOURCE_RE, line.trim(), true)
@@ -129,7 +136,7 @@ pub fn parse_failure_report_text(text: &str) -> (String, Vec<String>) {
             source = s.trim().to_owned();
         }
         if let Some(u) = line_url(line)
-            && !urls.contains(&u)
+            && seen.insert(u.clone())
         {
             urls.push(u);
         }
@@ -137,24 +144,35 @@ pub fn parse_failure_report_text(text: &str) -> (String, Vec<String>) {
     (source, urls)
 }
 
+fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        || cyoa_core::paths::is_link_or_junction(path)
+    {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
 fn read_lossy(path: &Path) -> Option<String> {
-    fs::read(path)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    read_regular_file(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Python `_mark_recovered_backup_urls` on text; `None` when unchanged.
 pub fn mark_recovered_text(text: &str, recovered: &BTreeSet<String>) -> Option<(String, usize)> {
     let mut changed = 0;
     let mut updated = Vec::new();
-    for line in py_splitlines(text) {
-        let url = line_url(line).unwrap_or_default();
-        if !recovered.contains(&url) {
+    for (line, collision) in report_lines(text) {
+        let content = line.strip_prefix('\u{feff}').unwrap_or(line);
+        let Some(url) = (!collision)
+            .then(|| line_url(content))
+            .flatten()
+            .filter(|url| recovered.contains(url))
+        else {
             updated.push(line.to_owned());
             continue;
-        }
-        let indent = &line[..line.len() - line.trim_start().len()];
-        if cap(&URL_RE, line, true).is_some() {
+        };
+        let indent = &line[..line.len() - content.trim_start().len()];
+        if cap(&URL_RE, content, true).is_some() {
             updated.push(format!("{indent}Recovered URL : {url}"));
         } else {
             updated.push(format!("{indent}✓ RECOVERED {url}"));
@@ -164,25 +182,22 @@ pub fn mark_recovered_text(text: &str, recovered: &BTreeSet<String>) -> Option<(
     (changed > 0).then(|| (updated.join("\n").trim_end().to_owned() + "\n", changed))
 }
 
-fn mark_recovered_backup_urls(path: &Path, recovered: &BTreeSet<String>) -> usize {
+fn mark_recovered_backup_urls(path: &Path, recovered: &BTreeSet<String>) {
     if recovered.is_empty()
         || !path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().to_lowercase() == "backup_report.txt")
     {
-        return 0;
+        return;
     }
     let Some(text) = read_lossy(path) else {
-        return 0;
+        return;
     };
-    match mark_recovered_text(&text, recovered) {
-        Some((new, n)) => {
-            if cyoa_storage::atomic_io::atomic_write_text(path, &new).is_ok() {
-                tracing::info!("Marked {n} recovered failure row(s) in {}", path.display());
-            }
-            n
+    if let Some((new, n)) = mark_recovered_text(&text, recovered) {
+        match cyoa_storage::atomic_io::atomic_write_text(path, &new) {
+            Ok(_) => tracing::info!("Marked {n} recovered failure row(s) in {}", path.display()),
+            Err(error) => tracing::warn!("Could not update {}: {error}", path.display()),
         }
-        None => 0,
     }
 }
 
@@ -190,24 +205,11 @@ fn mark_recovered_backup_urls(path: &Path, recovered: &BTreeSet<String>) -> usiz
 fn reports(root: &Path) -> Vec<PathBuf> {
     let mut failed = Vec::new();
     let mut backup = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
-            if cyoa_core::paths::is_link_or_junction(&p) {
-                continue;
-            }
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Some(n) = p.file_name().map(|n| n.to_string_lossy().to_lowercase()) {
-                if n == "failed_assets.txt" {
-                    failed.push(p);
-                } else if n == "backup_report.txt" {
-                    backup.push(p);
-                }
-            }
+    for p in crate::image_retry::retry_files(root) {
+        match p.file_name().and_then(|n| n.to_str()) {
+            Some(name) if name.eq_ignore_ascii_case("failed_assets.txt") => failed.push(p),
+            Some(name) if name.eq_ignore_ascii_case("backup_report.txt") => backup.push(p),
+            _ => {}
         }
     }
     failed.extend(backup);
@@ -215,26 +217,27 @@ fn reports(root: &Path) -> Vec<PathBuf> {
 }
 
 fn manifests(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for p in rd.flatten().map(|e| e.path()) {
-            if cyoa_core::paths::is_link_or_junction(&p) {
-                continue;
-            }
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.file_name().is_some_and(|n| n == "archive_manifest.json") {
-                out.push(p);
-            }
-        }
-    }
-    out
+    crate::image_retry::retry_files(root)
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "archive_manifest.json"))
+        .collect()
+}
+
+fn read_manifest(path: &Path) -> Option<serde_json::Value> {
+    let bytes = read_regular_file(path)?;
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
+}
+
+fn manifest_source(v: &serde_json::Value) -> Option<&str> {
+    ["start_url", "source_url"]
+        .into_iter()
+        .filter_map(|key| v.get(key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
 }
 
 fn manifest_needs_routes(path: &Path) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(&read_lossy(path)?).ok()?;
+    let v = read_manifest(path)?;
     let truthy = |k: &str| match v.get(k) {
         None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
         Some(serde_json::Value::Array(a)) => !a.is_empty(),
@@ -243,12 +246,8 @@ fn manifest_needs_routes(path: &Path) -> Option<String> {
         Some(serde_json::Value::Number(n)) => n.as_f64() != Some(0.0),
         Some(serde_json::Value::Bool(true)) => true,
     };
-    (truthy("route_failures") || truthy("route_limit_reached")).then(|| {
-        v.get("start_url")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_owned()
-    })
+    (truthy("route_failures") || truthy("route_limit_reached"))
+        .then(|| manifest_source(&v).unwrap_or_default().to_owned())
 }
 
 fn interrupted(root: &Path) -> Vec<(PathBuf, String)> {
@@ -277,12 +276,6 @@ pub fn has_website_recovery_work(root: &Path) -> bool {
     !interrupted(root).is_empty()
 }
 
-struct Group {
-    source: String,
-    urls: BTreeSet<String>,
-    reports: Vec<PathBuf>,
-}
-
 /// Python `retry_website_assets`, including route continuation.
 pub fn retry_website_assets(
     root: &Path,
@@ -290,69 +283,95 @@ pub fn retry_website_assets(
     handle: &tokio::runtime::Handle,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<WebsiteRecoverySummary, String> {
-    retry_website_assets_with(root, client, handle, cancel, true)
+    let folder = lock_recovery_folder(root)?;
+    retry_website_assets_with(&folder, client, handle, cancel, true)
+}
+
+fn lock_recovery_folder(root: &Path) -> Result<crate::output::SiteFolder, String> {
+    if !root.is_dir() {
+        return Err(format!("Output folder not found: {}", root.display()));
+    }
+    let path = fs::canonicalize(root).map_err(|error| error.to_string())?;
+    crate::output::SiteFolder::try_lock(path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Another archive operation is using {}", root.display()))
+}
+
+fn lock_archive_under_root(
+    root: &Path,
+    archive: &Path,
+) -> Result<Vec<crate::output::SiteFolder>, String> {
+    let relative = archive
+        .strip_prefix(root)
+        .map_err(|_| format!("Archive is outside {}", root.display()))?;
+    let mut leases = Vec::new();
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        leases.push(lock_recovery_folder(&path)?);
+    }
+    Ok(leases)
 }
 
 /// `retry_website_assets`; `resume_routes = false` retries assets only
 /// (the automatic pass leaves route archives to the manual action).
 fn retry_website_assets_with(
-    root: &Path,
+    root: &crate::output::SiteFolder,
     client: &cyoa_net::client::FetchClient,
     handle: &tokio::runtime::Handle,
     cancel: &tokio_util::sync::CancellationToken,
     resume_routes: bool,
 ) -> Result<WebsiteRecoverySummary, String> {
+    let root = root.path();
     if !root.is_dir() {
         return Err(format!("Output folder not found: {}", root.display()));
     }
-    let base = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let base = {
-        let s = base.to_string_lossy();
-        // `\\?\UNC\server\share` -> `\\server\share`; `\\?\C:\x` -> `C:\x`.
-        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{unc}"))
-        } else {
-            PathBuf::from(s.trim_start_matches(r"\\?\"))
-        }
-    };
+    let base =
+        cyoa_storage::archive_checkpoint::py_realpath(root).map_err(|error| error.to_string())?;
     let mut summary = WebsiteRecoverySummary::default();
-    let mut groups: BTreeMap<PathBuf, Group> = BTreeMap::new();
-    for report in reports(&base) {
-        let Some(text) = read_lossy(&report) else {
-            continue;
-        };
-        let (source, urls) = parse_failure_report_text(&text);
-        if urls.is_empty() {
-            continue;
-        }
-        let folder = report.parent().unwrap_or(&base).to_path_buf();
-        let g = groups.entry(folder).or_insert_with(|| Group {
-            source: source.clone(),
-            urls: BTreeSet::new(),
-            reports: Vec::new(),
-        });
-        if g.source.is_empty() && !source.is_empty() {
-            g.source = source;
-        }
-        g.urls.extend(urls);
-        g.reports.push(report);
+    if cancel.is_cancelled() {
+        summary.cancelled = true;
+        return Ok(summary);
     }
-    for (folder, group) in groups {
+    let mut groups = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    for report in reports(&base) {
+        let folder = report.parent().unwrap_or(&base).to_path_buf();
+        if !resume_routes && folder != base {
+            continue;
+        }
+        groups.entry(folder).or_default().push(report);
+    }
+    for (folder, group_reports) in groups {
         if cancel.is_cancelled() {
             summary.cancelled = true;
             return Ok(summary);
         }
-        let urls: Vec<String> = group.urls.into_iter().collect();
+        let _lease = match lock_archive_under_root(&base, &folder) {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::warn!("Retry Assets skipped {}: {error}", folder.display());
+                continue;
+            }
+        };
+        let mut source = String::new();
+        let mut urls = BTreeSet::new();
+        for text in group_reports.iter().filter_map(|path| read_lossy(path)) {
+            let (report_source, failures) = parse_failure_report_text(&text);
+            if failures.is_empty() {
+                continue;
+            }
+            if source.is_empty() {
+                source = report_source;
+            }
+            urls.extend(failures);
+        }
+        if urls.is_empty() {
+            continue;
+        }
         summary.discovered_assets += urls.len();
-        let mut source = group.source;
         if source.is_empty() {
-            source = read_lossy(&folder.join("archive_manifest.json"))
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| {
-                    v.get("start_url")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_owned)
-                })
+            source = read_manifest(&folder.join("archive_manifest.json"))
+                .and_then(|v| manifest_source(&v).map(str::to_owned))
                 .unwrap_or_default();
         }
         if source.is_empty() {
@@ -376,36 +395,51 @@ fn retry_website_assets_with(
         sink.no_overwrite = true;
         let mut remaining: Vec<(String, String)> = Vec::new();
         let mut recovered: BTreeSet<String> = BTreeSet::new();
-        for url in &urls {
-            match sink.download(url, "", None) {
+        for url in urls {
+            let downloaded = sink.download(&url, "", None);
+            if cancel.is_cancelled() {
+                summary.cancelled = true;
+                return Ok(summary);
+            }
+            match downloaded {
                 Some(_) => {
-                    summary.recovered_assets += 1;
-                    recovered.insert(url.clone());
+                    recovered.insert(url);
                 }
                 None => {
-                    summary.failed_assets += 1;
                     let error = sink
                         .failed
                         .iter()
                         .rev()
-                        .find(|(u, _)| u == url)
+                        .find(|(u, _)| *u == url)
                         .map_or_else(|| "retry failed".to_owned(), |(_, e)| e.clone());
-                    remaining.push((url.clone(), error));
+                    remaining.push((url, error));
                 }
             }
         }
         if !recovered.is_empty() {
             sink.localize_existing_text_assets();
         }
+        if cancel.is_cancelled() {
+            summary.cancelled = true;
+            return Ok(summary);
+        }
         // A recovered stylesheet (or the localize pass above) can pull in new
         // dependencies that fail (`@import`); keep those retryable.
-        for (u, e) in &sink.failed {
-            if !recovered.contains(u) && !remaining.iter().any(|(r, _)| r == u) {
-                summary.failed_assets += 1;
-                remaining.push((u.clone(), e.clone()));
-            }
+        let mut seen: BTreeSet<_> = remaining.iter().map(|(url, _)| url.as_str()).collect();
+        let new_failures = sink
+            .failed
+            .iter()
+            .filter(|(url, _)| !recovered.contains(url) && seen.insert(url.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        remaining.extend(new_failures);
+        summary.failed_assets += remaining.len();
+        summary.recovered_assets += recovered.len();
+        // A failed automatic retry leaves the original diagnostics intact.
+        if !resume_routes && recovered.is_empty() {
+            continue;
         }
-        for report in &group.reports {
+        for report in &group_reports {
             mark_recovered_backup_urls(report, &recovered);
         }
         if !recovered.is_empty()
@@ -448,39 +482,47 @@ fn retry_website_assets_with(
         return Ok(summary);
     }
     let max_pages = current_max_pages(&cyoa_storage::settings::default_path());
+    let mut route_folders = BTreeMap::new();
     for m in manifests(&base) {
+        if let Some(folder) = m.parent() {
+            route_folders.insert(folder.to_path_buf(), None);
+        }
+    }
+    for (folder, source) in interrupted(&base) {
+        route_folders.insert(folder, Some(source));
+    }
+    for (folder, checkpoint_source) in route_folders {
         if cancel.is_cancelled() {
             break;
         }
-        let Some(start_url) = manifest_needs_routes(&m).filter(|s| !s.is_empty()) else {
+        let _lease = match lock_archive_under_root(&base, &folder) {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::warn!("Retry Assets skipped {}: {error}", folder.display());
+                continue;
+            }
+        };
+        let manifest = folder.join("archive_manifest.json");
+        let Some(start_url) = manifest_needs_routes(&manifest)
+            .filter(|s| !s.is_empty())
+            .or_else(|| checkpoint_source.filter(|_| !manifest.exists()))
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(folder) = m.parent() else { continue };
         match resume_existing_archive_with_max_pages(
-            folder, &start_url, client, handle, cancel, max_pages,
+            &folder, &start_url, client, handle, cancel, max_pages,
         ) {
             Ok((before, after)) => {
                 summary.archives_resumed += 1;
                 summary.new_routes += after.saturating_sub(before);
             }
-            Err(e) => tracing::warn!("Retry Assets could not resume {}: {e}", m.display()),
-        }
-    }
-    for (folder, source) in interrupted(&base) {
-        if cancel.is_cancelled() {
-            break;
-        }
-        match resume_existing_archive_with_max_pages(
-            &folder, &source, client, handle, cancel, max_pages,
-        ) {
-            Ok((_, after)) => {
-                summary.archives_resumed += 1;
-                summary.new_routes += after;
+            Err(e) => {
+                if !cancel.is_cancelled() {
+                    summary.archives_pending += 1;
+                }
+                tracing::warn!("Retry Assets could not resume {}: {e}", folder.display());
             }
-            Err(e) => tracing::warn!(
-                "Retry Assets could not resume interrupted archive {}: {e}",
-                folder.display()
-            ),
         }
     }
     summary.cancelled = cancel.is_cancelled();
@@ -490,7 +532,7 @@ fn retry_website_assets_with(
 fn current_max_pages(settings_path: &Path) -> Option<usize> {
     use serde_json::Value;
 
-    let text = read_lossy(settings_path)?;
+    let text = fs::read_to_string(settings_path).ok()?;
     let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let settings = root
         .get("settings")
@@ -556,8 +598,16 @@ pub fn resume_existing_archive(
     handle: &tokio::runtime::Handle,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(usize, usize), String> {
+    let folder = lock_recovery_folder(folder)?;
     let max_pages = current_max_pages(&cyoa_storage::settings::default_path());
-    resume_existing_archive_with_max_pages(folder, start_url, client, handle, cancel, max_pages)
+    resume_existing_archive_with_max_pages(
+        folder.path(),
+        start_url,
+        client,
+        handle,
+        cancel,
+        max_pages,
+    )
 }
 
 fn resume_existing_archive_with_max_pages(
@@ -571,13 +621,24 @@ fn resume_existing_archive_with_max_pages(
     use crate::website::routes::RouteCrawler;
     use serde_json::{Value, json};
     let manifest_path = folder.join("archive_manifest.json");
-    let old: serde_json::Map<String, Value> = read_lossy(&manifest_path)
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let old = match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => match read_manifest(&manifest_path) {
+            Some(Value::Object(value)) => value,
+            _ => {
+                return Err(format!(
+                    "Unreadable archive manifest: {}",
+                    manifest_path.display()
+                ));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => {
+            return Err(format!(
+                "Could not access {}: {error}",
+                manifest_path.display()
+            ));
+        }
+    };
     let policy = old.get("policy").cloned().unwrap_or(Value::Null);
     let max_pages = current_max_pages.unwrap_or_else(|| {
         policy
@@ -856,7 +917,23 @@ pub async fn auto_recover_site(
     client: &cyoa_net::client::FetchClient,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> BTreeSet<String> {
-    if cancel.is_cancelled() || !has_website_recovery_work(site) {
+    auto_recover_site_guarded(site, client, cancel, None).await
+}
+
+pub(crate) async fn auto_recover_site_guarded(
+    site: &Path,
+    client: &cyoa_net::client::FetchClient,
+    cancel: &tokio_util::sync::CancellationToken,
+    folder: Option<&crate::output::SiteFolder>,
+) -> BTreeSet<String> {
+    if cancel.is_cancelled()
+        || !["failed_assets.txt", "backup_report.txt"]
+            .into_iter()
+            .any(|file| {
+                read_lossy(&site.join(file))
+                    .is_some_and(|text| !parse_failure_report_text(&text).1.is_empty())
+            })
+    {
         return BTreeSet::new();
     }
     tracing::info!("[Auto recovery] Failed assets found; retrying once after a 10 s cool-down…");
@@ -864,12 +941,7 @@ pub async fn auto_recover_site(
         () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
         () = cancel.cancelled() => return BTreeSet::new(),
     }
-    // Snapshot the reports: when nothing is recovered, the output stays
-    // byte-identical to a run without the automatic pass (Python parity).
-    let snapshot: Vec<(PathBuf, Vec<u8>)> = reports(site)
-        .into_iter()
-        .filter_map(|p| fs::read(&p).ok().map(|b| (p, b)))
-        .collect();
+    let reserved = folder.cloned();
     let (site_b, client, cancel, handle) = (
         site.to_path_buf(),
         client.clone(),
@@ -877,19 +949,14 @@ pub async fn auto_recover_site(
         tokio::runtime::Handle::current(),
     );
     let outcome = tokio::task::spawn_blocking(move || {
-        retry_website_assets_with(&site_b, &client, &handle, &cancel, false)
+        let reserved = match reserved {
+            Some(folder) => folder,
+            None => lock_recovery_folder(&site_b)?,
+        };
+        retry_website_assets_with(&reserved, &client, &handle, &cancel, false)
     })
     .await;
     match outcome {
-        Ok(Ok(s)) if s.recovered_assets == 0 => {
-            for (path, bytes) in &snapshot {
-                let _ = cyoa_storage::atomic_io::atomic_write_bytes(path, bytes);
-            }
-            tracing::info!(
-                "[Auto recovery] 0/{} asset(s) recovered; reports left unchanged.",
-                s.discovered_assets
-            );
-        }
         Ok(Ok(s)) => {
             tracing::info!(
                 "[Auto recovery] {}/{} asset(s) recovered.",
@@ -913,6 +980,161 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn manual_recovery_waits_for_an_exclusive_archive_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("site");
+        let active =
+            crate::output::SiteFolder::claim(&root, "https://example.test/", "icc").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = FetchClient::new(ClientConfig::default()).unwrap();
+        let cancel = CancellationToken::new();
+        let error = retry_website_assets(&root, &client, rt.handle(), &cancel)
+            .err()
+            .unwrap();
+        assert!(error.contains("Another archive operation"));
+        drop(active);
+        assert!(retry_website_assets(&root, &client, rt.handle(), &cancel).is_ok());
+    }
+
+    #[test]
+    fn manual_recovery_skips_active_child_archives_and_their_nested_reports() {
+        let (rt, server, client) = resume_fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("out");
+        let source = format!("{}/story/", server.uri());
+        let active =
+            crate::output::SiteFolder::claim(&root.join("active"), &source, "icc").unwrap();
+        let nested = active.path().join("nested");
+        let idle = root.join("idle");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(&idle).unwrap();
+        let active_report = format!("Source    : {source}\n  URL  : {source}active.png\n");
+        fs::write(nested.join("failed_assets.txt"), &active_report).unwrap();
+        fs::write(
+            idle.join("failed_assets.txt"),
+            format!("Source    : {source}\n  URL  : {source}idle.png\n"),
+        )
+        .unwrap();
+        let manifest =
+            json!({"start_url":source,"route_failures":[{"url":format!("{source}chapter")}]});
+        fs::write(
+            active.path().join("archive_manifest.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+        rt.block_on(async {
+            for route in ["/story/active.png", "/story/chapter"] {
+                Mock::given(path(route))
+                    .respond_with(ResponseTemplate::new(500))
+                    .expect(0)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(path("/story/idle.png"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(b"PNG", "image/png"))
+                .expect(1)
+                .mount(&server)
+                .await;
+        });
+        let summary =
+            retry_website_assets(&root, &client, rt.handle(), &CancellationToken::new()).unwrap();
+        assert_eq!(
+            summary.recovered_assets,
+            1,
+            "{summary:?}; report={:?}",
+            fs::read_to_string(idle.join("failed_assets.txt"))
+        );
+        assert_eq!(summary.archives_resumed, 0);
+        assert_eq!(
+            fs::read_to_string(nested.join("failed_assets.txt")).unwrap(),
+            active_report
+        );
+        assert_eq!(
+            fs::read_to_string(active.path().join("archive_manifest.json")).unwrap(),
+            manifest.to_string()
+        );
+        assert!(!idle.join("failed_assets.txt").exists());
+        rt.block_on(server.verify());
+    }
+
+    #[test]
+    fn cancelled_recovery_preserves_original_failure_reports() {
+        let (rt, server, client) = resume_fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("site");
+        let source = format!("{}/story/", server.uri());
+        fs::create_dir(&root).unwrap();
+        let original = format!(
+            "Source    : {source}\n  URL  : {source}first.png\n  Err  : HTTP 503\n  URL  : {source}second.png\n  Err  : HTTP 403\n"
+        );
+        fs::write(root.join("failed_assets.txt"), &original).unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_in_request = cancel.clone();
+        rt.block_on(async {
+            Mock::given(path("/story/first.png"))
+                .respond_with(move |_: &wiremock::Request| {
+                    cancel_in_request.cancel();
+                    ResponseTemplate::new(200).set_body_raw(b"PNG", "image/png")
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/story/second.png"))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(0)
+                .mount(&server)
+                .await;
+        });
+        let summary = retry_website_assets(&root, &client, rt.handle(), &cancel).unwrap();
+        assert!(
+            summary.cancelled,
+            "{summary:?}; report={:?}",
+            fs::read_to_string(root.join("failed_assets.txt"))
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("failed_assets.txt")).unwrap(),
+            original
+        );
+        rt.block_on(server.verify());
+    }
+
+    #[test]
+    fn unsuccessful_automatic_recovery_does_not_create_or_rewrite_reports() {
+        let (rt, server, client) = resume_fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let source = format!("{}/story/", server.uri());
+        let folder =
+            crate::output::SiteFolder::claim(&temp.path().join("site"), &source, "pure").unwrap();
+        let backup = folder.path().join("backup_report.txt");
+        let original = format!("Start URL : {source}\r\n✗ {source}gone.png (HTTP 403)\r\n");
+        fs::write(&backup, &original).unwrap();
+        rt.block_on(
+            Mock::given(path("/story/gone.png"))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(1)
+                .mount(&server),
+        );
+        let summary = retry_website_assets_with(
+            &folder,
+            &client,
+            rt.handle(),
+            &CancellationToken::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                summary.discovered_assets,
+                summary.recovered_assets,
+                summary.failed_assets
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+        assert!(!folder.path().join("failed_assets.txt").exists());
+    }
 
     fn resume_fixture() -> (tokio::runtime::Runtime, MockServer, FetchClient) {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -956,6 +1178,30 @@ mod tests {
         );
         assert_eq!(failed.len(), 2);
         assert_eq!(failed[0].error, "HTTP 404");
+    }
+
+    #[test]
+    fn resume_leaves_a_corrupt_manifest_and_existing_pages_intact() {
+        let (rt, server, client) = resume_fixture();
+        let folder = tempfile::tempdir().unwrap();
+        let manifest = folder.path().join("archive_manifest.json");
+        let page = folder.path().join("index.html");
+        fs::write(&page, b"saved page").unwrap();
+        for corrupt in [b"{truncated".as_slice(), b"{\"title\":\"\xff\"}"] {
+            fs::write(&manifest, corrupt).unwrap();
+            let error = resume_existing_archive(
+                folder.path(),
+                &server.uri(),
+                &client,
+                rt.handle(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap_err();
+            assert!(error.contains("Unreadable archive manifest"), "{error}");
+            assert_eq!(fs::read(&manifest).unwrap(), corrupt);
+        }
+        assert_eq!(fs::read(&page).unwrap(), b"saved page");
+        assert!(rt.block_on(server.received_requests()).unwrap().is_empty());
     }
 
     #[test]

@@ -88,14 +88,13 @@ impl Control {
         (attempt, CancellationToken::new())
     }
     /// A new attempt: replaces any token left by an earlier attempt.
-    fn register(&self, job: JobId) -> u64 {
-        let entry = self.fresh();
-        let attempt = entry.0;
-        self.tokens
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(job, entry);
-        attempt
+    fn register(&self, job: JobId) -> Result<(), SubmitError> {
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if tokens.len() >= MAX_PENDING_JOBS && !tokens.contains_key(&job) {
+            return Err(SubmitError::Full);
+        }
+        tokens.insert(job, self.fresh());
+        Ok(())
     }
     fn token(&self, job: JobId) -> (u64, CancellationToken) {
         self.tokens
@@ -136,8 +135,14 @@ pub struct WorkerHandle {
 
 const JOB_CHANNEL_CAPACITY: usize = 1024;
 const EVENT_CAPACITY: usize = 256;
-/// Upper bound on jobs waiting inside the worker (beyond the channel).
-pub const MAX_PENDING_JOBS: usize = 10_000;
+/// Upper bound on submitted jobs, including those still in the channel.
+const MAX_PENDING_JOBS: usize = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    Full,
+    Closed,
+}
 
 impl WorkerHandle {
     pub fn spawn(waker: Waker) -> std::io::Result<Self> {
@@ -168,16 +173,21 @@ impl WorkerHandle {
         })
     }
 
-    /// Queue a job without blocking. Returns false if the worker is gone or full.
-    pub fn start(&self, job: JobId, opts: impl Into<JobSpec>) -> bool {
-        let opts = opts.into();
-        // Register the token first so a Cancel issued right away is never lost.
-        let attempt = self.control.register(job);
-        let ok = self.jobs.try_send((job, opts)).is_ok();
-        if !ok {
-            self.control.forget_gen(job, attempt);
+    /// Queue a job without blocking.
+    pub fn start(&self, job: JobId, opts: impl Into<JobSpec>) -> Result<(), SubmitError> {
+        // Reserve capacity before registering. Failed submissions must not
+        // replace or remove a cancellation token from an earlier attempt.
+        if self.control.shutdown.is_cancelled() {
+            return Err(SubmitError::Closed);
         }
-        ok
+        let permit = self.jobs.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(()) => SubmitError::Full,
+            mpsc::error::TrySendError::Closed(()) => SubmitError::Closed,
+        })?;
+        // Register the token first so a Cancel issued right away is never lost.
+        self.control.register(job)?;
+        permit.send((job, opts.into()));
+        Ok(())
     }
 
     /// Never lost, never blocks.
@@ -292,24 +302,6 @@ async fn worker_loop(
     let mut running: Option<(JobId, u64, tokio::task::JoinHandle<()>)> = None;
 
     loop {
-        // Finish cancelled queued jobs immediately, independent of the running job.
-        let mut cancelled = Vec::new();
-        queue.retain(|(id, _)| {
-            let c = control.token(*id).1.is_cancelled();
-            if c {
-                cancelled.push(*id);
-            }
-            !c
-        });
-        for id in cancelled {
-            control.forget(id);
-            link.lifecycle(Event::Finished {
-                job: id,
-                result: JobResult::Cancelled,
-            })
-            .await;
-        }
-
         if control.shutdown.is_cancelled() {
             if let Some((id, _, mut h)) = running.take() {
                 if tokio::time::timeout(Duration::from_secs(2), &mut h)
@@ -328,6 +320,10 @@ async fn worker_loop(
             && let Some((id, opts)) = queue.pop_front()
         {
             let (attempt, token) = control.token(id);
+            if token.is_cancelled() {
+                finish_cancelled(&link, &control, id).await;
+                continue;
+            }
             running = Some((
                 id,
                 attempt,
@@ -355,24 +351,42 @@ async fn worker_loop(
                 }
             }
             job = jobs.recv() => match job {
-                Some((id, opts)) => {
-                    if queue.len() >= MAX_PENDING_JOBS {
-                        control.forget(id);
-                        link.lifecycle(Event::Finished {
-                            job: id,
-                            result: JobResult::Failed("queue is full".into()),
-                        })
-                        .await;
-                    } else {
-                        queue.push_back((id, opts));
-                    }
+                Some((id, _)) if control.token(id).1.is_cancelled() => {
+                    finish_cancelled(&link, &control, id).await;
                 }
+                Some(job) => queue.push_back(job),
                 None => control.shutdown.cancel(),
             },
-            () = control.changed.notified() => {}
+            () = control.changed.notified() => {
+                // A cancellation can arrive while a job runs or the queue is paused.
+                // Sweep only on control changes, instead of rescanning on each submission.
+                let mut cancelled = Vec::new();
+                {
+                    let tokens = control.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+                    queue.retain(|(id, _)| {
+                        let active = tokens.get(id).is_some_and(|(_, token)| !token.is_cancelled());
+                        if !active {
+                            cancelled.push(*id);
+                        }
+                        active
+                    });
+                }
+                for id in cancelled {
+                    finish_cancelled(&link, &control, id).await;
+                }
+            }
             () = control.shutdown.cancelled() => {}
         }
     }
+}
+
+async fn finish_cancelled(link: &Arc<Link>, control: &Control, job: JobId) {
+    control.forget(job);
+    link.lifecycle(Event::Finished {
+        job,
+        result: JobResult::Cancelled,
+    })
+    .await;
 }
 
 /// A queued download plus GUI-level post-processing.
@@ -611,17 +625,40 @@ mod tests {
             cache_dir: None,
             ..RunOptions::default()
         };
-        assert!(w.start(1, opts));
+        assert!(w.start(1, opts).is_ok());
         let r = wait_finished(&w, 1, Duration::from_secs(10)).unwrap();
         assert!(matches!(r, JobResult::Failed(_)), "{r:?}");
         w.shutdown(Duration::from_secs(3));
     }
 
     #[test]
+    fn a_full_channel_keeps_existing_jobs_and_can_accept_work_again() {
+        let (jobs, mut waiting) = mpsc::channel(1);
+        let worker = WorkerHandle {
+            jobs,
+            events: sync_channel(1).1,
+            control: Arc::default(),
+            thread: None,
+        };
+        worker.start(1, hanging()).unwrap();
+        let (attempt, token) = worker.control.token(1);
+        assert_eq!(worker.start(1, hanging()), Err(SubmitError::Full));
+        assert_eq!(worker.start(2, hanging()), Err(SubmitError::Full));
+        assert_eq!(worker.live_tokens(), 1);
+        assert_eq!(worker.control.token(1).0, attempt);
+        worker.cancel(1);
+        assert!(token.is_cancelled());
+        assert_eq!(waiting.try_recv().unwrap().0, 1);
+        worker.start(2, hanging()).unwrap();
+        drop(waiting);
+        assert_eq!(worker.start(3, hanging()), Err(SubmitError::Closed));
+    }
+
+    #[test]
     fn cancelling_queued_job_finishes_it_while_another_runs() {
         let mut w = WorkerHandle::spawn(Box::new(|| {})).unwrap();
-        assert!(w.start(1, hanging()));
-        assert!(w.start(2, hanging()));
+        assert!(w.start(1, hanging()).is_ok());
+        assert!(w.start(2, hanging()).is_ok());
         std::thread::sleep(Duration::from_millis(200));
         w.cancel(2);
         // Job 2 finishes even though job 1 is still running.
@@ -640,7 +677,7 @@ mod tests {
     fn cancel_all_and_shutdown_are_prompt() {
         let mut w = WorkerHandle::spawn(Box::new(|| {})).unwrap();
         for id in 1..=5 {
-            assert!(w.start(id, hanging()));
+            assert!(w.start(id, hanging()).is_ok());
         }
         std::thread::sleep(Duration::from_millis(200));
         let t = Instant::now();
@@ -667,7 +704,7 @@ mod tests {
         let mut w = WorkerHandle::spawn(Box::new(|| {})).unwrap();
         w.set_paused(true);
         for id in 1..=2 {
-            assert!(w.start(id, hanging()));
+            assert!(w.start(id, hanging()).is_ok());
         }
         std::thread::sleep(Duration::from_millis(300));
         let mut started = Vec::new();
@@ -735,6 +772,8 @@ mod tests {
     fn gui_worker_downloads_fixture_project_end_to_end() {
         let addr = serve_fixture_site();
         let out = tempfile::tempdir().unwrap();
+        let history_path = out.path().join("profile/download_history.json");
+        let url = format!("http://{addr}/mycyoa/project.json");
         let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let wake = progress.clone();
         let mut w = WorkerHandle::spawn(Box::new(move || {
@@ -742,14 +781,15 @@ mod tests {
         }))
         .unwrap();
         let opts = RunOptions {
-            url: format!("http://{addr}/mycyoa/project.json"),
+            url: url.clone(),
             output_dir: out.path().to_path_buf(),
+            history_path: Some(history_path.clone()),
             mode: cyoa_engine::run::OutputMode::Both,
             wait_time: 0,
             cache_dir: None,
             ..RunOptions::default()
         };
-        assert!(w.start(7, opts));
+        assert!(w.start(7, opts).is_ok());
         let mut saw_progress = false;
         let mut result = None;
         let end = Instant::now() + Duration::from_secs(60);
@@ -787,6 +827,8 @@ mod tests {
         let embedded =
             std::fs::read_to_string(out.path().join("mycyoa_project.json.json")).unwrap();
         assert!(embedded.contains("data:image/png;base64,"));
+        let history = cyoa_storage::history::load_history(history_path);
+        assert_eq!(history[&url]["metadata_state"], "ready");
         w.shutdown(Duration::from_secs(3));
     }
 }

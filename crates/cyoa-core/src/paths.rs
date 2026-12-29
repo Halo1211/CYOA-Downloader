@@ -248,15 +248,9 @@ pub fn safe_archive_rel_path(member: &str, decode_url: bool) -> Result<String, P
     };
     raw = raw.replace('\\', "/");
     let bad = || PathError::Unsafe(member.to_owned());
-    if raw.is_empty()
-        || raw.contains('\0')
-        || raw.starts_with('/')
-        || Regex::new(r"^[A-Za-z]:").is_ok_and(|r| r.is_match(&raw))
-    {
+    if raw.is_empty() || raw.contains('\0') || raw.starts_with('/') {
         return Err(bad());
     }
-    let drive = Regex::new(r"^[A-Za-z]:").ok();
-    let illegal = Regex::new(r#"[<>:"|?*\x00-\x1f\x7f]"#).ok();
     let mut out = Vec::new();
     for p in raw.split('/') {
         if p.is_empty()
@@ -264,8 +258,8 @@ pub fn safe_archive_rel_path(member: &str, decode_url: bool) -> Result<String, P
             || p == ".."
             || py_strip(p) != p
             || p.ends_with('.')
-            || drive.as_ref().is_some_and(|r| r.is_match(p))
-            || illegal.as_ref().is_some_and(|r| r.is_match(p))
+            || p.bytes()
+                .any(|byte| byte.is_ascii_control() || b"<>:\"|?*".contains(&byte))
             || is_windows_reserved_basename(p)
         {
             return Err(bad());

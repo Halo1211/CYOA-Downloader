@@ -133,6 +133,7 @@ fn settings(value: Value) -> Settings {
 
 struct RacingBackend {
     path: std::path::PathBuf,
+    update: &'static str,
 }
 
 impl SecretBackend for RacingBackend {
@@ -142,8 +143,7 @@ impl SecretBackend for RacingBackend {
     fn set(&self, _account: &str, _value: &str) -> Result<(), SecretError> {
         // Another instance saves while the migration runs (after load's read,
         // before its write-back).
-        fs::write(&self.path, r#"{"ai_api_key":"A","language":"id"}"#)
-            .map_err(|e| SecretError::Backend(e.to_string()))
+        fs::write(&self.path, self.update).map_err(|e| SecretError::Backend(e.to_string()))
     }
     fn delete(&self, _account: &str) -> Result<(), SecretError> {
         Ok(())
@@ -155,7 +155,10 @@ fn load_migration_does_not_clobber_a_concurrent_save() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("settings.json");
     fs::write(&path, r#"{"ai_api_key":"A","language":"en"}"#).expect("seed");
-    let backend = RacingBackend { path: path.clone() };
+    let backend = RacingBackend {
+        path: path.clone(),
+        update: r#"{"ai_api_key":"A","language":"id"}"#,
+    };
     let mut store = SettingsStore::new(&path);
     store.load_with_backend(&backend).expect("load");
     let reloaded = SettingsStore::new(&path)
@@ -167,6 +170,36 @@ fn load_migration_does_not_clobber_a_concurrent_save() {
         "concurrent save was overwritten"
     );
     assert_eq!(reloaded["ai_api_key"], "");
+}
+
+#[test]
+fn load_migration_keeps_a_concurrently_replaced_key_for_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    fs::write(&path, r#"{"ai_api_key":"old"}"#).expect("seed");
+    let update = r#"{"ai_api_key":"new"}"#;
+    let backend = RacingBackend {
+        path: path.clone(),
+        update,
+    };
+    let mut store = SettingsStore::new(&path);
+    assert!(
+        matches!(store.load_with_backend(&backend), Err(SettingsError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(fs::read_to_string(&path).expect("updated settings"), update);
+
+    let keyring = MemoryBackend::default();
+    assert_eq!(
+        store.load_with_backend(&keyring).expect("retry")["ai_api_key"],
+        ""
+    );
+    assert_eq!(
+        keyring
+            .get("anthropic_api_key")
+            .expect("migrated key")
+            .as_deref(),
+        Some("new")
+    );
 }
 
 #[test]
@@ -470,7 +503,7 @@ fn backend_failure_preserves_legacy_file_without_plaintext_fallback() {
 }
 
 #[test]
-fn failed_disk_commit_is_reported_and_never_clears_runtime_secret() {
+fn unreadable_settings_target_is_reported_before_storing_secrets() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut store = SettingsStore::new(dir.path()); // A directory cannot be replaced by a settings file.
     store
@@ -479,22 +512,59 @@ fn failed_disk_commit_is_reported_and_never_clears_runtime_secret() {
     let backend = MemoryBackend::default();
     assert!(matches!(
         store.save_with_backend(&backend),
-        Err(SettingsError::Atomic(_))
+        Err(SettingsError::Io(_))
     ));
     assert_eq!(store.values()["ai_api_key_openai"], "recoverable");
-    assert_eq!(
-        backend
-            .get("openai_api_key")
-            .expect("backend copy")
-            .as_deref(),
-        Some("recoverable")
-    );
+    assert_eq!(backend.get("openai_api_key").expect("backend read"), None);
 }
 
 #[derive(Default)]
 struct FakeKeyring {
     values: MemoryBackend,
     calls: Mutex<Vec<(String, String)>>,
+}
+
+#[test]
+fn settings_migration_holds_the_file_lock_and_writes_each_secret_once() {
+    struct LockedBackend {
+        path: std::path::PathBuf,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl SecretBackend for LockedBackend {
+        fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+            let contender = fs::OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .expect("open lock");
+            assert!(matches!(
+                contender.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Result<Option<String>, SecretError> {
+            Ok(None)
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.json");
+    fs::write(&path, br#"{"ai_api_key_openai":"legacy","language":"id"}"#).expect("write settings");
+    let backend = LockedBackend {
+        path: dir.path().join("settings.json.lock"),
+        calls: 0.into(),
+    };
+    let mut store = SettingsStore::new(path);
+    let saved = store
+        .load_with_backend(&backend)
+        .expect("migrate under lock");
+    assert_eq!(saved["ai_api_key_openai"], "");
+    assert_eq!(saved["language"], "id");
+    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 impl FakeKeyring {
     fn record(&self, service: &str, account: &str) {
