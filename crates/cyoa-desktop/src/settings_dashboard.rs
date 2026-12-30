@@ -3093,51 +3093,6 @@ pub(crate) fn segmented(
     picked
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn python_g_formatting() {
-        assert_eq!(py_g(2.0), "2");
-        assert_eq!(py_g(1.5), "1.5");
-        assert_eq!(py_g(100.0 / 1024.0), "0.0976562");
-        assert_eq!(py_g(1024.0), "1024");
-        assert_eq!(py_g(1.0 / 1024.0), "0.000976562");
-    }
-
-    #[test]
-    fn cache_limit_parsing_matches_python() {
-        assert_eq!(cache_limit_mb("2"), Some(2048));
-        assert_eq!(cache_limit_mb(" 0.0001 "), Some(1));
-        assert_eq!(cache_limit_mb("5000"), Some(1024 * 1024));
-        assert_eq!(cache_limit_mb("0"), None);
-        assert_eq!(cache_limit_mb("abc"), None);
-        assert_eq!(cache_limit_mb("inf"), None);
-    }
-
-    #[test]
-    fn search_follows_python_keywords() {
-        assert_eq!(search_page("proxy"), Some(1));
-        assert_eq!(search_page("DISCORD"), Some(2));
-        assert_eq!(search_page("cache"), Some(4));
-        assert_eq!(search_page("viewers"), Some(3));
-        assert_eq!(search_page("deep scan"), Some(0));
-        assert_eq!(search_page(""), None);
-        assert_eq!(search_page("zzz"), None);
-    }
-}
-
-#[cfg(test)]
-mod feature_color_tests {
-    use super::*;
-
-    #[test]
-    fn every_feature_switch_has_its_own_color() {
-        assert!(FEATURE_COLORS.len() >= FEATURES.len());
-    }
-}
-
 /// Background body of the Modernize card; returns the report text.
 #[allow(clippy::too_many_arguments)]
 fn run_modernize(
@@ -3306,5 +3261,50 @@ fn run_modernize(
             lines.join("\n")
         }
         Err(e) => format!("Could not modernize library: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_g_formatting() {
+        assert_eq!(py_g(2.0), "2");
+        assert_eq!(py_g(1.5), "1.5");
+        assert_eq!(py_g(100.0 / 1024.0), "0.0976562");
+        assert_eq!(py_g(1024.0), "1024");
+        assert_eq!(py_g(1.0 / 1024.0), "0.000976562");
+    }
+
+    #[test]
+    fn cache_limit_parsing_matches_python() {
+        assert_eq!(cache_limit_mb("2"), Some(2048));
+        assert_eq!(cache_limit_mb(" 0.0001 "), Some(1));
+        assert_eq!(cache_limit_mb("5000"), Some(1024 * 1024));
+        assert_eq!(cache_limit_mb("0"), None);
+        assert_eq!(cache_limit_mb("abc"), None);
+        assert_eq!(cache_limit_mb("inf"), None);
+    }
+
+    #[test]
+    fn search_follows_python_keywords() {
+        assert_eq!(search_page("proxy"), Some(1));
+        assert_eq!(search_page("DISCORD"), Some(2));
+        assert_eq!(search_page("cache"), Some(4));
+        assert_eq!(search_page("viewers"), Some(3));
+        assert_eq!(search_page("deep scan"), Some(0));
+        assert_eq!(search_page(""), None);
+        assert_eq!(search_page("zzz"), None);
+    }
+}
+
+#[cfg(test)]
+mod feature_color_tests {
+    use super::*;
+
+    #[test]
+    fn every_feature_switch_has_its_own_color() {
+        assert!(FEATURE_COLORS.len() >= FEATURES.len());
     }
 }

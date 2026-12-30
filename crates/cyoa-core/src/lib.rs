@@ -18,15 +18,15 @@ pub fn allow_internal_hosts() -> bool {
     ALLOW_INTERNAL_HOSTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub mod paths;
+pub mod url;
+
 #[cfg(test)]
 mod tests {
     use super::app_version;
 
     #[test]
     fn version_matches_release() {
-        assert_eq!(app_version(), "1.1.12");
+        assert_eq!(app_version(), "1.1.13");
     }
 }
-
-pub mod paths;
-pub mod url;

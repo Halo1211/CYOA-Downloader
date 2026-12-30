@@ -1378,6 +1378,67 @@ impl eframe::App for DownloaderApp {
     }
 }
 
+/// Developer aid: `CYOA_DESKTOP_E2E="<url>|<output dir>|<Mode>[|<filename>]"` drives the
+/// real "Add URL" and "Download All" handlers once, then writes
+/// `<output dir>/gui_e2e_status.txt` and closes when every job finished.
+#[derive(Default)]
+pub(crate) struct E2eState {
+    started: bool,
+    done: bool,
+}
+
+impl DownloaderApp {
+    fn e2e_tick(&mut self, ctx: &egui::Context) {
+        let Ok(spec) = std::env::var("CYOA_DESKTOP_E2E") else {
+            return;
+        };
+        let parts: Vec<&str> = spec.splitn(4, '|').collect();
+        let (url, out, mode, name) = match parts[..] {
+            [u, o, m] => (u, o, m, ""),
+            [u, o, m, n] => (u, o, m, n),
+            _ => return,
+        };
+        if !self.e2e.started {
+            self.e2e.started = true;
+            self.settings.output_dir = out.to_owned();
+            if let Ok(m) = serde_json::from_str::<Mode>(&format!("\"{mode}\"")) {
+                self.settings.mode = m;
+            }
+            self.url_input = url.to_owned();
+            self.fn_input = name.to_owned();
+            self.enqueue();
+            self.download_all();
+            return;
+        }
+        if self.e2e.done {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        let finished = self.jobs.iter().all(|j| {
+            matches!(
+                j.status,
+                Status::Done { .. } | Status::Failed(_) | Status::Cancelled
+            )
+        });
+        if finished {
+            self.e2e.done = true;
+            let lines: Vec<String> = self
+                .jobs
+                .iter()
+                .map(|j| format!("{:?}	{}", j.status, j.url))
+                .collect();
+            let _ = std::fs::write(
+                std::path::Path::new(out).join("gui_e2e_status.txt"),
+                lines.join(
+                    "
+",
+                ),
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1615,66 +1676,5 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log.get(0), Some("7"));
         assert_eq!(log.get(2), Some("9"));
-    }
-}
-
-/// Developer aid: `CYOA_DESKTOP_E2E="<url>|<output dir>|<Mode>[|<filename>]"` drives the
-/// real "Add URL" and "Download All" handlers once, then writes
-/// `<output dir>/gui_e2e_status.txt` and closes when every job finished.
-#[derive(Default)]
-pub(crate) struct E2eState {
-    started: bool,
-    done: bool,
-}
-
-impl DownloaderApp {
-    fn e2e_tick(&mut self, ctx: &egui::Context) {
-        let Ok(spec) = std::env::var("CYOA_DESKTOP_E2E") else {
-            return;
-        };
-        let parts: Vec<&str> = spec.splitn(4, '|').collect();
-        let (url, out, mode, name) = match parts[..] {
-            [u, o, m] => (u, o, m, ""),
-            [u, o, m, n] => (u, o, m, n),
-            _ => return,
-        };
-        if !self.e2e.started {
-            self.e2e.started = true;
-            self.settings.output_dir = out.to_owned();
-            if let Ok(m) = serde_json::from_str::<Mode>(&format!("\"{mode}\"")) {
-                self.settings.mode = m;
-            }
-            self.url_input = url.to_owned();
-            self.fn_input = name.to_owned();
-            self.enqueue();
-            self.download_all();
-            return;
-        }
-        if self.e2e.done {
-            return;
-        }
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        let finished = self.jobs.iter().all(|j| {
-            matches!(
-                j.status,
-                Status::Done { .. } | Status::Failed(_) | Status::Cancelled
-            )
-        });
-        if finished {
-            self.e2e.done = true;
-            let lines: Vec<String> = self
-                .jobs
-                .iter()
-                .map(|j| format!("{:?}	{}", j.status, j.url))
-                .collect();
-            let _ = std::fs::write(
-                std::path::Path::new(out).join("gui_e2e_status.txt"),
-                lines.join(
-                    "
-",
-                ),
-            );
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
     }
 }

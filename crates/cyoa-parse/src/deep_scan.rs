@@ -383,69 +383,6 @@ pub fn deep_scan_project_assets(project_str: &str) -> DeepScan {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn json_escapes_do_not_create_bogus_assets() {
-        let assets = collect_project_assets(r#"{"audio":"music/a.mp3"}"#);
-        assert!(assets.audio.contains("music/a.mp3"), "{:?}", assets.audio);
-        assert!(
-            !assets.audio.iter().any(|a| a.contains("\\u")),
-            "{:?}",
-            assets.audio
-        );
-    }
-
-    #[test]
-    fn bgm_list_keeps_cache_busted_tracks() {
-        let scan = deep_scan_value(&serde_json::json!({"bgmList": ["music/theme.mp3?v=2"]}));
-        assert!(
-            scan.audio.contains("music/theme.mp3?v=2"),
-            "{:?}",
-            scan.audio
-        );
-    }
-
-    #[test]
-    fn credit_links_in_text_are_not_images() {
-        let scan = deep_scan_value(&serde_json::json!({"addons": [
-            {"title": "Source", "text": "https://www.pixiv.net/en/artworks/95415908"},
-            {"text": "https://twitter.com/a/status/1"},
-            {"text": "https://gifer.com/en/9qzP"},
-            {"text": "https://nhentai.net/g/385144/1/"},
-            {"text": "https://i.imgur.com/AbCd"},
-            {"text": "https://img.example/x.png"}
-        ]}));
-        assert_eq!(
-            scan.images.iter().collect::<Vec<_>>(),
-            vec!["https://i.imgur.com/AbCd", "https://img.example/x.png"]
-        );
-        assert!(!is_artwork_page("https://i.pximg.net/img/a.png"));
-        assert!(!is_artwork_page("https://pbs.twimg.com/media/a.jpg"));
-    }
-
-    #[test]
-    fn yt_scheme_bgm_is_youtube_not_audio() {
-        let a = collect_project_assets(r#"{"bgm":"yt:7QVtZZ008Cs","useAudioURL":true}"#);
-        assert!(a.audio.is_empty(), "{:?}", a.audio);
-        assert!(
-            a.youtube
-                .contains("https://www.youtube.com/watch?v=7QVtZZ008Cs")
-        );
-    }
-
-    #[test]
-    fn splitext_matches_ntpath() {
-        assert_eq!(py_splitext_ext("a/b.PNG"), ".PNG");
-        assert_eq!(py_splitext_ext(".bashrc"), "");
-        assert_eq!(py_splitext_ext("a\\..x"), "");
-        assert_eq!(py_splitext_ext("a.b/c"), "");
-        assert_eq!(py_splitext_ext("x.tar.gz"), ".gz");
-    }
-}
-
 static DATA_URI_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"\Adata:(?:image|audio|application)/[a-zA-Z0-9.+-]+;base64,").ok()
 });
@@ -541,4 +478,67 @@ pub fn collect_project_assets(input: &str) -> ProjectAssets {
         a.youtube.extend(moved);
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escapes_do_not_create_bogus_assets() {
+        let assets = collect_project_assets(r#"{"audio":"music/a.mp3"}"#);
+        assert!(assets.audio.contains("music/a.mp3"), "{:?}", assets.audio);
+        assert!(
+            !assets.audio.iter().any(|a| a.contains("\\u")),
+            "{:?}",
+            assets.audio
+        );
+    }
+
+    #[test]
+    fn bgm_list_keeps_cache_busted_tracks() {
+        let scan = deep_scan_value(&serde_json::json!({"bgmList": ["music/theme.mp3?v=2"]}));
+        assert!(
+            scan.audio.contains("music/theme.mp3?v=2"),
+            "{:?}",
+            scan.audio
+        );
+    }
+
+    #[test]
+    fn credit_links_in_text_are_not_images() {
+        let scan = deep_scan_value(&serde_json::json!({"addons": [
+            {"title": "Source", "text": "https://www.pixiv.net/en/artworks/95415908"},
+            {"text": "https://twitter.com/a/status/1"},
+            {"text": "https://gifer.com/en/9qzP"},
+            {"text": "https://nhentai.net/g/385144/1/"},
+            {"text": "https://i.imgur.com/AbCd"},
+            {"text": "https://img.example/x.png"}
+        ]}));
+        assert_eq!(
+            scan.images.iter().collect::<Vec<_>>(),
+            vec!["https://i.imgur.com/AbCd", "https://img.example/x.png"]
+        );
+        assert!(!is_artwork_page("https://i.pximg.net/img/a.png"));
+        assert!(!is_artwork_page("https://pbs.twimg.com/media/a.jpg"));
+    }
+
+    #[test]
+    fn yt_scheme_bgm_is_youtube_not_audio() {
+        let a = collect_project_assets(r#"{"bgm":"yt:7QVtZZ008Cs","useAudioURL":true}"#);
+        assert!(a.audio.is_empty(), "{:?}", a.audio);
+        assert!(
+            a.youtube
+                .contains("https://www.youtube.com/watch?v=7QVtZZ008Cs")
+        );
+    }
+
+    #[test]
+    fn splitext_matches_ntpath() {
+        assert_eq!(py_splitext_ext("a/b.PNG"), ".PNG");
+        assert_eq!(py_splitext_ext(".bashrc"), "");
+        assert_eq!(py_splitext_ext("a\\..x"), "");
+        assert_eq!(py_splitext_ext("a.b/c"), "");
+        assert_eq!(py_splitext_ext("x.tar.gz"), ".gz");
+    }
 }

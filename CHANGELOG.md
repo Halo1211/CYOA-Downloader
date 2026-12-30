@@ -3,6 +3,11 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
+## v1.1.13 — December 30, 2026
+
+### Maintenance
+- CI fix: moved test modules to the end of their files (`cyoa-parse/deep_scan.rs`, `cyoa-desktop/app.rs`, `cyoa-desktop/settings_dashboard.rs`, `cyoa-core/lib.rs`) so the `items_after_test_module` clippy lint in Rust 1.101 passes with `-D warnings`. No functional changes.
+
 ## v1.1.12 — December 30, 2026
 
 - ICC and Pure Website resume verified assets after an interrupted download. SQLite checkpoints also cover assets saved by Deep Scan.
