@@ -47,6 +47,7 @@ const CF_MODES: &[(&str, &str)] = &[
     ("Auto", "auto"),
     ("cloudscraper", "cloudscraper"),
     ("FlareSolverr", "flaresolverr"),
+    ("TRAWL", "trawl"),
 ];
 
 pub(crate) enum RetryResult {

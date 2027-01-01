@@ -3,6 +3,23 @@
 User-facing changes are listed by release. Current setup and troubleshooting
 instructions are in [README.md](README.md) and the linked guides.
 
+## v1.1.14 — January 1, 2027
+
+### Cloudflare and networking
+- Add TRAWL support to the desktop and CLI, with a separate saved solver URL and connection test. Use `--cloudflare trawl` and optionally `--solver-url`.
+- Decode HTTP text using the declared charset while keeping response size limits.
+- Correct URL resolution when a reference has an empty authority.
+
+### Archives and output
+- Prevent recursive copies when source and destination folders overlap, and preserve Windows UNC paths.
+- Sanitize Windows output names and reject ZIP entries that cannot be safely extracted.
+- Recognize distinct CP437 archive names and preserve Python-compatible JSON escaping for DEL.
+
+### Settings privacy
+- Remove sensitive URL fragment and semicolon-separated query parameters from portable settings exports.
+
+Regression tests cover these fixes. The Rust workspace tests and Clippy checks pass.
+
 ## v1.1.13 — December 30, 2026
 
 ### Maintenance

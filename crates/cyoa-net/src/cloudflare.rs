@@ -1,5 +1,5 @@
 #![allow(clippy::collapsible_if, clippy::let_and_return)]
-//! Cloudflare challenge helpers and the FlareSolverr API client.
+//! Cloudflare challenge helpers and the FlareSolverr-compatible API client.
 use reqwest::{Client, header::HeaderMap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,12 +10,30 @@ use std::{
 };
 use url::Url;
 
+pub const DEFAULT_SOLVER_URL: &str = "http://localhost:8191/v1";
+
+pub fn solver_url_setting(mode: &str) -> &'static str {
+    if mode.trim().eq_ignore_ascii_case("trawl") {
+        "trawl_url"
+    } else {
+        "flaresolverr_url"
+    }
+}
+
+pub fn saved_solver_url<'a>(settings: &'a serde_json::Map<String, Value>, mode: &str) -> &'a str {
+    settings
+        .get(solver_url_setting(mode))
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_SOLVER_URL)
+}
+
 pub fn normalize_cloudflare_mode(mode: &str) -> String {
     match mode.trim().to_lowercase().replace([' ', '_'], "-").as_str() {
         "off" | "none" | "disabled" => "off",
         "auto" => "auto",
         "cf-bypass" | "cloudscraper" | "cloud-scraper" => "cloudscraper",
         "flaresolverr" | "flare-solverr" | "flaversolverr" => "flaresolverr",
+        "trawl" => "trawl",
         _ => "auto",
     }
     .to_owned()
@@ -25,6 +43,7 @@ pub fn display_cloudflare_mode(mode: &str) -> String {
         "off" => "Off",
         "cloudscraper" => "cloudscraper",
         "flaresolverr" => "FlareSolverr",
+        "trawl" => "TRAWL",
         _ => "Auto",
     }
     .into()
@@ -52,12 +71,12 @@ pub fn display_cloudflare_priority(value: &str) -> String {
 }
 pub fn normalize_flaresolverr_url(value: &str) -> String {
     let mut u = if value.trim().is_empty() {
-        "http://localhost:8191/v1".to_owned()
+        DEFAULT_SOLVER_URL.to_owned()
     } else {
         value.trim().trim_end_matches('/').to_owned()
     };
     if u.is_empty() {
-        return "http://localhost:8191/v1".into();
+        return DEFAULT_SOLVER_URL.into();
     }
     if !u.starts_with("http://") && !u.starts_with("https://") {
         u = format!("http://{u}");
@@ -184,10 +203,11 @@ impl CloudflareConfig {
                 })
                 .unwrap_or(d)
         };
+        let mode = text("cloudflare_mode", "auto");
         Self::new(
-            &text("cloudflare_mode", "auto"),
+            &mode,
             &text("cloudflare_priority", "flaresolverr_first"),
-            &text("flaresolverr_url", "http://localhost:8191/v1"),
+            saved_solver_url(s, &mode),
             &text("flaresolverr_session_policy", "reuse-domain"),
             int("flaresolverr_timeout", 60),
             int("flaresolverr_wait_after", 3),
@@ -201,7 +221,7 @@ impl Default for CloudflareConfig {
         Self::new(
             "auto",
             "flaresolverr_first",
-            "http://localhost:8191/v1",
+            DEFAULT_SOLVER_URL,
             "reuse-domain",
             60,
             3,
@@ -258,12 +278,21 @@ impl FlareSolverr {
         }
         self.proxies.proxy_for_url(target_url)
     }
+    pub(crate) fn name(&self) -> &'static str {
+        if self.cfg.mode.trim().eq_ignore_ascii_case("trawl") {
+            "TRAWL"
+        } else {
+            "FlareSolverr"
+        }
+    }
+
     async fn post(&self, payload: Value, timeout: u64) -> Option<Value> {
+        let solver = self.name();
         let body = match serde_json::to_vec(&payload) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(
-                    "[FlareSolverr] API unavailable at {}: {e}",
+                    "[{solver}] API unavailable at {}: {e}",
                     self.cfg.flaresolverr_url
                 );
                 return None;
@@ -283,7 +312,7 @@ impl FlareSolverr {
                 if !status.is_success() {
                     // requests `raise_for_status()` -> "API unavailable".
                     tracing::warn!(
-                        "[FlareSolverr] API unavailable at {}: {} for url: {}",
+                        "[{solver}] API unavailable at {}: {} for url: {}",
                         self.cfg.flaresolverr_url,
                         status,
                         self.cfg.flaresolverr_url
@@ -296,7 +325,7 @@ impl FlareSolverr {
                     .is_some_and(|n| n as usize > MAX_SOLVER_BYTES)
                 {
                     tracing::warn!(
-                        "[FlareSolverr] API unavailable at {}: response too large",
+                        "[{solver}] API unavailable at {}: response too large",
                         self.cfg.flaresolverr_url
                     );
                     return None;
@@ -309,7 +338,7 @@ impl FlareSolverr {
                             buf.extend_from_slice(&c);
                             if buf.len() > MAX_SOLVER_BYTES {
                                 tracing::warn!(
-                                    "[FlareSolverr] API unavailable at {}: response too large",
+                                    "[{solver}] API unavailable at {}: response too large",
                                     self.cfg.flaresolverr_url
                                 );
                                 return None;
@@ -318,7 +347,7 @@ impl FlareSolverr {
                         Ok(None) => break,
                         Err(e) => {
                             tracing::warn!(
-                                "[FlareSolverr] API unavailable at {}: {e}",
+                                "[{solver}] API unavailable at {}: {e}",
                                 self.cfg.flaresolverr_url
                             );
                             return None;
@@ -330,7 +359,7 @@ impl FlareSolverr {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!(
-                            "[FlareSolverr] API unavailable at {}: {e}",
+                            "[{solver}] API unavailable at {}: {e}",
                             self.cfg.flaresolverr_url
                         );
                         return None;
@@ -345,7 +374,7 @@ impl FlareSolverr {
                             )
                         {
                             tracing::warn!(
-                                "[FlareSolverr] {}",
+                                "[{solver}] {}",
                                 v.get("message")
                                     .or_else(|| v.get("error"))
                                     .and_then(|x| x.as_str())
@@ -359,7 +388,7 @@ impl FlareSolverr {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "[FlareSolverr] API unavailable at {}: {e}",
+                            "[{solver}] API unavailable at {}: {e}",
                             self.cfg.flaresolverr_url
                         );
                         None
@@ -368,7 +397,7 @@ impl FlareSolverr {
             }
             Err(e) => {
                 tracing::warn!(
-                    "[FlareSolverr] API unavailable at {}: {e}",
+                    "[{solver}] API unavailable at {}: {e}",
                     self.cfg.flaresolverr_url
                 );
                 None
@@ -421,7 +450,7 @@ impl FlareSolverr {
         if let Ok(mut s) = self.sessions.lock() {
             s.insert(key, name.clone());
         }
-        tracing::info!("[FlareSolverr] Session ready: {name}");
+        tracing::info!("[{}] Session ready: {name}", self.name());
         Some(name)
     }
     pub async fn solve(&self, url: &str, headers: &HeaderMap) -> Option<Value> {
@@ -453,14 +482,15 @@ impl FlareSolverr {
         if let Some(proxy) = self.payload_proxy(url) {
             p["proxy"] = json!({"url":proxy});
         }
-        tracing::info!("[FlareSolverr] Solving/fetching: {url}");
+        let solver = self.name();
+        tracing::info!("[{solver}] Solving/fetching: {url}");
         let d = self.post(p, self.cfg.timeout_s).await?;
         let sol = d.get("solution")?.clone();
         let status = sol.get("status").and_then(Value::as_u64).unwrap_or(200);
         if status >= 400 {
-            tracing::warn!("[FlareSolverr] HTTP {status}: {url}")
+            tracing::warn!("[{solver}] HTTP {status}: {url}")
         } else {
-            tracing::info!("[FlareSolverr ✓] {url}")
+            tracing::info!("[{solver} ✓] {url}")
         }
         Some(sol)
     }
@@ -475,7 +505,7 @@ impl FlareSolverr {
         } else {
             (
                 false,
-                "Not reachable. Start FlareSolverr and check the URL.".into(),
+                format!("Not reachable. Start {} and check the URL.", self.name()),
             )
         }
     }
@@ -507,7 +537,7 @@ impl FlareSolverr {
             }
         }
         if n > 0 {
-            tracing::info!("[FlareSolverr] Destroyed {n} session(s)")
+            tracing::info!("[{}] Destroyed {n} session(s)", self.name())
         }
         n
     }
@@ -517,6 +547,32 @@ impl FlareSolverr {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trawl_defaults_to_local_and_keeps_its_own_url() {
+        let mut settings = serde_json::Map::from_iter([
+            ("cloudflare_mode".into(), json!("TRAWL")),
+            (
+                "flaresolverr_url".into(),
+                json!("http://flare.example:8191/v1"),
+            ),
+        ]);
+        assert_eq!(
+            CloudflareConfig::from_settings(&settings).flaresolverr_url,
+            DEFAULT_SOLVER_URL
+        );
+        settings.insert("trawl_url".into(), "https://trawl.example".into());
+        assert_eq!(
+            CloudflareConfig::from_settings(&settings).flaresolverr_url,
+            "https://trawl.example/v1"
+        );
+        settings.insert("cloudflare_mode".into(), "flaresolverr".into());
+        assert_eq!(
+            CloudflareConfig::from_settings(&settings).flaresolverr_url,
+            "http://flare.example:8191/v1"
+        );
+    }
+
     #[test]
     fn fixture_parity() {
         let f: Value =
@@ -682,8 +738,8 @@ mod flow_tests {
     }
 
     #[tokio::test]
-    async fn flaresolverr_and_auto_return_the_raw_source_with_solved_session() {
-        for mode in ["flaresolverr", "auto"] {
+    async fn solver_modes_return_the_raw_source_with_solved_session() {
+        for mode in ["flaresolverr", "auto", "trawl"] {
             let o = origin().await;
             let fs = flaresolverr("127.0.0.1").await;
             let c = client(&o, cfg(mode, &fs.uri()));
@@ -701,9 +757,35 @@ mod flow_tests {
                 Some("UA-test"),
                 "{mode}"
             );
-            // flaresolverr mode never probes the origin first; auto does.
-            assert_eq!(reqs.len(), if mode == "auto" { 2 } else { 1 }, "{mode}");
+            assert_eq!(
+                reqs.len(),
+                if mode == "flaresolverr" { 1 } else { 2 },
+                "{mode}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn trawl_keeps_unchallenged_downloads_direct() {
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("direct response"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+        let solver = flaresolverr("127.0.0.1").await;
+        let client = client(&origin, cfg("trawl", &solver.uri()));
+        let url = Url::parse(&format!("{}/page", origin.uri())).unwrap();
+        let response = client
+            .get(&url, &FetchOptions::default(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            &FetchClient::bytes(response, 1024).await.unwrap()[..],
+            b"direct response"
+        );
+        assert!(solver.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

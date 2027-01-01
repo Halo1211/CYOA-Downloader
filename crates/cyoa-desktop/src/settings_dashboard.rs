@@ -30,7 +30,7 @@ pub const PAGES: &[(&str, &str, &str)] = &[
     (
         "Integrations",
         "↔",
-        "integrations ai cloudflare flaresolverr discord provider integrasi",
+        "integrations ai cloudflare flaresolverr trawl discord provider integrasi",
     ),
     (
         "Viewers",
@@ -357,6 +357,7 @@ pub struct SettingsDashboard {
     cf_session: String,
     cf_proxy: String,
     cf_url: String,
+    cf_trawl_url: String,
     cf_timeout: String,
     cf_wait: String,
     cf_status: String,
@@ -427,7 +428,8 @@ impl Default for SettingsDashboard {
             cf_priority: "FlareSolverr first".into(),
             cf_session: "reuse-domain".into(),
             cf_proxy: "inherit".into(),
-            cf_url: "http://localhost:8191/v1".into(),
+            cf_url: cyoa_net::cloudflare::DEFAULT_SOLVER_URL.into(),
+            cf_trawl_url: cyoa_net::cloudflare::DEFAULT_SOLVER_URL.into(),
             cf_timeout: "60".into(),
             cf_wait: "3".into(),
             cf_status: String::new(),
@@ -555,7 +557,12 @@ impl SettingsDashboard {
         self.cf_priority = cyoa_net::cloudflare::display_cloudflare_priority(&cf.priority);
         self.cf_session = cf.session_policy.clone();
         self.cf_proxy = cf.proxy_mode.clone();
-        self.cf_url = cf.flaresolverr_url.clone();
+        self.cf_url = cyoa_net::cloudflare::normalize_flaresolverr_url(
+            cyoa_net::cloudflare::saved_solver_url(&st, "flaresolverr"),
+        );
+        self.cf_trawl_url = cyoa_net::cloudflare::normalize_flaresolverr_url(
+            cyoa_net::cloudflare::saved_solver_url(&st, "trawl"),
+        );
         self.cf_timeout = cf.timeout_s.to_string();
         self.cf_wait = cf.wait_after_s.to_string();
         let limit = st
@@ -1663,7 +1670,7 @@ impl SettingsDashboard {
             ui,
             "CF",
             orange,
-            "Cloudflare / FlareSolverr",
+            "Cloudflare",
             crate::i18n::tr("Challenge-solving behavior for protected websites."),
             |ui| {
                 for (l, h, r, rh) in [
@@ -1689,7 +1696,7 @@ impl SettingsDashboard {
                                 &mut cols[0],
                                 "cf-mode",
                                 &mut self.cf_mode,
-                                &["Off", "Auto", "cloudscraper", "FlareSolverr"],
+                                &["Off", "Auto", "cloudscraper", "FlareSolverr", "TRAWL"],
                                 w0,
                             );
                             combo_w(
@@ -1719,11 +1726,19 @@ impl SettingsDashboard {
                 }
                 field_label(
                     ui,
-                    "FlareSolverr API URL",
-                    crate::i18n::tr("Address of the running FlareSolverr service."),
+                    "Solver API URL",
+                    crate::i18n::tr(
+                        "FlareSolverr or TRAWL endpoint (for example, http://localhost:8191/v1).",
+                    ),
                 );
+                let url = if self.cf_mode == "TRAWL" {
+                    &mut self.cf_trawl_url
+                } else {
+                    &mut self.cf_url
+                };
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.cf_url)
+                    egui::TextEdit::singleline(url)
+                        .hint_text(cyoa_net::cloudflare::DEFAULT_SOLVER_URL)
                         .desired_width(ui.available_width()),
                 );
                 ui.columns(2, |cols| {
@@ -1760,7 +1775,7 @@ impl SettingsDashboard {
                             .clicked()
                             && let Some(cfg) = self.apply_cf(path)
                         {
-                            self.cf_status = "Testing FlareSolverr…".into();
+                            self.cf_status = crate::i18n::tr("Testing solver connection…").into();
                             self.spawn_cf(ctx, cfg, true);
                         }
                         if ui.button(crate::i18n::tr("Clear sessions")).clicked() {
@@ -1792,10 +1807,15 @@ impl SettingsDashboard {
                 return None;
             }
         };
+        let url = if self.cf_mode == "TRAWL" {
+            &mut self.cf_trawl_url
+        } else {
+            &mut self.cf_url
+        };
         let cfg = cyoa_net::cloudflare::CloudflareConfig::new(
             &self.cf_mode,
             &self.cf_priority,
-            self.cf_url.trim(),
+            url,
             &self.cf_session,
             timeout,
             wait,
@@ -1805,7 +1825,8 @@ impl SettingsDashboard {
         if let Err(e) = update(path, |m| {
             m.insert("cloudflare_mode".into(), c.mode.clone().into());
             m.insert("cloudflare_priority".into(), c.priority.clone().into());
-            m.insert("flaresolverr_url".into(), c.flaresolverr_url.clone().into());
+            let url_key = cyoa_net::cloudflare::solver_url_setting(&c.mode);
+            m.insert(url_key.into(), c.flaresolverr_url.clone().into());
             m.insert(
                 "flaresolverr_session_policy".into(),
                 c.session_policy.clone().into(),
@@ -1820,6 +1841,7 @@ impl SettingsDashboard {
             self.cf_status = e;
             return None;
         }
+        url.clone_from(&cfg.flaresolverr_url);
         self.cf_mode_changed = Some(cfg.mode.clone());
         Some(cfg)
     }

@@ -57,12 +57,23 @@ jobs:
           name: CYOA-Downloader-Third-Party-Licenses
           path: dist/CYOA-Downloader-Third-Party-Licenses.zip
           if-no-files-found: error
+      - name: Prepare release notes
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match VERSION" }
+          $log = Get-Content CHANGELOG.md -Raw
+          $pattern = '(?ms)^## v' + [regex]::Escape($version) + '\s[^\r\n]*\r?\n.*?(?=^## v|\z)'
+          $notes = [regex]::Match($log, $pattern)
+          if (-not $notes.Success) { throw "Release notes not found for $version" }
+          $notes.Value.Trim() | Set-Content dist/release-notes.md -Encoding utf8
       - name: Publish GitHub release
         if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          body: "Download the standalone Windows desktop executable and the companion third-party license bundle."
+          body_path: dist/release-notes.md
           fail_on_unmatched_files: true
           overwrite_files: true
           files: |

@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/Halo1211/CYOA-Downloader/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Halo1211/CYOA-Downloader/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/Halo1211/CYOA-Downloader/releases/latest"><img alt="Version" src="https://img.shields.io/badge/version-v1.1.13-20c997.svg"></a>
+  <a href="https://github.com/Halo1211/CYOA-Downloader/releases/latest"><img alt="Version" src="https://img.shields.io/badge/version-v1.1.14-20c997.svg"></a>
   <img alt="Rust 1.100+" src="https://img.shields.io/badge/Rust-1.100%2B-3aa6d0.svg">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green.svg"></a>
 </p>
@@ -121,6 +121,12 @@ Sites that require a private backend may not work completely offline.
 # Embedded project
 cargo run --release -p cyoa-cli -- "https://example.com/story/" -o "output"
 
+# Test the TRAWL API
+cargo run --release -p cyoa-cli -- --cloudflare trawl --solver-test
+
+# Download with TRAWL available for Cloudflare challenges
+cargo run --release -p cyoa-cli -- "https://example.com/story/" --cloudflare trawl -o "output"
+
 # Project ZIP and embedded JSON
 cargo run --release -p cyoa-cli -- "https://example.com/story/" --both -o "output"
 
@@ -141,6 +147,13 @@ CSV/TXT export, and import formats are covered in the
 [GUI queue guide](docs/GUI_QUEUE_GUIDE.md). For a remote `--list`, the CLI reports
 HTTP errors and uses the final `.csv` or `.txt` URL after redirects to select the
 parser. Press Ctrl+C to cancel the fetch.
+
+For desktop use, start your [TRAWL instance](https://github.com/germondai/trawl#quick-start).
+Open **Settings → Integrations → Cloudflare**, select **TRAWL**, and select
+**Test** to save the settings and check the connection. TRAWL defaults to
+`http://localhost:8191/v1` in both the desktop app and CLI. For a remote instance,
+set **Solver API URL** or pass `--solver-url`. Downloads contact TRAWL when the
+origin presents a Cloudflare challenge.
 
 ZIP packaging skips linked files and directory junctions. Checksum manifest
 generation reports linked or unreadable entries before publishing a manifest.

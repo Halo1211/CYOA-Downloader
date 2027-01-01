@@ -43,6 +43,23 @@ pub fn copytree_merge_safe(src: &Path, dst: &Path, _label: &str) -> CopyReport {
         ));
         return report;
     }
+    // Creating a destination inside the source makes the traversal copy its
+    // own output indefinitely. Overlapping trees can also overwrite inputs.
+    let source_root = std::path::absolute(src)
+        .ok()
+        .and_then(|path| canonicalize_existing_prefix(&path).ok());
+    let destination_root = std::path::absolute(dst)
+        .ok()
+        .and_then(|path| canonicalize_existing_prefix(&path).ok());
+    if !matches!((&source_root, &destination_root), (Some(source), Some(destination))
+        if !contained(source, destination) && !contained(destination, source))
+    {
+        report.skipped.push((
+            dst.to_path_buf(),
+            "overlapping or unresolved copy destination".into(),
+        ));
+        return report;
+    }
     if std::fs::create_dir_all(dst).is_err() {
         report.skipped.push((
             dst.to_path_buf(),
@@ -316,7 +333,9 @@ fn canonicalize_existing_prefix(path: &Path) -> Result<std::path::PathBuf, PathE
     #[cfg(windows)]
     {
         let text = resolved.to_string_lossy();
-        if let Some(v) = text.strip_prefix(r"\\?\") {
+        if let Some(v) = text.strip_prefix(r"\\?\UNC\") {
+            resolved = std::path::PathBuf::from(format!(r"\\{v}"));
+        } else if let Some(v) = text.strip_prefix(r"\\?\") {
             resolved = std::path::PathBuf::from(v);
         }
     }

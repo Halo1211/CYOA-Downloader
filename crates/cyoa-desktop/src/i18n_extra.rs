@@ -682,8 +682,8 @@ pub const EN_ID_EXTRA: &[(&str, &str)] = &[
     ),
     ("cloudscraper first", "cloudscraper dulu"),
     (
-        "Address of the running FlareSolverr service.",
-        "Alamat layanan FlareSolverr yang berjalan.",
+        "FlareSolverr or TRAWL endpoint (for example, http://localhost:8191/v1).",
+        "Endpoint FlareSolverr atau TRAWL (misalnya, http://localhost:8191/v1).",
     ),
     ("Timeout (s)", "Timeout (dtk)"),
     (
@@ -699,7 +699,8 @@ pub const EN_ID_EXTRA: &[(&str, &str)] = &[
         "Cloudflare settings saved.",
         "Pengaturan Cloudflare disimpan.",
     ),
-    ("Testing FlareSolverr…", "Menguji FlareSolverr…"),
+    ("Solver API URL", "URL API solver"),
+    ("Testing solver connection…", "Menguji koneksi solver…"),
     ("Clear sessions", "Hapus sesi"),
     ("Clearing sessions…", "Menghapus sesi…"),
     (

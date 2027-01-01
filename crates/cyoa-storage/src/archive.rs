@@ -201,7 +201,7 @@ fn replay_central_entries(
             return Ok(());
         }
         // ZipInfo normalizes the platform separator to '/'.
-        let name = String::from_utf8_lossy(&name).replace('\\', "/");
+        let name = decode_zip_name(&name).replace('\\', "/");
         let is_dir = name.ends_with('/');
         validate_member(
             &mut state,
@@ -215,6 +215,27 @@ fn replay_central_entries(
     }
     Ok(())
 }
+
+/// Match the ZIP reader's UTF-8 / IBM CP437 filename decoding. Lossy UTF-8
+/// would collapse distinct legacy names into the same replacement character.
+fn decode_zip_name(bytes: &[u8]) -> String {
+    const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
+    if let Ok(name) = std::str::from_utf8(bytes) {
+        return name.to_owned();
+    }
+    let high: Vec<char> = HIGH.chars().collect();
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 128 {
+                char::from(b)
+            } else {
+                high[usize::from(b - 128)]
+            }
+        })
+        .collect()
+}
+
 fn eocd_pos(tail: &[u8]) -> Option<usize> {
     let mut end = tail.len();
     while let Some(pos) = rpos(&tail[..end], EOCD) {
@@ -399,4 +420,48 @@ fn validate_member(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod legacy_name_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn distinct_cp437_names_are_not_collapsed_during_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        for name in ["x", "y"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"data").unwrap();
+        }
+        zip.finish().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        for i in 0..bytes.len().saturating_sub(46) {
+            let start = if bytes[i..].starts_with(b"PK\x03\x04") {
+                i + 30
+            } else if bytes[i..].starts_with(b"PK\x01\x02") {
+                i + 46
+            } else {
+                continue;
+            };
+            match bytes.get_mut(start) {
+                Some(b @ b'x') => *b = 0x82,
+                Some(b @ b'y') => *b = 0x83,
+                _ => {}
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(decode_zip_name(&[0x82]), "é");
+        assert_eq!(decode_zip_name(&[0x83]), "â");
+        assert_eq!(
+            validate_zip_path(path, ArchiveLimits::default())
+                .unwrap()
+                .members,
+            2
+        );
+    }
 }

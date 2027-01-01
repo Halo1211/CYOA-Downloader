@@ -161,10 +161,24 @@ fn truncate_bytes(s: &str, max: usize) -> &str {
 fn output_candidates(filename: &str) -> impl Iterator<Item = String> {
     let safe: String = filename
         .chars()
-        .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
+    let safe = safe.trim_end_matches(['.', ' ']);
+    let safe = if safe.is_empty() {
+        "download".to_owned()
+    } else if cyoa_core::paths::is_windows_reserved_basename(safe) {
+        format!("_{safe}")
+    } else {
+        safe.to_owned()
+    };
     let (stem, ext) = match safe.rfind('.') {
-        Some(i) if i > 0 => (safe[..i].to_owned(), safe[i..].to_owned()),
+        Some(i) if i > 0 && safe.len() - i <= 32 => (safe[..i].to_owned(), safe[i..].to_owned()),
         _ => (safe.clone(), String::new()),
     };
     (0u64..).map(move |n| {
@@ -174,7 +188,8 @@ fn output_candidates(filename: &str) -> impl Iterator<Item = String> {
             format!("_{n}{ext}")
         };
         let budget = MAX_NAME_BYTES.saturating_sub(tail.len());
-        format!("{}{tail}", truncate_bytes(&stem, budget))
+        let prefix = truncate_bytes(&stem, budget).trim_end_matches(['.', ' ']);
+        format!("{prefix}{tail}")
     })
 }
 
@@ -342,13 +357,8 @@ pub fn save_file_no_clobber(
 
 /// Reject ZIP entry names that could escape an extraction directory.
 fn safe_entry_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('/')
-        && !name.contains('\\')
-        && !name.contains(':')
-        && name
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
+    // Produce archives that the strict extraction path can safely reopen.
+    !name.contains('\\') && cyoa_core::paths::safe_archive_rel_path(name, false).is_ok()
 }
 
 fn files_sorted(root: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Vec<PathBuf>> {
@@ -1546,8 +1556,32 @@ mod tests {
     }
 
     #[test]
+    fn output_names_are_valid_on_windows_and_bounded() {
+        assert_eq!(output_candidates("CON.json").next().unwrap(), "_CON.json");
+        assert_eq!(output_candidates("... ").next().unwrap(), "download");
+        assert_eq!(output_candidates("bad\0name. ").next().unwrap(), "bad_name");
+        let huge_extension = format!("name.{}", "é".repeat(300));
+        let candidate = output_candidates(&huge_extension).nth(1).unwrap();
+        assert!(candidate.len() <= MAX_NAME_BYTES);
+        assert!(candidate.ends_with("_1"));
+    }
+
+    #[test]
     fn unsafe_zip_entry_names_rejected() {
-        for bad in ["../x", "/abs", "C:/x", "a/../b", "a\\b", "", "a//b", "./a"] {
+        for bad in [
+            "../x",
+            "/abs",
+            "C:/x",
+            "a/../b",
+            "a\\b",
+            "",
+            "a//b",
+            "./a",
+            "CON.txt",
+            "a./b",
+            "a/ bad",
+            "a/\u{7f}b",
+        ] {
             assert!(!safe_entry_name(bad), "{bad}");
         }
         for ok in ["project.json", "images/a.png", "audio/x y.mp3"] {

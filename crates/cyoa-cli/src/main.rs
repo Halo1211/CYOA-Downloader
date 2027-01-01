@@ -110,8 +110,8 @@ struct Args {
     /// Local server port used with --serve. 0 means auto-pick a fresh port.
     #[arg(long)]
     serve_port: Option<u16>,
-    /// Cloudflare handling mode. Auto escalates only after a challenge is detected.
-    #[arg(long, value_parser = ["off", "auto", "cloudscraper", "flaresolverr"])]
+    /// Cloudflare handling mode. Auto and TRAWL try the origin first.
+    #[arg(long, value_parser = ["off", "auto", "cloudscraper", "flaresolverr", "trawl"])]
     cloudflare: Option<String>,
     /// Auto fallback order after a challenge: FlareSolverr first or cloudscraper first.
     #[arg(long, value_parser = ["flaresolverr-first", "cloudscraper-first"])]
@@ -119,8 +119,8 @@ struct Args {
     /// Legacy alias: force Cloudflare mode to cloudscraper when installed.
     #[arg(long = "cf-bypass", alias = "cloudscraper")]
     cf_bypass: bool,
-    /// FlareSolverr API endpoint, e.g. http://localhost:8191/v1.
-    #[arg(long)]
+    /// FlareSolverr or TRAWL API endpoint, e.g. http://localhost:8191/v1.
+    #[arg(long, visible_alias = "solver-url")]
     flaresolverr_url: Option<String>,
     /// FlareSolverr session policy. reuse-domain keeps cookies per domain.
     #[arg(long, value_parser = ["temporary", "reuse-domain", "manual"])]
@@ -134,8 +134,8 @@ struct Args {
     /// Whether FlareSolverr should inherit the app proxy for target requests.
     #[arg(long, value_parser = ["inherit", "none"])]
     flaresolverr_proxy: Option<String>,
-    /// Test the configured FlareSolverr API and exit.
-    #[arg(long)]
+    /// Test the configured solver API and exit.
+    #[arg(long, visible_alias = "solver-test")]
     flaresolverr_test: bool,
     /// Enable the optional itch.io asset downloader for itch.io URLs (default: off).
     #[arg(long)]
@@ -1323,13 +1323,13 @@ async fn async_main() -> ExitCode {
             .cloudflare_priority
             .clone()
             .unwrap_or_else(|| text("cloudflare_priority", "flaresolverr_first").replace('_', "-"));
+        let url_key = cyoa_net::cloudflare::solver_url_setting(&mode);
         let cfg = cyoa_net::cloudflare::CloudflareConfig::new(
             &mode,
             &priority,
-            &args
-                .flaresolverr_url
-                .clone()
-                .unwrap_or_else(|| text("flaresolverr_url", "http://localhost:8191/v1")),
+            args.flaresolverr_url
+                .as_deref()
+                .unwrap_or_else(|| cyoa_net::cloudflare::saved_solver_url(&saved, &mode)),
             &args
                 .flaresolverr_session
                 .clone()
@@ -1356,7 +1356,6 @@ async fn async_main() -> ExitCode {
             for (k, v) in [
                 ("cloudflare_mode", serde_json::Value::from(cfg.mode.clone())),
                 ("cloudflare_priority", cfg.priority.clone().into()),
-                ("flaresolverr_url", cfg.flaresolverr_url.clone().into()),
                 (
                     "flaresolverr_session_policy",
                     cfg.session_policy.clone().into(),
@@ -1366,6 +1365,9 @@ async fn async_main() -> ExitCode {
                 ("flaresolverr_proxy_mode", cfg.proxy_mode.clone().into()),
             ] {
                 values.insert(k.to_owned(), v);
+            }
+            if args.flaresolverr_url.is_some() || url_key == "flaresolverr_url" {
+                values.insert(url_key.into(), cfg.flaresolverr_url.clone().into());
             }
             if let Err(e) = store.save() {
                 tracing::debug!("Could not save Cloudflare settings: {e}");

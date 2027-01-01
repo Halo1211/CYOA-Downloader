@@ -720,29 +720,27 @@ impl FetchClient {
                 Attempt::Fail(e) => last_err = Some(e),
             }
         }
-        // Auto: escalate only after a challenge was actually detected. A host
-        // whose challenge no fallback solved is not retried: each attempt can
-        // take minutes, and a page may link dozens of its files.
-        // Keyed by origin and solver settings: another FlareSolverr URL or
-        // priority is a fresh chance.
-        let host = match url.host_str() {
-            Some(h) => format!(
-                "{}://{}|{}|{}",
-                url.scheme(),
-                h.to_ascii_lowercase(),
-                cf.flaresolverr_url,
-                cf.priority
-            ),
-            None => String::new(),
-        };
-        if mode == "auto" && challenge_seen && is_unsolved(&host) {
-            tracing::warn!("Cloudflare challenge unresolved (host already failed): {url}");
-            return Err(E::CloudflareChallenge);
-        }
-        if mode == "auto" && challenge_seen {
-            if cf.priority != "cloudscraper_first" {
-                for label in ["flaresolverr", "cloudscraper"] {
-                    tracing::info!("[Cloudflare] Auto mode: trying {label} fallback...");
+        if challenge_seen {
+            let fallbacks: &[&str] = match mode.as_str() {
+                "auto" if cf.priority == "cloudscraper_first" => &["cloudscraper", "flaresolverr"],
+                "auto" => &["flaresolverr", "cloudscraper"],
+                "trawl" => &["trawl"],
+                _ => &[],
+            };
+            if !fallbacks.is_empty() {
+                // Avoid repeating an expensive failed solve for the same origin and configuration.
+                let host = format!(
+                    "{}|{}|{}|{mode}",
+                    url.origin().ascii_serialization(),
+                    cf.flaresolverr_url,
+                    cf.priority
+                );
+                if is_unsolved(&host) {
+                    tracing::warn!("Cloudflare challenge unresolved (host already failed): {url}");
+                    return Err(E::CloudflareChallenge);
+                }
+                for label in fallbacks {
+                    tracing::info!("[Cloudflare] Trying {label} fallback");
                     match self.cf_attempt(label, url, opts, cancel).await {
                         Attempt::Ok(r) => {
                             tracing::info!("Downloaded: {url} via {label}");
@@ -752,30 +750,10 @@ impl FetchClient {
                         _ => {}
                     }
                 }
-                tracing::warn!("Cloudflare challenge unresolved: {url}");
                 mark_unsolved(host);
-                return Err(E::CloudflareChallenge);
             }
-            tracing::info!("[Cloudflare] Auto mode: trying cloudscraper fallback…");
-            match self.cf_attempt("cloudscraper", url, opts, cancel).await {
-                Attempt::Ok(r) => {
-                    tracing::info!("Downloaded: {url} via cloudscraper");
-                    return Ok(*r);
-                }
-                Attempt::Fail(E::Cancelled) => return Err(E::Cancelled),
-                _ => {}
-            }
-            tracing::info!("[Cloudflare] Auto mode: trying FlareSolverr fallback…");
-            match self.cf_attempt("flaresolverr", url, opts, cancel).await {
-                Attempt::Ok(r) => return Ok(*r),
-                Attempt::Fail(E::Cancelled) => return Err(E::Cancelled),
-                _ => {}
-            }
-            mark_unsolved(host);
-        }
-        if challenge_seen {
             tracing::warn!(
-                "Cloudflare challenge unresolved: {url}\n  GUI: set Cloudflare Mode to Auto or FlareSolverr.\n  CLI: use --cloudflare auto or --cloudflare flaresolverr."
+                "Cloudflare challenge unresolved: {url}\n  GUI: check the Cloudflare mode and solver URL.\n  CLI: check --cloudflare and --solver-url."
             );
             return Err(E::CloudflareChallenge);
         }
@@ -791,7 +769,7 @@ impl FetchClient {
         cancel: &Cancel,
     ) -> Attempt {
         match label {
-            "flaresolverr" => self.flaresolverr_attempt(url, opts, cancel).await,
+            "flaresolverr" | "trawl" => self.flaresolverr_attempt(url, opts, cancel).await,
             "cloudscraper" => {
                 // Python without the cloudscraper package: a plain session.
                 if !self
@@ -892,13 +870,14 @@ impl FetchClient {
         }
         self.apply_solution(&solution, url);
         let raw = self.normal_attempt(url, opts, cancel).await;
+        let solver = fs.name();
         if matches!(raw, Attempt::Ok(_)) {
             tracing::info!(
-                "[FlareSolverr] Challenge session established; preserving raw source: {url}"
+                "[{solver}] Challenge session established; preserving raw source: {url}"
             );
         } else {
             tracing::warn!(
-                "[FlareSolverr] Refusing rendered DOM snapshot because raw source could not be recovered: {url}"
+                "[{solver}] Refusing rendered DOM snapshot because raw source could not be recovered: {url}"
             );
         }
         raw
@@ -1210,10 +1189,21 @@ impl FetchClient {
         }
     }
 
-    /// Bounded body read (lossy UTF-8; charset handling is a documented TODO).
+    /// Read a bounded body using the declared charset, defaulting to UTF-8.
     pub async fn text(resp: FetchResponse, max: u64) -> Result<String, E> {
+        let encoding = resp
+            .headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<mime::Mime>().ok())
+            .and_then(|content_type| {
+                content_type
+                    .get_param(mime::CHARSET)
+                    .and_then(|label| encoding_rs::Encoding::for_label(label.as_str().as_bytes()))
+            })
+            .unwrap_or(encoding_rs::UTF_8);
         let bytes = Self::bytes(resp, max).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(encoding.decode(&bytes).0.into_owned())
     }
 
     /// Bounded response body read, preserving the response cancellation token.
@@ -1409,6 +1399,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn text_decodes_declared_charset_and_keeps_byte_limit() {
+        use wiremock::{Mock, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain; charset=windows-1252")
+                    .set_body_bytes(vec![b'c', b'a', b'f', 0xe9]),
+            )
+            .mount(&server)
+            .await;
+        let client = client(&server, false, 10);
+        let response = get(&client, &server.uri()).await.unwrap();
+        assert_eq!(FetchClient::text(response, 4).await.unwrap(), "café");
+        let response = get(&client, &server.uri()).await.unwrap();
+        assert!(matches!(
+            FetchClient::text(response, 3).await,
+            Err(E::TooLarge)
+        ));
     }
 
     #[tokio::test]

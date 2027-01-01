@@ -38,7 +38,7 @@ const DEFAULTS: &str = r##"{"cyoa_mgr_enabled":null,"cyoa_mgr_db_path":"","ai_ap
 /// Settings the Rust app added after the Python key list was frozen. They
 /// are not written as defaults (keeping settings.json byte-compatible) but
 /// import accepts them, type-checked against these values.
-const APP_DEFAULTS: &str = r#"{"cyoap_vue_first":false,"discord_refresh_enabled":true,"gallery_dl_config":"","gallery_dl_path":"","itch_mirror_web":false,"itch_only":false,"itch_parallel":1,"serve_auto_after_download":false,"serve_clear_on_start":false,"serve_open_browser":true,"serve_port":0,"serve_tools_enabled":true,"theme_custom":{},"ui_scale":1.0,"wayback_fallback_enabled":false,"desktop_output_dir":"","desktop_mode":"Auto","desktop_threads":6,"desktop_wait_time":60,"desktop_bandwidth_kbps":0.0,"desktop_fonts":true,"desktop_analyse_fonts":false,"desktop_ytdlp":true,"deep_scan_max_rounds":6,"deep_scan_max_candidates":20000,"deep_scan_max_file_mb":512,"deep_scan_max_requests":100000,"deep_scan_max_total_gb":20}"#;
+const APP_DEFAULTS: &str = r#"{"trawl_url":"","cyoap_vue_first":false,"discord_refresh_enabled":true,"gallery_dl_config":"","gallery_dl_path":"","itch_mirror_web":false,"itch_only":false,"itch_parallel":1,"serve_auto_after_download":false,"serve_clear_on_start":false,"serve_open_browser":true,"serve_port":0,"serve_tools_enabled":true,"theme_custom":{},"ui_scale":1.0,"wayback_fallback_enabled":false,"desktop_output_dir":"","desktop_mode":"Auto","desktop_threads":6,"desktop_wait_time":60,"desktop_bandwidth_kbps":0.0,"desktop_fonts":true,"desktop_analyse_fonts":false,"desktop_ytdlp":true,"deep_scan_max_rounds":6,"deep_scan_max_candidates":20000,"deep_scan_max_file_mb":512,"deep_scan_max_requests":100000,"deep_scan_max_total_gb":20}"#;
 
 const METADATA: &str = r#"{"format":"CYOA Downloader settings (flat compatibility format)","schema_version":4,"app_version":"1.1.6","edit_note":"Edit values, not key names. Invalid values fall back to safe defaults.","section_note":"Keys beginning with _section_ are visual headings and are ignored when loading.","guide":"GUI: Help / Guide \u003e JavaScript Archive; docs/JAVASCRIPT_ARCHIVE_GUIDE.md","quick_help":{"discord_bot_token":"Saved directly in this file. Keep settings.json private.","archive_strategy":"auto is recommended for modern JavaScript websites.","archive_max_pages":"Maximum option routes downloaded for one story.","dns_protocol":"system, udp, tcp, doh (HTTPS), or dot (TLS)","vpn_policy":"system follows OS routing; require blocks downloads unless a VPN-like interface is active","proxy_mode":"inherit_env, manual, or disabled","offline_viewer_json_enabled":"Opt-in: create a playable viewer beside JSON-only downloads","offline_viewer_website_enabled":"Opt-in: modernize full ICC website downloads for file:// use","offline_viewer_preferred_id":"auto is recommended; otherwise stores one registered viewer id"},"archive_modes":{"classic":"Original single-page behavior","smart":"Classic plus bounded same-story route crawling","browser":"Smart plus assets observed while JavaScript runs","auto":"Default: fingerprint the site and choose Classic, Smart, Browser, or a structured adapter"},"archive_limits":{"archive_max_pages":"1..5000","archive_max_depth":"0..100","recommended_large_story":{"archive_max_pages":800,"archive_max_depth":30}},"archive_capture_interactions":"Legacy compatibility setting. Safe interaction behavior is controlled by archive_interaction_policy.","archive_interaction_policy":{"off":"Never click runtime controls","safe":"Allowlisted non-form controls only; mutation requests and navigation are blocked"},"secret_note":"Discord Bot Token and plain API-key fields are visible here. Keep this file private."}"#;
 
@@ -169,7 +169,7 @@ const ENUMS: &[(&str, &[&str])] = &[
     ("gallery_dl_mode", &["off", "smart", "force"]),
     (
         "cloudflare_mode",
-        &["off", "auto", "cloudscraper", "flaresolverr"],
+        &["off", "auto", "cloudscraper", "flaresolverr", "trawl"],
     ),
     ("proxy_mode", &["inherit_env", "manual", "disabled"]),
     ("dns_protocol", &["system", "udp", "tcp", "doh", "dot"]),
@@ -915,23 +915,46 @@ fn redact_url_credentials(text: &str) -> String {
         None => out.push_str(&rest[..auth_end]),
     }
     let tail = &rest[auth_end..];
-    let Some(q) = tail.find('?') else {
-        out.push_str(tail);
-        return out;
+    let (path_query, fragment) = tail
+        .split_once('#')
+        .map_or((tail, None), |(p, f)| (p, Some(f)));
+    let redact_params = |params: &str| {
+        params
+            .split('&')
+            .filter(|pair| {
+                // Some servers also interpret semicolons as parameter separators.
+                // Drop the whole group if any of its parameters is sensitive.
+                !pair.split(';').any(|part| {
+                    is_secret_setting_key(&percent_decode_name(
+                        part.split('=').next().unwrap_or_default(),
+                    ))
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("&")
     };
-    out.push_str(&tail[..=q]);
-    let query = &tail[q + 1..];
-    let (query, fragment) = query.split_at(query.find('#').unwrap_or(query.len()));
-    let params: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            !is_secret_setting_key(&percent_decode_name(
-                pair.split('=').next().unwrap_or_default(),
-            ))
-        })
-        .collect();
-    out.push_str(&params.join("&"));
-    out.push_str(fragment);
+    if let Some((path, query)) = path_query.split_once('?') {
+        out.push_str(path);
+        let query = redact_params(query);
+        if !query.is_empty() {
+            out.push('?');
+            out.push_str(&query);
+        }
+    } else {
+        out.push_str(path_query);
+    }
+    if let Some(fragment) = fragment {
+        // OAuth responses often carry tokens in the fragment.
+        let fragment = if fragment.contains('=') {
+            redact_params(fragment)
+        } else {
+            fragment.to_owned()
+        };
+        if !fragment.is_empty() {
+            out.push('#');
+            out.push_str(&fragment);
+        }
+    }
     out
 }
 
@@ -981,5 +1004,13 @@ mod redaction_tests {
         assert_eq!(r["extra"]["nested"]["keep"], "http://h/p");
         let r = super::redact_export_value(serde_json::json!("https://h/?%61pi_key=x&q=1"));
         assert_eq!(r, "https://h/?q=1");
+        let r = super::redact_export_value(serde_json::json!(
+            "https://h/callback?state=ok#access_token=secret&token_type=bearer"
+        ));
+        assert_eq!(r, "https://h/callback?state=ok");
+        let r = super::redact_export_value(serde_json::json!("https://h/#section"));
+        assert_eq!(r, "https://h/#section");
+        let r = super::redact_export_value(serde_json::json!("https://h/?x=1;api_key=secret&q=2"));
+        assert_eq!(r, "https://h/?q=2");
     }
 }

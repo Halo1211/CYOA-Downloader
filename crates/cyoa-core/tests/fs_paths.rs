@@ -1,7 +1,28 @@
 #![allow(clippy::unwrap_used)]
-#[cfg(windows)]
 use cyoa_core::paths::copytree_merge_safe;
 use cyoa_core::paths::{safe_archive_join, safe_join};
+
+#[test]
+fn copytree_rejects_overlapping_trees_before_creating_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = temp_root("overlap");
+    let source = temp.join("source");
+    std::fs::create_dir_all(&source)?;
+    std::fs::write(source.join("file.txt"), "original")?;
+    let nested = source.join("nested");
+    let report = copytree_merge_safe(&source, &nested, "test");
+    assert_eq!(report.copied, 0);
+    assert!(!report.skipped.is_empty());
+    assert!(!nested.exists());
+    assert_eq!(copytree_merge_safe(&source, &temp, "test").copied, 0);
+    assert_eq!(copytree_merge_safe(&source, &source, "test").copied, 0);
+    assert_eq!(
+        std::fs::read_to_string(source.join("file.txt"))?,
+        "original"
+    );
+    std::fs::remove_dir_all(temp)?;
+    Ok(())
+}
 use std::time::{SystemTime, UNIX_EPOCH};
 fn temp_root(label: &str) -> std::path::PathBuf {
     let tick = SystemTime::now()

@@ -97,6 +97,11 @@ pub(crate) fn python_urljoin(base: &str, reference: &str) -> String {
         return reference.to_owned();
     }
     r.scheme = b.scheme;
+    // An empty authority in `///path` or `//` inherits the base
+    // authority, as in urllib.parse.urljoin.
+    if r.authority == Some("") {
+        r.authority = None;
+    }
     if r.authority.is_some() {
         return compose(r);
     }
@@ -255,6 +260,20 @@ pub fn direct_attempts(asset_path_is_image: bool, asset_url: &str, gdl_pretried:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_authorities_inherit_the_base_host() {
+        let base = "https://example.com/a/b";
+        for (reference, expected) in [
+            ("///foo", "https://example.com/foo"),
+            ("////foo", "https://example.com//foo"),
+            ("//", "https://example.com/a/b"),
+            ("https:///foo", "https://example.com/foo"),
+            ("//other/a/../b", "https://other/a/../b"),
+        ] {
+            assert_eq!(python_urljoin(base, reference), expected, "{reference}");
+        }
+    }
 
     #[test]
     fn resolves_url_references_and_repairs_scheme() {

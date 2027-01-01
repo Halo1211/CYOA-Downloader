@@ -375,7 +375,7 @@ pub fn python_json(value: &Value) -> String {
                 '\t' => out.push_str("\\t"),
                 '\u{08}' => out.push_str("\\b"),
                 '\u{0c}' => out.push_str("\\f"),
-                c if c.is_ascii() && c >= ' ' => out.push(c),
+                c if c.is_ascii() && (' '..'\u{7f}').contains(&c) => out.push(c),
                 c => {
                     let mut units = [0_u16; 2];
                     for unit in c.encode_utf16(&mut units) {
@@ -1167,6 +1167,7 @@ mod tests {
 
     #[test]
     fn python_json_matches_json_dumps_defaults() {
+        assert_eq!(python_json(&Value::String("\u{7f}".into())), r#""\u007f""#);
         let v: Value =
             serde_json::from_str(r#"{"a": "é\n\"", "b": [1, true, null], "😀": {}}"#).unwrap();
         assert_eq!(

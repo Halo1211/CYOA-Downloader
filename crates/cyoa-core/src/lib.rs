@@ -27,6 +27,6 @@ mod tests {
 
     #[test]
     fn version_matches_release() {
-        assert_eq!(app_version(), "1.1.13");
+        assert_eq!(app_version(), "1.1.14");
     }
 }

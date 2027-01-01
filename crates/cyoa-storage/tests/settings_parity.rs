@@ -103,6 +103,28 @@ macro_rules! fixture_tests {
         fn $name() { fixture_case($index); }
     )+ };
 }
+
+#[test]
+fn trawl_mode_survives_settings_save_and_reload() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("settings.json");
+    let mut store = SettingsStore::new(&path);
+    store
+        .values_mut()
+        .insert("cloudflare_mode".into(), json!("trawl"));
+    store
+        .values_mut()
+        .insert("trawl_url".into(), json!("https://trawl.example/v1"));
+    store.save().expect("save TRAWL mode");
+
+    let mut reopened = SettingsStore::new(&path);
+    let loaded = reopened
+        .load_with_backend(&MemoryBackend::default())
+        .expect("load saved settings");
+    assert_eq!(loaded["cloudflare_mode"], "trawl");
+    assert_eq!(loaded["trawl_url"], "https://trawl.example/v1");
+}
+
 fixture_tests! {
     case_00_empty: 0, case_01_schema_4: 1, case_02_legacy_classic: 2,
     case_03_schema_1_classic: 3, case_04_dns_https: 4, case_05_dns_udp: 5,
